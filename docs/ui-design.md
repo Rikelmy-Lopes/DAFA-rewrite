@@ -6,16 +6,18 @@ Interface principles for the egui front end. Every screen in the app crate follo
 
 1. **The browser is part of the window.** Browse, capture and queue without losing context.
 2. **One primary action per screen.** Competing click targets are a bug.
-3. **Progress is always visible.** Queue state is reachable from every screen.
+3. **Progress is always visible in the Downloads tab.** Queue state is reachable from every screen through the tab bar.
 4. **Fast feedback.** Any network action shows a pending state before the result arrives.
 
 ## Screens
 
-- **Browser** — navigation controls, URL input and link capture for the download queue.
+The UI has exactly three tabs: Downloads, Browser and Settings. The tab bar is persistent and one tab is active at a time. The active tab shows its screen and no other screen's content.
+
 - **Downloads** — the queue, each download's state and the actions available on it: pause, resume, retry, cancel and remove. Cancel keeps the partial destination and segment state for resume; remove deletes them. Remove is destructive and requires confirmation.
+- **Browser** — navigation controls, URL input and link capture for the download queue.
 - **Settings** — user preferences, with save as the only primary action.
 
-Each screen owns one purpose and does not embed another screen's business rules.
+Each screen owns one purpose. Tabs are top-level navigation; no screen embeds another screen.
 
 ## Download progress
 
