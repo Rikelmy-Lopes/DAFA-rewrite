@@ -75,12 +75,14 @@ Command execution runs on a tokio task. The dispatcher validates the command, ca
 | `Segment` | Index, byte range and progress for a segmented transfer, used only when the server supports ranges and reports the total file size |
 | `Queue` | Ordering, concurrency limits and membership operations |
 
-The queue owns ordering and concurrency. A download owns its state and progress. `Added` is transient: it exists only between command acceptance and scheduler admission. Scheduler admission moves a download to `Queued`; acquiring a slot moves it to `Running`. `Queued` means it waits for a concurrency slot. A link captured from the webview becomes a download request; it is not a separate long-lived feature entity.
+The queue owns ordering and concurrency. A download owns its state and progress. `Added` is transient: it exists only between command acceptance and scheduler admission. Scheduler admission moves a new download to `Queued`; acquiring a slot moves it to `Running`. Resuming a `Paused` download also moves it to `Queued`; the scheduler starts it when a slot is free or opens. `Queued` means it waits for a concurrency slot. A link captured from the webview becomes a download request; it is not a separate long-lived feature entity.
 
 ```text
 Added -> Queued -> Running -> Completed
 Added -> Cancelled
-Queued/Running -> Paused -> Running
+Queued/Running -> Paused
+Paused -> Queued (resume)
+Queued -> Running (slot available)
 Running/Paused -> Failed
 Failed -> Queued (user retry) or Cancelled
 Added/Queued/Running/Paused/Failed -> Cancelled
@@ -94,7 +96,7 @@ Feature events include `DownloadQueued`, `DownloadStarted`, `DownloadProgress`, 
 
 ## Download requirements
 
-Downloads must support three transfer modes:
+Downloads must support the following transfer modes and bandwidth control:
 
 - **Single stream.** A download can complete over one HTTP connection. Segmentation is optional; a download does not need parts to finish.
 - **Segments (parts).** A download can be split into segments. Each segment owns an index, byte range and progress. A download owns its segments and segment metadata. Segments run concurrently within the download. The storage adapter creates the destination file at full size before transfer and writes each segment at its byte offset with `pwrite`; there are no per-segment files. Range requests, resume offsets and cancellation apply per segment. Segmentation is used only when the server supports ranges and reports the total file size; otherwise the download falls back to a single stream.
@@ -161,7 +163,7 @@ Apply the dependency rule; do not impose a fixed folder layout. Keep feature-fir
 
 | Data | Windows | Linux |
 |------|---------|-------|
-| Config | `%LOCALAPPDATA%\DAFA\config.json` | `$XDG_CONFIG_HOME/dafa/config.json` (default `~/.config/dafa/config.json`) |
+| Config | `%LOCALAPPDATA%\DAFA\config.json` | `$XDG_STATE_HOME/dafa/config.json` (default `~/.local/state/dafa/config.json`) |
 | Logs | `%LOCALAPPDATA%\DAFA\logs\` | `$XDG_STATE_HOME/dafa/logs/` (default `~/.local/state/dafa/logs/`) |
 | Download state | `%LOCALAPPDATA%\DAFA\downloads.json` | `$XDG_STATE_HOME/dafa/downloads.json` (default `~/.local/state/dafa/downloads.json`) |
 | Segment state | `%LOCALAPPDATA%\DAFA\segments\` | `$XDG_STATE_HOME/dafa/segments/` |
@@ -228,7 +230,7 @@ There is no global mutable state. The composition root owns the object graph and
 
 ## Queue scheduler
 
-A scheduler owns queue order and the running-download limit. It exists only while the process runs; it is not persisted. When a slot opens because a download completed, was cancelled, failed, was removed or paused, the scheduler starts the next download in queue order. It does not start downloads after a restart. Queue order is oldest add time first. The scheduler respects `max_concurrent_downloads`, the global bandwidth budget, per-download `segment_count` and each download's optional per-download bandwidth limit. `max_concurrent_downloads` counts only `Running` downloads; `Paused` and `Queued` consume no slot, and segments consume none. Resuming a `Paused` download moves it to `Queued`; the scheduler starts it when it can acquire a slot.
+A scheduler owns queue order and the running-download limit. It exists only while the process runs; it is not persisted. When a slot opens because a download completed, was cancelled, failed, was removed or paused, the scheduler starts the next download in queue order. It does not start downloads after a restart. Queue order is oldest add time first. The scheduler respects `max_concurrent_downloads`, the global bandwidth budget, per-download `segment_count` and each download's optional per-download bandwidth limit. `max_concurrent_downloads` counts only `Running` downloads; `Paused` and `Queued` consume no slot, and segments consume none. Resuming a `Paused` download moves it to `Queued`; the scheduler starts it when a slot is free or opens.
 
 ## Async runtime
 

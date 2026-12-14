@@ -21,9 +21,9 @@ Each screen owns one purpose and does not embed another screen's business rules.
 
 Every download in the Downloads screen shows a progress bar with a percentage.
 
-- The percentage is completed bytes divided by total size, shown as a whole number beside the bar. A completed download shows `100%`.
-- A queued download shows `0%` until it starts. `Added` is transient and is not a stable UI state. Paused, failed and cancelled downloads keep their last progress and percentage. Remove deletes the download and its partial data. Remove is an action, not a displayed state.
-- When the server does not report a total size, the bar is indeterminate and the percentage shows `?`.
+- The percentage is completed bytes divided by total size, shown as a whole number beside the bar. A completed download shows `100%`; its total size is the destination file size on disk.
+- A newly queued download shows `0%` until it starts. A resumed download keeps its last progress and percentage while queued. `Added` is transient and is not a stable UI state. Paused, failed and cancelled downloads keep their last progress and percentage. Remove deletes the download and its partial data. Remove is an action, not a displayed state.
+- While running, when the server does not report a total size, the bar is indeterminate and the percentage shows `?`.
 - The bar updates from coalesced progress events, not every transport chunk.
 - Progress is monotonic within a run. A retry or restart starts again from zero.
 
@@ -31,19 +31,19 @@ Every download in the Downloads screen shows a progress bar with a percentage.
 
 Each download in the Downloads screen shows its elapsed time and current download speed beside the progress bar.
 
-- Elapsed time is the time since the download started, excluding time while paused. It stops while the download is paused and resumes from the same value. Queued downloads show `--` until they start; `Added` is transient. It resets when a download restarts or retries.
+- Elapsed time is the time since the download started, excluding time while paused. It stops while the download is paused and resumes from the same value. A newly queued download shows `--` until it starts; a resumed download keeps its elapsed time while queued. `Added` is transient. It resets when a download restarts or retries.
 - Speed is the current transfer rate, shown with the same size formatter as the downloaded amount, followed by `/s`. It shows `--` while no data is transferred, such as when queued, paused or between chunks.
 - Values update from the same coalesced progress events as the bar. They are GUI views of core data; build them when the GUI is created, not before.
 
 ## Update cadence and formatting
 
-The progress bar, percentage, downloaded amount, total size and speed refresh every one second while a transfer is active, using the latest coalesced snapshot. Values in one refresh stay consistent. The UI uses the latest coalesced core snapshot and does not redraw from every transport chunk. Paused, failed, cancelled and completed downloads show their final snapshot without a one-second refresh loop.
+The progress bar, percentage, downloaded amount, total size and speed refresh every one second while a transfer is active, using the latest coalesced snapshot. Values in one refresh stay consistent. The UI uses the latest coalesced core snapshot and does not redraw from every transport chunk. Paused, failed, cancelled and completed downloads show their final snapshot without a one-second refresh loop. Queued downloads show their last snapshot until they start.
 
-Downloaded amount is the transfer's completed byte count, not the destination file size; the destination is preallocated to full size.
+Downloaded amount is the transfer's completed byte count. Segmented downloads preallocate the destination to full size; unknown-total single-stream downloads grow as data arrives.
 
 Format sizes and speeds with decimal SI units: `B`, `KB`, `MB`, `GB`, `TB`, `PB`. `1 KB = 1000 B`, `1 MB = 1000 KB`, and so on. Bytes are integers with no decimal; KB and above use one decimal place, trimming a trailing `.0`. Examples: `512 B`, `1.5 KB`, `12 MB`, `1.5 GB/s`. Use the same formatter for total size, downloaded amount and speed; speed appends `/s`.
 
-When the total size is unknown, the bar is indeterminate, the percentage shows `?`, and the total size shows `?`. The downloaded amount still shows its formatted value. Speed shows `--` when no data is transferred.
+When the total size is unknown before completion, the bar is indeterminate, the percentage shows `?`, and the total size shows `?`. A completed download uses the destination file size as its total. The downloaded amount still shows its formatted value. Speed shows `--` when no data is transferred.
 
 Rounding is to the nearest displayed precision. If rounding reaches 1000 in a unit, render the value in the next unit.
 

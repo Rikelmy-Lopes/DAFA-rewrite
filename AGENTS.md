@@ -41,7 +41,7 @@ cargo test
 4. **Two crates, nothing else.** `core` holds headless feature logic, including every feature module. `app` holds rendering, view models, the webview and the composition root. `app` depends on `core`; `core` never depends on `app`. `app` contains no feature folders or feature logic.
 5. **Respect feature boundaries.** A feature owns its model, commands, events and adapters. A feature may not import another feature's internals. `app` uses only `core`'s public API.
 6. **Every error is handled.** `unwrap`, `expect`, `panic!`, `todo!` and `unimplemented!` are forbidden outside tests. Return typed errors (one `thiserror` enum per module boundary) and let the UI render them.
-7. **No path literals.** All filesystem locations come from `AppPaths` in `core`. The config, download state, segment state and logs live in the platform's local app-data directory (`%LOCALAPPDATA%` on Windows, the XDG directories on Linux).
+7. **No path literals.** All filesystem locations come from `AppPaths` in `core`. The config, download state, segment state and logs live under the platform's app-data directory (`%LOCALAPPDATA%\DAFA` on Windows, `$XDG_STATE_HOME/dafa` on Linux).
 8. **No user-visible string literals in widgets.** Every label, tooltip and error comes from the i18n catalog through `t("dotted.key")`. Keys are dotted and lowercase.
 9. **Every command has an ID.** Each `Command` exposes a stable `id()` used for dispatch, logging and tests.
 10. **The UI never blocks.** Downloads, filesystem work, locale loading and webview work run in background tasks. The egui loop only polls results and repaints.
