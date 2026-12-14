@@ -1,0 +1,164 @@
+//! `reqwest` implementation of the HTTP port.
+
+use bytes::Bytes;
+use reqwest::header::{ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, RANGE};
+use reqwest::StatusCode;
+use url::Url;
+
+use crate::ports::net::{
+    ByteRange, HeadResponse, HttpError, HttpFuture, HttpPort, HttpResponse, ResponseBody,
+};
+
+/// HTTP adapter backed by `reqwest`.
+#[derive(Debug, Clone)]
+pub struct ReqwestHttp {
+    client: reqwest::Client,
+}
+
+impl ReqwestHttp {
+    /// Builds the adapter.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HttpError::Transport`] when the client cannot be built.
+    pub fn new() -> Result<Self, HttpError> {
+        let client = reqwest::Client::builder()
+            .build()
+            .map_err(|error| HttpError::Transport(error.to_string()))?;
+        Ok(Self { client })
+    }
+}
+
+impl HttpPort for ReqwestHttp {
+    fn head<'a>(&'a self, url: &'a Url) -> HttpFuture<'a, Result<HeadResponse, HttpError>> {
+        Box::pin(async move {
+            let response = self
+                .client
+                .head(url.as_str())
+                .send()
+                .await
+                .map_err(|error| HttpError::Transport(error.to_string()))?;
+            let status = response.status();
+            if !status.is_success() {
+                return Err(HttpError::Status(status.as_u16()));
+            }
+            let headers = response.headers();
+            let total_size = header_u64(headers, CONTENT_LENGTH);
+            let supports_ranges = headers
+                .get(ACCEPT_RANGES)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.eq_ignore_ascii_case("bytes"));
+            let filename = headers
+                .get(CONTENT_DISPOSITION)
+                .and_then(|value| value.to_str().ok())
+                .and_then(
+                    crate::features::downloads::model::filename::filename_from_content_disposition,
+                );
+            Ok(HeadResponse {
+                total_size,
+                filename,
+                supports_ranges,
+            })
+        })
+    }
+
+    fn get<'a>(
+        &'a self,
+        url: &'a Url,
+        range: Option<ByteRange>,
+    ) -> HttpFuture<'a, Result<HttpResponse, HttpError>> {
+        Box::pin(async move {
+            let mut request = self.client.get(url.as_str());
+            if let Some(range) = range {
+                request = request.header(
+                    RANGE,
+                    format!("bytes={}-{}", range.start, range.end.saturating_sub(1)),
+                );
+            }
+            let response = request
+                .send()
+                .await
+                .map_err(|error| HttpError::Transport(error.to_string()))?;
+            let status = response.status().as_u16();
+            let total_size = response
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(parse_content_range_total)
+                .or_else(|| header_u64(response.headers(), CONTENT_LENGTH));
+            let body: Box<dyn ResponseBody> = Box::new(ReqwestBody { response });
+            Ok(HttpResponse {
+                status,
+                total_size,
+                body,
+            })
+        })
+    }
+}
+
+struct ReqwestBody {
+    response: reqwest::Response,
+}
+
+impl std::fmt::Debug for ReqwestBody {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ReqwestBody")
+    }
+}
+
+impl ResponseBody for ReqwestBody {
+    fn next_chunk(&mut self) -> HttpFuture<'_, Result<Option<Bytes>, HttpError>> {
+        Box::pin(async move {
+            self.response
+                .chunk()
+                .await
+                .map_err(|error| HttpError::Body(error.to_string()))
+        })
+    }
+}
+
+fn header_u64(
+    headers: &reqwest::header::HeaderMap,
+    name: reqwest::header::HeaderName,
+) -> Option<u64> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok())
+}
+
+/// Parses the total size from a `Content-Range: bytes 0-9/100` value.
+#[must_use]
+pub fn parse_content_range_total(value: &str) -> Option<u64> {
+    let (_, total) = value.rsplit_once('/')?;
+    if total.trim() == "*" {
+        return None;
+    }
+    total.trim().parse().ok()
+}
+
+/// Returns whether a status code represents success for a transfer.
+#[must_use]
+pub fn is_transfer_status(status: u16) -> bool {
+    StatusCode::from_u16(status).is_ok_and(|status| status.is_success())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_range_total_is_parsed() {
+        assert_eq!(parse_content_range_total("bytes 0-9/100"), Some(100));
+        assert_eq!(parse_content_range_total("bytes 0-9/*"), None);
+        assert_eq!(parse_content_range_total("junk"), None);
+    }
+
+    #[test]
+    fn transfer_status_accepts_only_success_codes() {
+        assert!(is_transfer_status(200));
+        assert!(is_transfer_status(206));
+        assert!(!is_transfer_status(416));
+        assert!(!is_transfer_status(404));
+    }
+}

@@ -1,0 +1,323 @@
+//! `downloads.json` persistence and restore mapping.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+use url::Url;
+
+use crate::features::downloads::error::DownloadError;
+use crate::features::downloads::model::download::Download;
+use crate::features::downloads::model::progress::Progress;
+use crate::features::downloads::model::queue::Queue;
+use crate::features::downloads::model::state::DownloadState;
+use crate::features::downloads::ports::DownloadStatePersistence;
+use crate::ids::DownloadId;
+use crate::ports::fs::FileSystem;
+
+/// Schema version of the download state file.
+pub const STATE_VERSION: u32 = 1;
+
+/// Result of restoring the queue from disk.
+#[derive(Debug, Clone)]
+pub struct RestoredDownloads {
+    /// Restored queue.
+    pub queue: Queue,
+    /// Catalog key for a recoverable problem, when any.
+    pub warning: Option<&'static str>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct StateFile {
+    version: u32,
+    downloads: Vec<DownloadRecord>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct DownloadRecord {
+    id: DownloadId,
+    source_url: String,
+    destination: String,
+    filename: String,
+    bandwidth_limit: Option<u64>,
+    state: DownloadState,
+    downloaded: u64,
+    total: Option<u64>,
+    segment_count: u32,
+    last_error: Option<String>,
+    created_at: i64,
+    updated_at: i64,
+}
+
+impl DownloadRecord {
+    fn from_download(download: &Download) -> Self {
+        Self {
+            id: download.id,
+            source_url: download.source_url.to_string(),
+            destination: download.destination.to_string_lossy().into_owned(),
+            filename: download.filename.clone(),
+            bandwidth_limit: download.bandwidth_limit,
+            state: download.state,
+            downloaded: download.progress.downloaded(),
+            total: download.progress.total(),
+            segment_count: download.segment_count,
+            last_error: download.last_error.clone(),
+            created_at: download.created_at.unix_timestamp(),
+            updated_at: download.updated_at.unix_timestamp(),
+        }
+    }
+
+    fn into_download(self) -> Option<Download> {
+        let state = self.state.restored()?;
+        let source_url = Url::parse(&self.source_url).ok()?;
+        let created_at = OffsetDateTime::from_unix_timestamp(self.created_at).ok()?;
+        let updated_at = OffsetDateTime::from_unix_timestamp(self.updated_at).ok()?;
+        let mut download = Download::new(
+            self.id,
+            source_url,
+            PathBuf::from(self.destination),
+            self.filename,
+            self.segment_count,
+            created_at,
+        );
+        download.bandwidth_limit = self.bandwidth_limit;
+        download.state = state;
+        download.progress = Progress::new(self.total);
+        let _ = download
+            .progress
+            .record(self.downloaded, self.total, time::Duration::ZERO, 0);
+        download.last_error = self.last_error;
+        download.updated_at = updated_at;
+        Some(download)
+    }
+}
+
+/// JSON adapter for `downloads.json`.
+#[derive(Debug, Clone)]
+pub struct DownloadStateStore<F: FileSystem> {
+    file_system: Arc<F>,
+    path: PathBuf,
+}
+
+impl<F: FileSystem> DownloadStateStore<F> {
+    /// Creates a store for one state file path.
+    #[must_use]
+    pub fn new(file_system: Arc<F>, path: PathBuf) -> Self {
+        Self { file_system, path }
+    }
+
+    /// Loads and restores the queue.
+    ///
+    /// A missing or unreadable file yields an empty queue with a warning, never
+    /// a partial queue.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DownloadError::Storage`] only when the file exists but cannot
+    /// be read.
+    pub fn load(&self) -> Result<RestoredDownloads, DownloadError> {
+        let text = self
+            .file_system
+            .read_to_string(&self.path)
+            .map_err(|error| DownloadError::Storage(error.to_string()))?;
+        let Some(text) = text else {
+            return Ok(RestoredDownloads {
+                queue: Queue::new(),
+                warning: Some("downloads.warning.missing_state"),
+            });
+        };
+        let Ok(file) = serde_json::from_str::<StateFile>(&text) else {
+            return Ok(RestoredDownloads {
+                queue: Queue::new(),
+                warning: Some("downloads.warning.corrupt_state"),
+            });
+        };
+        if file.version != STATE_VERSION {
+            return Ok(RestoredDownloads {
+                queue: Queue::new(),
+                warning: Some("downloads.warning.corrupt_state"),
+            });
+        }
+        let mut queue = Queue::new();
+        for record in file.downloads {
+            if let Some(download) = record.into_download() {
+                queue.add(download);
+            }
+        }
+        Ok(RestoredDownloads {
+            queue,
+            warning: None,
+        })
+    }
+
+    /// Saves the queue atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DownloadError::Storage`] when serialization or the write fails.
+    pub fn save(&self, queue: &Queue) -> Result<(), DownloadError> {
+        let file = StateFile {
+            version: STATE_VERSION,
+            downloads: queue
+                .ordered()
+                .iter()
+                .filter(|download| download.state != DownloadState::Added)
+                .map(DownloadRecord::from_download)
+                .collect(),
+        };
+        let encoded = serde_json::to_vec_pretty(&file)
+            .map_err(|error| DownloadError::Storage(error.to_string()))?;
+        self.file_system
+            .write_atomic(&self.path, &encoded)
+            .map_err(|error| DownloadError::Storage(error.to_string()))
+    }
+}
+
+impl<F: FileSystem + 'static> DownloadStatePersistence for DownloadStateStore<F> {
+    fn load(&self) -> Result<RestoredDownloads, DownloadError> {
+        Self::load(self)
+    }
+
+    fn save(&self, queue: &Queue) -> Result<(), DownloadError> {
+        Self::save(self, queue)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ports::fs::StdFileSystem;
+
+    fn download(seed: u128, state: DownloadState, created: i64) -> Download {
+        let mut download = Download::new(
+            DownloadId::from_uuid(uuid::Uuid::from_u128(seed)),
+            Url::parse("https://example.test/file.bin").expect("url"),
+            PathBuf::from("file.bin"),
+            "file.bin".to_owned(),
+            4,
+            OffsetDateTime::from_unix_timestamp(created).expect("time"),
+        );
+        download.state = state;
+        download.bandwidth_limit = Some(100);
+        download.last_error = Some("earlier failure".to_owned());
+        download
+            .progress
+            .record(10, Some(100), time::Duration::seconds(2), 5)
+            .expect("progress");
+        download
+    }
+
+    fn store() -> (tempfile::TempDir, DownloadStateStore<StdFileSystem>) {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("downloads.json");
+        (
+            directory,
+            DownloadStateStore::new(Arc::new(StdFileSystem), path),
+        )
+    }
+
+    #[test]
+    fn round_trip_preserves_every_documented_field() {
+        let (_directory, store) = store();
+        let mut queue = Queue::new();
+        queue.add(download(1, DownloadState::Completed, 10));
+
+        store.save(&queue).expect("save");
+        let restored = store.load().expect("load");
+
+        let item = &restored.queue.ordered()[0];
+        assert_eq!(item.id, queue.ordered()[0].id);
+        assert_eq!(item.source_url.as_str(), "https://example.test/file.bin");
+        assert_eq!(item.filename, "file.bin");
+        assert_eq!(item.bandwidth_limit, Some(100));
+        assert_eq!(item.state, DownloadState::Completed);
+        assert_eq!(item.progress.downloaded(), 10);
+        assert_eq!(item.progress.total(), Some(100));
+        assert_eq!(item.last_error.as_deref(), Some("earlier failure"));
+        assert!(restored.warning.is_none());
+    }
+
+    #[test]
+    fn restore_mapping_matches_the_persistence_table() {
+        let (_directory, store) = store();
+        let mut queue = Queue::new();
+        for (seed, state) in [
+            (1, DownloadState::Added),
+            (2, DownloadState::Queued),
+            (3, DownloadState::Running),
+            (4, DownloadState::Paused),
+            (5, DownloadState::Completed),
+            (6, DownloadState::Failed),
+            (7, DownloadState::Cancelled),
+        ] {
+            queue.add(download(seed, state, seed as i64));
+        }
+
+        store.save(&queue).expect("save");
+        let restored = store.load().expect("load");
+
+        let states: Vec<DownloadState> = restored
+            .queue
+            .ordered()
+            .iter()
+            .map(|item| item.state)
+            .collect();
+        assert_eq!(states.len(), 6);
+        assert_eq!(
+            states,
+            vec![
+                DownloadState::Paused,
+                DownloadState::Paused,
+                DownloadState::Paused,
+                DownloadState::Completed,
+                DownloadState::Failed,
+                DownloadState::Cancelled,
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_file_yields_an_empty_queue_and_a_warning() {
+        let (_directory, store) = store();
+
+        let restored = store.load().expect("load");
+
+        assert!(restored.queue.is_empty());
+        assert_eq!(restored.warning, Some("downloads.warning.missing_state"));
+    }
+
+    #[test]
+    fn corrupt_file_yields_an_empty_queue_and_a_warning() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("downloads.json");
+        std::fs::write(&path, "{not json").expect("write");
+        let store = DownloadStateStore::new(Arc::new(StdFileSystem), path);
+
+        let restored = store.load().expect("load");
+
+        assert!(restored.queue.is_empty());
+        assert_eq!(restored.warning, Some("downloads.warning.corrupt_state"));
+    }
+
+    #[test]
+    fn atomic_save_leaves_no_temporary_file() {
+        let (directory, store) = store();
+        store.save(&Queue::new()).expect("save");
+
+        assert!(directory.path().join("downloads.json").exists());
+        assert!(!directory.path().join("downloads.json.tmp").exists());
+    }
+
+    #[test]
+    fn added_state_is_never_written() {
+        let (directory, store) = store();
+        let mut queue = Queue::new();
+        queue.add(download(1, DownloadState::Added, 1));
+
+        store.save(&queue).expect("save");
+
+        let text = std::fs::read_to_string(directory.path().join("downloads.json")).expect("read");
+        assert!(!text.contains("added"));
+    }
+}

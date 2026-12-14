@@ -1,0 +1,394 @@
+//! Settings use cases: load, validate, persist and publish.
+
+use std::sync::Arc;
+
+use crate::dispatch::{
+    BoxFuture, Command, CommandError, CommandHandler, CommandId, Dispatcher, Event, EventBus,
+};
+use crate::features::settings::commands::{
+    SetLocale, SetLogLevel, SetMaxConcurrentDownloads, SetMaxDownloadSpeed, SetSegmentCount,
+    SetTheme, SetWebviewEnabled,
+};
+use crate::features::settings::events::{ConfigWarning, SettingsChanged};
+use crate::features::settings::model::{Config, ConfigError, SettingsSnapshot};
+use crate::features::settings::ports::{ConfigLoad, ConfigStore, LogLevelSink};
+
+/// Result of loading settings for the UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsLoad {
+    /// Current configuration snapshot.
+    pub snapshot: SettingsSnapshot,
+    /// Catalog keys for recoverable problems.
+    pub warnings: Vec<&'static str>,
+}
+
+/// Applies settings commands through the configuration store.
+pub struct SettingsService {
+    store: Arc<dyn ConfigStore>,
+    sink: Arc<dyn LogLevelSink>,
+    events: Arc<EventBus>,
+}
+
+impl std::fmt::Debug for SettingsService {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SettingsService")
+            .finish_non_exhaustive()
+    }
+}
+
+impl SettingsService {
+    /// Creates a service from its ports.
+    #[must_use]
+    pub fn new(
+        store: Arc<dyn ConfigStore>,
+        sink: Arc<dyn LogLevelSink>,
+        events: Arc<EventBus>,
+    ) -> Self {
+        Self {
+            store,
+            sink,
+            events,
+        }
+    }
+
+    /// Loads the current configuration and publishes load warnings.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError`] when the store cannot be read.
+    pub async fn load(&self) -> Result<SettingsLoad, ConfigError> {
+        let load = load_config(Arc::clone(&self.store)).await?;
+        let warnings = load
+            .warnings
+            .iter()
+            .map(|warning| warning.message_key())
+            .collect();
+        for warning in &load.warnings {
+            self.events.publish(Arc::new(ConfigWarning {
+                key: warning.message_key().to_owned(),
+            }));
+        }
+        Ok(SettingsLoad {
+            snapshot: load.config.snapshot(),
+            warnings,
+        })
+    }
+
+    /// Applies a settings command and returns events for the dispatcher.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed [`CommandError`] without changing persisted state when
+    /// the command is unknown or its value is invalid.
+    pub async fn apply(&self, command: &dyn Command) -> Result<Vec<Arc<dyn Event>>, CommandError> {
+        let load = load_config(Arc::clone(&self.store))
+            .await
+            .map_err(|error| config_read_error(&error))?;
+        let mut events: Vec<Arc<dyn Event>> = load
+            .warnings
+            .iter()
+            .map(|warning| {
+                Arc::new(ConfigWarning {
+                    key: warning.message_key().to_owned(),
+                }) as Arc<dyn Event>
+            })
+            .collect();
+        let mut config = load.config;
+        let log_level_changed = apply_to_config(&mut config, command)?;
+        save_config(Arc::clone(&self.store), config.clone())
+            .await
+            .map_err(config_write_error)?;
+        if log_level_changed {
+            self.sink
+                .set_level(config.log_level)
+                .map_err(|detail| CommandError::handler("errors.logging.init", detail))?;
+        }
+        events.push(Arc::new(SettingsChanged {
+            snapshot: config.snapshot(),
+        }));
+        tracing::info!(command = %command.id(), "settings updated");
+        Ok(events)
+    }
+}
+
+async fn load_config(store: Arc<dyn ConfigStore>) -> Result<ConfigLoad, ConfigError> {
+    tokio::task::spawn_blocking(move || store.load())
+        .await
+        .map_err(|error| ConfigError::Read(error.to_string()))?
+}
+
+async fn save_config(store: Arc<dyn ConfigStore>, config: Config) -> Result<(), ConfigError> {
+    tokio::task::spawn_blocking(move || store.save(&config))
+        .await
+        .map_err(|error| ConfigError::Write(error.to_string()))?
+}
+
+fn apply_to_config(config: &mut Config, command: &dyn Command) -> Result<bool, CommandError> {
+    let any = command.as_any();
+    if let Some(command) = any.downcast_ref::<SetLocale>() {
+        if command.locale.trim().is_empty() {
+            return Err(rejected("locale", "errors.config.invalid_value"));
+        }
+        command.locale.clone_into(&mut config.locale);
+        Ok(false)
+    } else if let Some(command) = any.downcast_ref::<SetTheme>() {
+        config.theme = command.theme;
+        Ok(false)
+    } else if let Some(command) = any.downcast_ref::<SetMaxConcurrentDownloads>() {
+        if command.value == 0 {
+            return Err(rejected(
+                "max_concurrent_downloads",
+                "errors.config.invalid_value",
+            ));
+        }
+        config.max_concurrent_downloads = command.value;
+        Ok(false)
+    } else if let Some(command) = any.downcast_ref::<SetMaxDownloadSpeed>() {
+        config.max_download_speed = command.value;
+        Ok(false)
+    } else if let Some(command) = any.downcast_ref::<SetSegmentCount>() {
+        if command.value == 0 {
+            return Err(rejected("segment_count", "errors.config.invalid_value"));
+        }
+        config.segment_count = command.value;
+        Ok(false)
+    } else if let Some(command) = any.downcast_ref::<SetWebviewEnabled>() {
+        config.webview_enabled = command.value;
+        Ok(false)
+    } else if let Some(command) = any.downcast_ref::<SetLogLevel>() {
+        config.log_level = command.level;
+        Ok(true)
+    } else {
+        Err(CommandError::Unknown(command.id()))
+    }
+}
+
+fn rejected(field: &str, message_key: &str) -> CommandError {
+    CommandError::rejected(message_key, field)
+}
+
+fn config_read_error(error: &ConfigError) -> CommandError {
+    CommandError::handler("errors.config.read", error.to_string())
+}
+
+fn config_write_error(error: ConfigError) -> CommandError {
+    match error {
+        ConfigError::InvalidValue { field, message_key } => {
+            CommandError::rejected(message_key, field)
+        }
+        other => CommandError::handler("errors.config.write", other.to_string()),
+    }
+}
+
+/// Registers every settings command with the dispatcher.
+pub fn register_handlers(dispatcher: &Dispatcher, service: Arc<SettingsService>) {
+    let handler: Arc<dyn CommandHandler> = Arc::new(SettingsHandlers { service });
+    for id in [
+        SetLocale::ID,
+        SetTheme::ID,
+        SetMaxConcurrentDownloads::ID,
+        SetMaxDownloadSpeed::ID,
+        SetSegmentCount::ID,
+        SetWebviewEnabled::ID,
+        SetLogLevel::ID,
+    ] {
+        dispatcher.register(id, Arc::clone(&handler));
+    }
+}
+
+struct SettingsHandlers {
+    service: Arc<SettingsService>,
+}
+
+impl CommandHandler for SettingsHandlers {
+    fn handle<'a>(
+        &'a self,
+        command: &'a dyn Command,
+    ) -> BoxFuture<'a, Result<Vec<Arc<dyn Event>>, CommandError>> {
+        Box::pin(async move { self.service.apply(command).await })
+    }
+}
+
+/// Returns every settings command identifier.
+#[must_use]
+pub fn command_ids() -> [CommandId; 7] {
+    [
+        SetLocale::ID,
+        SetTheme::ID,
+        SetMaxConcurrentDownloads::ID,
+        SetMaxDownloadSpeed::ID,
+        SetSegmentCount::ID,
+        SetWebviewEnabled::ID,
+        SetLogLevel::ID,
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::any::Any;
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::features::settings::model::{LogLevel, Theme};
+    use crate::features::settings::ports::ConfigWarningKind;
+    #[derive(Debug, Default)]
+    struct MemoryStore {
+        config: Mutex<Option<Config>>,
+        saves: Mutex<usize>,
+        warning: Mutex<Option<ConfigWarningKind>>,
+    }
+
+    impl ConfigStore for MemoryStore {
+        fn load(&self) -> Result<ConfigLoad, ConfigError> {
+            let config = self
+                .config
+                .lock()
+                .expect("lock")
+                .clone()
+                .unwrap_or_default();
+            let warnings = self
+                .warning
+                .lock()
+                .expect("lock")
+                .clone()
+                .map(|warning| vec![warning])
+                .unwrap_or_default();
+            Ok(ConfigLoad { config, warnings })
+        }
+
+        fn save(&self, config: &Config) -> Result<(), ConfigError> {
+            *self.config.lock().expect("lock") = Some(config.clone());
+            *self.saves.lock().expect("lock") += 1;
+            Ok(())
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct RecordingSink {
+        levels: Mutex<Vec<LogLevel>>,
+    }
+
+    impl LogLevelSink for RecordingSink {
+        fn set_level(&self, level: LogLevel) -> Result<(), String> {
+            self.levels.lock().expect("lock").push(level);
+            Ok(())
+        }
+    }
+
+    fn service() -> (Arc<SettingsService>, Arc<MemoryStore>, Arc<RecordingSink>) {
+        let store = Arc::new(MemoryStore::default());
+        let sink = Arc::new(RecordingSink::default());
+        let service = Arc::new(SettingsService::new(
+            Arc::clone(&store) as Arc<dyn ConfigStore>,
+            Arc::clone(&sink) as Arc<dyn LogLevelSink>,
+            Arc::new(EventBus::new(16)),
+        ));
+        (service, store, sink)
+    }
+
+    #[tokio::test]
+    async fn valid_theme_change_is_persisted_and_emitted() {
+        let (service, store, _sink) = service();
+
+        let events = service
+            .apply(&SetTheme { theme: Theme::Dark })
+            .await
+            .expect("apply succeeds");
+
+        assert_eq!(
+            store.config.lock().expect("lock").as_ref().map(|c| c.theme),
+            Some(Theme::Dark)
+        );
+        assert_eq!(*store.saves.lock().expect("lock"), 1);
+        assert!(events.iter().any(|event| event.name() == "SettingsChanged"));
+    }
+
+    #[tokio::test]
+    async fn invalid_segment_count_is_rejected_without_saving() {
+        let (service, store, _sink) = service();
+
+        let result = service.apply(&SetSegmentCount { value: 0 }).await;
+
+        assert!(matches!(result, Err(CommandError::Rejected { .. })));
+        assert_eq!(*store.saves.lock().expect("lock"), 0);
+    }
+
+    #[tokio::test]
+    async fn invalid_concurrent_downloads_is_rejected() {
+        let (service, store, _sink) = service();
+
+        let result = service.apply(&SetMaxConcurrentDownloads { value: 0 }).await;
+
+        assert!(matches!(result, Err(CommandError::Rejected { .. })));
+        assert_eq!(*store.saves.lock().expect("lock"), 0);
+    }
+
+    #[tokio::test]
+    async fn empty_locale_is_rejected() {
+        let (service, _store, _sink) = service();
+
+        let result = service
+            .apply(&SetLocale {
+                locale: " ".to_owned(),
+            })
+            .await;
+
+        assert!(matches!(result, Err(CommandError::Rejected { .. })));
+    }
+
+    #[tokio::test]
+    async fn log_level_change_applies_to_the_sink() {
+        let (service, _store, sink) = service();
+
+        service
+            .apply(&SetLogLevel {
+                level: LogLevel::Debug,
+            })
+            .await
+            .expect("apply succeeds");
+
+        assert_eq!(*sink.levels.lock().expect("lock"), vec![LogLevel::Debug]);
+    }
+
+    #[tokio::test]
+    async fn unknown_command_returns_unknown_error() {
+        let (service, _store, _sink) = service();
+
+        let result = service.apply(&Unknown).await;
+
+        assert!(matches!(result, Err(CommandError::Unknown(_))));
+    }
+
+    #[tokio::test]
+    async fn load_publishes_config_warnings() {
+        let warnings = EventBus::new(8);
+        let mut subscription = warnings.subscribe();
+        let store = Arc::new(MemoryStore::default());
+        *store.warning.lock().expect("lock") = Some(ConfigWarningKind::Malformed);
+        let service = SettingsService::new(
+            Arc::clone(&store) as Arc<dyn ConfigStore>,
+            Arc::new(RecordingSink::default()),
+            Arc::new(warnings),
+        );
+
+        let load = service.load().await.expect("load succeeds");
+
+        assert_eq!(load.warnings, vec!["config.warning.malformed"]);
+        let event = subscription.recv().await.expect("warning event");
+        assert_eq!(event.name(), "ConfigWarning");
+    }
+
+    #[derive(Debug)]
+    struct Unknown;
+
+    impl Command for Unknown {
+        fn id(&self) -> CommandId {
+            CommandId::new("settings.unknown")
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+}

@@ -1,0 +1,160 @@
+//! Commands owned by the settings feature.
+
+use std::any::Any;
+
+use crate::dispatch::{Command, CommandId};
+use crate::features::settings::model::Theme;
+
+/// Changes the interface language.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetLocale {
+    /// New locale name.
+    pub locale: String,
+}
+
+impl SetLocale {
+    /// Stable command identifier.
+    pub const ID: CommandId = CommandId::new("settings.set_locale");
+}
+
+impl Command for SetLocale {
+    fn id(&self) -> CommandId {
+        Self::ID
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Changes the colour theme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetTheme {
+    /// New theme.
+    pub theme: Theme,
+}
+
+impl SetTheme {
+    /// Stable command identifier.
+    pub const ID: CommandId = CommandId::new("settings.set_theme");
+}
+
+impl Command for SetTheme {
+    fn id(&self) -> CommandId {
+        Self::ID
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Changes the running download limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetMaxConcurrentDownloads {
+    /// New positive limit.
+    pub value: u32,
+}
+
+impl SetMaxConcurrentDownloads {
+    /// Stable command identifier.
+    pub const ID: CommandId = CommandId::new("settings.set_max_concurrent_downloads");
+}
+
+impl Command for SetMaxConcurrentDownloads {
+    fn id(&self) -> CommandId {
+        Self::ID
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Changes the aggregate bandwidth cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetMaxDownloadSpeed {
+    /// New cap in bytes per second; `0` removes the cap.
+    pub value: u64,
+}
+
+impl SetMaxDownloadSpeed {
+    /// Stable command identifier.
+    pub const ID: CommandId = CommandId::new("settings.set_max_download_speed");
+}
+
+impl Command for SetMaxDownloadSpeed {
+    fn id(&self) -> CommandId {
+        Self::ID
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Changes the segment count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetSegmentCount {
+    /// New positive segment count.
+    pub value: u32,
+}
+
+impl SetSegmentCount {
+    /// Stable command identifier.
+    pub const ID: CommandId = CommandId::new("settings.set_segment_count");
+}
+
+impl Command for SetSegmentCount {
+    fn id(&self) -> CommandId {
+        Self::ID
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Shows or hides the embedded browser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetWebviewEnabled {
+    /// New visibility.
+    pub value: bool,
+}
+
+impl SetWebviewEnabled {
+    /// Stable command identifier.
+    pub const ID: CommandId = CommandId::new("settings.set_webview_enabled");
+}
+
+impl Command for SetWebviewEnabled {
+    fn id(&self) -> CommandId {
+        Self::ID
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Changes the minimum log level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetLogLevel {
+    /// New level.
+    pub level: crate::features::settings::model::LogLevel,
+}
+
+impl SetLogLevel {
+    /// Stable command identifier.
+    pub const ID: CommandId = CommandId::new("settings.set_log_level");
+}
+
+impl Command for SetLogLevel {
+    fn id(&self) -> CommandId {
+        Self::ID
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}

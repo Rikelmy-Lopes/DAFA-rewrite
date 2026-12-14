@@ -1,0 +1,58 @@
+//! Ports owned by the settings feature.
+
+use crate::features::settings::model::{Config, ConfigError, LogLevel};
+
+/// Reason a configuration warning was raised.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigWarningKind {
+    /// The file was not valid JSON or not a JSON object.
+    Malformed,
+    /// The file declared an unsupported schema version.
+    UnsupportedVersion,
+    /// A single known field was invalid and its default was used.
+    InvalidField(String),
+}
+
+impl ConfigWarningKind {
+    /// Returns the catalog key that describes the warning.
+    #[must_use]
+    pub fn message_key(&self) -> &'static str {
+        match self {
+            Self::Malformed => "config.warning.malformed",
+            Self::UnsupportedVersion => "config.warning.unsupported_version",
+            Self::InvalidField(_) => "config.warning.invalid_field",
+        }
+    }
+}
+
+/// Result of loading configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigLoad {
+    /// Loaded or defaulted configuration.
+    pub config: Config,
+    /// Recoverable problems found while loading.
+    pub warnings: Vec<ConfigWarningKind>,
+}
+
+/// Loads and saves configuration.
+pub trait ConfigStore: Send + Sync {
+    /// Loads the configuration, creating defaults when the file is missing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError`] when the file cannot be read or created.
+    fn load(&self) -> Result<ConfigLoad, ConfigError>;
+
+    /// Saves the configuration atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError`] when validation or the write fails.
+    fn save(&self, config: &Config) -> Result<(), ConfigError>;
+}
+
+/// Applies a log level to a running logger.
+pub trait LogLevelSink: Send + Sync {
+    /// Changes the minimum level of the running subscriber.
+    fn set_level(&self, level: LogLevel) -> Result<(), String>;
+}

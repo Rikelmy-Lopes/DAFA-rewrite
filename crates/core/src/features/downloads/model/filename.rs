@@ -1,0 +1,182 @@
+//! Filename derivation and collision suffixing.
+
+use std::path::Path;
+
+use percent_encoding::percent_decode_str;
+use url::Url;
+
+/// Fallback filename when neither headers nor the URL provide one.
+pub const FALLBACK_FILENAME: &str = "download";
+
+/// Extracts the filename from a `Content-Disposition` header value.
+#[must_use]
+pub fn filename_from_content_disposition(value: &str) -> Option<String> {
+    let mut plain = None;
+    let mut encoded = None;
+    for parameter in value.split(';').skip(1) {
+        let Some((name, raw)) = parameter.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        if name.eq_ignore_ascii_case("filename*") {
+            encoded = Some(decode_extended(raw.trim()));
+        } else if name.eq_ignore_ascii_case("filename") {
+            plain = Some(unquote(raw.trim()).to_owned());
+        }
+    }
+    let filename = encoded.or(plain)?;
+    sanitize_filename(&filename)
+}
+
+/// Extracts the last non-empty path segment of a URL, percent-decoded.
+#[must_use]
+pub fn filename_from_url(url: &Url) -> Option<String> {
+    let segment = url
+        .path_segments()
+        .and_then(|segments| segments.rev().find(|segment| !segment.is_empty()))?;
+    let decoded = percent_decode_str(segment).decode_utf8_lossy();
+    sanitize_filename(&decoded)
+}
+
+/// Returns a filename that does not collide with an existing name.
+#[must_use]
+pub fn unique_filename(base: &str, exists: &dyn Fn(&str) -> bool) -> String {
+    if !exists(base) {
+        return base.to_owned();
+    }
+    let extension = Path::new(base)
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .map(str::to_owned);
+    let stem = extension.as_ref().map_or(base, |extension| {
+        base.strip_suffix(&format!(".{extension}")).unwrap_or(base)
+    });
+    let mut suffix = 1_u32;
+    loop {
+        let candidate = match &extension {
+            Some(extension) => format!("{stem}-{suffix}.{extension}"),
+            None => format!("{stem}-{suffix}"),
+        };
+        if !exists(&candidate) {
+            return candidate;
+        }
+        suffix = suffix.saturating_add(1);
+    }
+}
+
+/// Resolves the destination filename from headers, URL and existing names.
+#[must_use]
+pub fn resolve_filename(
+    content_disposition: Option<&str>,
+    url: &Url,
+    exists: &dyn Fn(&str) -> bool,
+) -> String {
+    let base = content_disposition
+        .and_then(filename_from_content_disposition)
+        .or_else(|| filename_from_url(url))
+        .unwrap_or_else(|| FALLBACK_FILENAME.to_owned());
+    unique_filename(&base, exists)
+}
+
+fn decode_extended(raw: &str) -> String {
+    let raw = unquote(raw);
+    let encoded = raw.split_once("''").map_or(raw, |(_, encoded)| encoded);
+    percent_decode_str(encoded).decode_utf8_lossy().into_owned()
+}
+
+fn unquote(value: &str) -> &str {
+    value
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+        .unwrap_or(value)
+}
+
+fn sanitize_filename(value: &str) -> Option<String> {
+    let replaced: String = value
+        .chars()
+        .map(|character| match character {
+            '/' | '\\' | ':' | '\0' => '_',
+            character if character.is_control() => '_',
+            character => character,
+        })
+        .collect();
+    let trimmed = replaced.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_content_disposition_filename_is_used() {
+        let result = filename_from_content_disposition("attachment; filename=\"report.pdf\"");
+
+        assert_eq!(result.as_deref(), Some("report.pdf"));
+    }
+
+    #[test]
+    fn encoded_content_disposition_filename_wins() {
+        let result = filename_from_content_disposition(
+            "attachment; filename=\"fallback.pdf\"; filename*=UTF-8''my%20report.pdf",
+        );
+
+        assert_eq!(result.as_deref(), Some("my report.pdf"));
+    }
+
+    #[test]
+    fn unquoted_content_disposition_filename_is_accepted() {
+        let result = filename_from_content_disposition("attachment; filename=plain.txt");
+
+        assert_eq!(result.as_deref(), Some("plain.txt"));
+    }
+
+    #[test]
+    fn url_fallback_uses_decoded_last_segment() {
+        let url = Url::parse("https://example.test/files/my%20archive.zip?token=secret#part")
+            .expect("url");
+
+        assert_eq!(filename_from_url(&url).as_deref(), Some("my archive.zip"));
+    }
+
+    #[test]
+    fn url_without_a_path_segment_has_no_filename() {
+        let url = Url::parse("https://example.test/").expect("url");
+
+        assert_eq!(filename_from_url(&url), None);
+    }
+
+    #[test]
+    fn collision_suffix_goes_before_the_extension() {
+        let exists = |name: &str| matches!(name, "report.pdf" | "report-1.pdf");
+
+        assert_eq!(unique_filename("report.pdf", &exists), "report-2.pdf");
+    }
+
+    #[test]
+    fn collision_suffix_goes_after_a_name_without_extension() {
+        let exists = |name: &str| name == "README";
+
+        assert_eq!(unique_filename("README", &exists), "README-1");
+    }
+
+    #[test]
+    fn missing_metadata_falls_back_to_a_constant_name() {
+        let url = Url::parse("https://example.test/").expect("url");
+
+        let result = resolve_filename(None, &url, &|_| false);
+
+        assert_eq!(result, FALLBACK_FILENAME);
+    }
+
+    #[test]
+    fn path_separators_are_removed_from_header_names() {
+        let result = filename_from_content_disposition("attachment; filename=\"../evil.sh\"");
+
+        assert_eq!(result.as_deref(), Some(".._evil.sh"));
+    }
+}

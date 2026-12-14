@@ -16,7 +16,7 @@ Written in Rust with [eframe](https://github.com/emilk/egui) / [egui](https://gi
 
 ## Status
 
-Early scaffolding. The documents describe the target design; code follows them.
+Early scaffolding. The documents describe the target design; code follows them. The headless `dafa-core` crate is implemented; see [docs/status.md](docs/status.md) for exact state.
 
 ## Requirements
 

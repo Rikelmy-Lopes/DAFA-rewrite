@@ -1,0 +1,163 @@
+//! Segment model and splitting rules.
+
+use crate::ports::net::ByteRange;
+
+/// Minimum bytes per segment. Segments are never smaller than this.
+pub const MIN_SEGMENT_SIZE: u64 = 1_048_576;
+
+/// Lifecycle of one segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SegmentStatus {
+    /// No bytes have been written.
+    Pending,
+    /// Bytes are being written.
+    Running,
+    /// Every byte of the range is on disk.
+    Complete,
+}
+
+/// One byte range of a segmented transfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Segment {
+    /// Zero-based segment index.
+    pub index: u32,
+    /// Byte range covered by this segment.
+    pub range: ByteRange,
+    /// Bytes already written at the start of the range.
+    pub offset: u64,
+    /// Current status.
+    pub status: SegmentStatus,
+}
+
+impl Segment {
+    /// Creates a pending segment.
+    #[must_use]
+    pub const fn new(index: u32, range: ByteRange) -> Self {
+        Self {
+            index,
+            range,
+            offset: 0,
+            status: SegmentStatus::Pending,
+        }
+    }
+
+    /// Returns the bytes already written.
+    #[must_use]
+    pub const fn written(&self) -> u64 {
+        self.offset
+    }
+
+    /// Advances the written offset by `bytes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `false` when the advance would pass the end of the range; the
+    /// segment is unchanged in that case.
+    pub fn advance(&mut self, bytes: u64) -> bool {
+        let next = self.offset.saturating_add(bytes);
+        if next > self.range.len() {
+            return false;
+        }
+        self.offset = next;
+        self.status = if self.offset == self.range.len() {
+            SegmentStatus::Complete
+        } else {
+            SegmentStatus::Running
+        };
+        true
+    }
+
+    /// Returns the absolute file offset of the next byte to write.
+    #[must_use]
+    pub const fn file_offset(&self) -> u64 {
+        self.range.start + self.offset
+    }
+
+    /// Returns the remaining byte count.
+    #[must_use]
+    pub const fn remaining(&self) -> u64 {
+        self.range.len().saturating_sub(self.offset)
+    }
+}
+
+/// Splits a total size into equal segments with a shorter last segment.
+///
+/// An unknown or zero total produces one segment. The requested count is a
+/// target: fewer segments are used when the split would fall below
+/// [`MIN_SEGMENT_SIZE`].
+#[must_use]
+pub fn split(total: Option<u64>, segment_count: u32) -> Vec<Segment> {
+    let Some(total) = total.filter(|total| *total > 0) else {
+        return vec![Segment::new(0, ByteRange::new(0, 0))];
+    };
+    let by_size = total / MIN_SEGMENT_SIZE;
+    let count = u64::from(segment_count.max(1)).min(by_size.max(1));
+    let size = total / count;
+    let mut segments = Vec::new();
+    let mut start = 0;
+    for index in 0..count {
+        let end = if index + 1 == count {
+            total
+        } else {
+            start + size
+        };
+        let Ok(index) = u32::try_from(index) else {
+            break;
+        };
+        segments.push(Segment::new(index, ByteRange::new(start, end)));
+        start = end;
+    }
+    segments
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_division_splits_evenly() {
+        let segments = split(Some(4 * MIN_SEGMENT_SIZE), 4);
+
+        assert_eq!(segments.len(), 4);
+        for segment in &segments {
+            assert_eq!(segment.range.len(), MIN_SEGMENT_SIZE);
+        }
+    }
+
+    #[test]
+    fn remainder_lands_in_the_last_segment() {
+        let segments = split(Some(4 * MIN_SEGMENT_SIZE + 3), 4);
+
+        assert_eq!(segments.len(), 4);
+        assert_eq!(segments[3].range.len(), MIN_SEGMENT_SIZE + 3);
+        assert_eq!(segments[3].range.end, 4 * MIN_SEGMENT_SIZE + 3);
+    }
+
+    #[test]
+    fn fewer_segments_are_used_below_the_minimum_size() {
+        let segments = split(Some(MIN_SEGMENT_SIZE / 2), 4);
+
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].range, ByteRange::new(0, MIN_SEGMENT_SIZE / 2));
+    }
+
+    #[test]
+    fn unknown_total_produces_a_single_segment() {
+        assert_eq!(split(None, 8).len(), 1);
+        assert_eq!(split(Some(0), 8).len(), 1);
+    }
+
+    #[test]
+    fn advancing_past_the_range_is_rejected() {
+        let mut segment = Segment::new(0, ByteRange::new(0, 10));
+
+        assert!(segment.advance(4));
+        assert_eq!(segment.status, SegmentStatus::Running);
+        assert!(!segment.advance(7));
+        assert_eq!(segment.offset, 4);
+        assert!(segment.advance(6));
+        assert_eq!(segment.status, SegmentStatus::Complete);
+        assert_eq!(segment.file_offset(), 10);
+    }
+}

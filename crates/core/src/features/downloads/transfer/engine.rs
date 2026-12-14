@@ -1,0 +1,742 @@
+//! Transfer engine: mode selection, retries, progress and completion.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use time::OffsetDateTime;
+use tokio::sync::mpsc::unbounded_channel;
+use url::Url;
+
+use crate::clock::Clock;
+use crate::dispatch::EventBus;
+use crate::features::downloads::error::DownloadError;
+use crate::features::downloads::events::DownloadProgress;
+use crate::features::downloads::model::segment::{split, Segment};
+use crate::features::downloads::transfer::{
+    segmented, single_stream, SegmentCheckpoint, TransferError,
+};
+use crate::ids::DownloadId;
+use crate::ports::fs::StoragePort;
+use crate::ports::net::HttpPort;
+
+/// Bounded retry policy with exponential backoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryPolicy {
+    /// Maximum number of attempts, including the first.
+    pub max_attempts: u32,
+    /// Backoff before the second attempt.
+    pub initial_backoff: Duration,
+    /// Upper bound for backoff.
+    pub max_backoff: Duration,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: 3,
+            initial_backoff: Duration::from_secs(1),
+            max_backoff: Duration::from_secs(30),
+        }
+    }
+}
+
+impl RetryPolicy {
+    /// Returns the backoff before attempt `attempt`, counting from one.
+    #[must_use]
+    pub fn backoff_for(&self, attempt: u32) -> Duration {
+        let exponent = attempt.saturating_sub(2).min(16);
+        self.initial_backoff
+            .saturating_mul(1_u32 << exponent)
+            .min(self.max_backoff)
+    }
+}
+
+/// Everything the engine needs for one transfer attempt.
+#[derive(Debug, Clone)]
+pub struct TransferRequest {
+    /// Download identifier.
+    pub id: DownloadId,
+    /// Source URL.
+    pub url: Url,
+    /// Destination file.
+    pub destination: PathBuf,
+    /// Total size reported by the server.
+    pub total: Option<u64>,
+    /// Sequential resume offset for single-stream transfers.
+    pub resume_from: u64,
+    /// Target segment count.
+    pub segment_count: u32,
+    /// Whether the server advertises range support.
+    pub supports_ranges: bool,
+    /// Saved segments for a segmented resume.
+    pub saved_segments: Vec<Segment>,
+}
+
+/// Result of a successful transfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransferOutcome {
+    /// Bytes present in the destination.
+    pub downloaded: u64,
+    /// Total size, when known.
+    pub total: Option<u64>,
+}
+
+/// Runs transfers through the HTTP and storage ports.
+pub struct TransferEngine {
+    http: Arc<dyn HttpPort>,
+    storage: Arc<dyn StoragePort>,
+    events: Arc<EventBus>,
+    clock: Arc<dyn Clock>,
+    progress_interval: time::Duration,
+    retry: RetryPolicy,
+    checkpoint: Option<Arc<dyn SegmentCheckpoint>>,
+}
+
+impl std::fmt::Debug for TransferEngine {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TransferEngine")
+            .field("retry", &self.retry)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TransferEngine {
+    /// Creates an engine with default retry and progress settings.
+    #[must_use]
+    pub fn new(
+        http: Arc<dyn HttpPort>,
+        storage: Arc<dyn StoragePort>,
+        events: Arc<EventBus>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            http,
+            storage,
+            events,
+            clock,
+            progress_interval: time::Duration::milliseconds(250),
+            retry: RetryPolicy::default(),
+            checkpoint: None,
+        }
+    }
+
+    /// Attaches a segment checkpoint sink used to persist resume state.
+    #[must_use]
+    pub fn with_checkpoint(mut self, checkpoint: Arc<dyn SegmentCheckpoint>) -> Self {
+        self.checkpoint = Some(checkpoint);
+        self
+    }
+
+    /// Replaces the retry policy.
+    #[must_use]
+    pub fn with_retry(mut self, retry: RetryPolicy) -> Self {
+        self.retry = retry;
+        self
+    }
+
+    /// Replaces the progress coalescing interval.
+    #[must_use]
+    pub fn with_progress_interval(mut self, interval: time::Duration) -> Self {
+        self.progress_interval = interval;
+        self
+    }
+
+    /// Transfers the download, retrying retryable failures.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransferError`] when the transfer fails or is cancelled.
+    pub async fn transfer(
+        &self,
+        request: &TransferRequest,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<TransferOutcome, TransferError> {
+        let mut attempt = 1;
+        loop {
+            match self.attempt(request, &cancel).await {
+                Ok(outcome) => return Ok(outcome),
+                Err(error) => {
+                    if !error.retryable()
+                        || attempt >= self.retry.max_attempts
+                        || cancel.load(Ordering::Relaxed)
+                    {
+                        return Err(error);
+                    }
+                    let delay = self.retry.backoff_for(attempt);
+                    tracing::warn!(?error, attempt, ?delay, "retrying transfer");
+                    tokio::time::sleep(delay).await;
+                    attempt += 1;
+                }
+            }
+        }
+    }
+
+    async fn attempt(
+        &self,
+        request: &TransferRequest,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<TransferOutcome, TransferError> {
+        let segments = if request.saved_segments.is_empty() {
+            split(request.total, request.segment_count)
+        } else {
+            request.saved_segments.clone()
+        };
+        let segmented_mode =
+            request.supports_ranges && request.total.is_some() && segments.len() > 1;
+        if segmented_mode {
+            return self
+                .attempt_segmented(request, segments, Arc::clone(cancel))
+                .await;
+        }
+        self.attempt_single(request, cancel.as_ref()).await
+    }
+
+    async fn attempt_single(
+        &self,
+        request: &TransferRequest,
+        cancel: &AtomicBool,
+    ) -> Result<TransferOutcome, TransferError> {
+        let started_at = self.clock.now();
+        let mut downloaded = request.resume_from;
+        let mut coalescer = crate::dispatch::ProgressCoalescer::new(self.progress_interval);
+        let outcome = single_stream::run(
+            self.http.as_ref(),
+            self.storage.as_ref(),
+            request,
+            cancel,
+            &mut |length| {
+                downloaded = downloaded.saturating_add(length);
+                if coalescer.push(self.clock.now(), ()).is_some() {
+                    self.publish_progress(request, downloaded, started_at);
+                }
+            },
+        )
+        .await?;
+        self.publish_progress(request, outcome, started_at);
+        Ok(TransferOutcome {
+            downloaded: outcome,
+            total: request.total,
+        })
+    }
+
+    async fn attempt_segmented(
+        &self,
+        request: &TransferRequest,
+        segments: Vec<Segment>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<TransferOutcome, TransferError> {
+        let total = request.total.ok_or_else(|| {
+            TransferError::Http(crate::ports::net::HttpError::Body(
+                "segmented transfer needs a total size".to_owned(),
+            ))
+        })?;
+        self.storage.preallocate(&request.destination, total)?;
+        let started_at = self.clock.now();
+        let (sender, mut receiver) = unbounded_channel();
+        let run = segmented::run(
+            Arc::clone(&self.http),
+            Arc::clone(&self.storage),
+            segmented::SegmentRequest {
+                id: request.id,
+                url: request.url.clone(),
+                destination: request.destination.clone(),
+                segments,
+            },
+            Arc::clone(&cancel),
+            sender,
+            self.checkpoint.clone(),
+        );
+        let mut downloaded = 0_u64;
+        let mut coalescer = crate::dispatch::ProgressCoalescer::new(self.progress_interval);
+        let pump = async {
+            while let Some(length) = receiver.recv().await {
+                downloaded = downloaded.saturating_add(length);
+                if coalescer.push(self.clock.now(), ()).is_some() {
+                    self.publish_progress(request, downloaded, started_at);
+                }
+            }
+        };
+        let (result, ()) = tokio::join!(run, pump);
+        let _ = result?;
+        self.storage.sync(&request.destination)?;
+        self.publish_progress(request, total, started_at);
+        Ok(TransferOutcome {
+            downloaded: total,
+            total: Some(total),
+        })
+    }
+
+    fn publish_progress(
+        &self,
+        request: &TransferRequest,
+        downloaded: u64,
+        started_at: OffsetDateTime,
+    ) {
+        let elapsed = self.clock.now() - started_at;
+        let seconds = elapsed.whole_seconds().max(1);
+        let speed = downloaded / u64::try_from(seconds).unwrap_or(1);
+        self.events.publish(Arc::new(DownloadProgress {
+            id: request.id,
+            downloaded,
+            total: request.total,
+            elapsed_seconds: seconds,
+            speed,
+        }));
+    }
+}
+
+impl From<TransferError> for DownloadError {
+    fn from(error: TransferError) -> Self {
+        match error {
+            TransferError::Storage(error) => Self::Storage(error.to_string()),
+            TransferError::Cancelled => Self::Cancelled,
+            TransferError::Http(error) => Self::Transfer(error.to_string()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::path::Path;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Mutex;
+
+    use bytes::Bytes;
+
+    use super::*;
+    use crate::clock::Clock;
+    use crate::ports::fs::StorageError;
+    use crate::ports::net::{
+        ByteRange, HeadResponse, HttpError, HttpFuture, HttpResponse, ResponseBody,
+    };
+
+    #[derive(Debug)]
+    struct FixedClock(OffsetDateTime);
+
+    impl Clock for FixedClock {
+        fn now(&self) -> OffsetDateTime {
+            self.0
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct MemoryStorage {
+        data: Mutex<Vec<u8>>,
+        ops: Mutex<Vec<String>>,
+        fail_writes: Mutex<bool>,
+    }
+
+    impl StoragePort for MemoryStorage {
+        fn preallocate(&self, _path: &Path, size: u64) -> Result<(), StorageError> {
+            self.ops
+                .lock()
+                .expect("lock")
+                .push(format!("preallocate:{size}"));
+            self.data
+                .lock()
+                .expect("lock")
+                .resize(usize::try_from(size).unwrap_or(usize::MAX), 0);
+            Ok(())
+        }
+
+        fn write_at(&self, _path: &Path, offset: u64, data: &[u8]) -> Result<(), StorageError> {
+            if *self.fail_writes.lock().expect("lock") {
+                return Err(StorageError::Io("disk full".to_owned()));
+            }
+            self.ops.lock().expect("lock").push("write_at".to_owned());
+            let mut buffer = self.data.lock().expect("lock");
+            let start = usize::try_from(offset).unwrap_or(usize::MAX);
+            let end = start.saturating_add(data.len());
+            if buffer.len() < end {
+                buffer.resize(end, 0);
+            }
+            buffer[start..end].copy_from_slice(data);
+            Ok(())
+        }
+
+        fn append(&self, _path: &Path, data: &[u8]) -> Result<(), StorageError> {
+            if *self.fail_writes.lock().expect("lock") {
+                return Err(StorageError::Io("disk full".to_owned()));
+            }
+            self.ops.lock().expect("lock").push("append".to_owned());
+            self.data.lock().expect("lock").extend_from_slice(data);
+            Ok(())
+        }
+
+        fn sync(&self, _path: &Path) -> Result<(), StorageError> {
+            Ok(())
+        }
+
+        fn truncate(&self, _path: &Path, size: u64) -> Result<(), StorageError> {
+            self.data
+                .lock()
+                .expect("lock")
+                .truncate(usize::try_from(size).unwrap_or(0));
+            Ok(())
+        }
+
+        fn delete(&self, _path: &Path) -> Result<(), StorageError> {
+            self.data.lock().expect("lock").clear();
+            Ok(())
+        }
+
+        fn len(&self, _path: &Path) -> Result<u64, StorageError> {
+            Ok(u64::try_from(self.data.lock().expect("lock").len()).unwrap_or(u64::MAX))
+        }
+    }
+
+    struct Body(VecDeque<Vec<u8>>);
+
+    impl ResponseBody for Body {
+        fn next_chunk(&mut self) -> HttpFuture<'_, Result<Option<Bytes>, HttpError>> {
+            Box::pin(async move { Ok(self.0.pop_front().map(Bytes::from)) })
+        }
+    }
+
+    struct RangeHttp {
+        data: Vec<u8>,
+        supports_ranges: bool,
+        total: Option<u64>,
+        ranges: Mutex<Vec<Option<ByteRange>>>,
+    }
+
+    impl RangeHttp {
+        fn new(data: Vec<u8>, supports_ranges: bool) -> Self {
+            Self {
+                total: Some(u64::try_from(data.len()).unwrap_or(0)),
+                data,
+                supports_ranges,
+                ranges: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl HttpPort for RangeHttp {
+        fn head(&self, _url: &Url) -> HttpFuture<'_, Result<HeadResponse, HttpError>> {
+            Box::pin(async move {
+                Ok(HeadResponse {
+                    total_size: self.total,
+                    filename: None,
+                    supports_ranges: self.supports_ranges,
+                })
+            })
+        }
+
+        fn get(
+            &self,
+            _url: &Url,
+            range: Option<ByteRange>,
+        ) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
+            self.ranges.lock().expect("lock").push(range);
+            let (status, body) = match range {
+                Some(range) => {
+                    let start = usize::try_from(range.start).unwrap_or(0);
+                    let end = usize::try_from(range.end).unwrap_or(self.data.len());
+                    (
+                        206,
+                        self.data[start.min(end)..end.min(self.data.len())].to_vec(),
+                    )
+                }
+                None => (200, self.data.clone()),
+            };
+            let total = self.total;
+            Box::pin(async move {
+                Ok(HttpResponse {
+                    status,
+                    total_size: total,
+                    body: Box::new(Body(VecDeque::from([body]))),
+                })
+            })
+        }
+    }
+
+    struct FailingHttp {
+        failures: AtomicUsize,
+        status: u16,
+        attempts: AtomicUsize,
+    }
+
+    impl HttpPort for FailingHttp {
+        fn head(&self, _url: &Url) -> HttpFuture<'_, Result<HeadResponse, HttpError>> {
+            Box::pin(async { Err(HttpError::Transport("unused".to_owned())) })
+        }
+
+        fn get(
+            &self,
+            _url: &Url,
+            _range: Option<ByteRange>,
+        ) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
+            self.attempts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let remaining = self.failures.load(std::sync::atomic::Ordering::SeqCst);
+            let status = self.status;
+            Box::pin(async move {
+                if remaining > 0 {
+                    Err(HttpError::Transport("connection reset".to_owned()))
+                } else if status == 200 {
+                    Ok(HttpResponse {
+                        status: 200,
+                        total_size: Some(2),
+                        body: Box::new(Body(VecDeque::from([b"ok".to_vec()]))),
+                    })
+                } else {
+                    Err(HttpError::Status(status))
+                }
+            })
+        }
+    }
+
+    fn request(total: Option<u64>, supports_ranges: bool) -> TransferRequest {
+        TransferRequest {
+            id: DownloadId::from_uuid(uuid::Uuid::from_u128(1)),
+            url: Url::parse("https://example.test/file.bin").expect("url"),
+            destination: PathBuf::from("file.bin"),
+            total,
+            resume_from: 0,
+            segment_count: 4,
+            supports_ranges,
+            saved_segments: Vec::new(),
+        }
+    }
+
+    fn engine(http: Arc<dyn HttpPort>, storage: Arc<MemoryStorage>) -> TransferEngine {
+        TransferEngine::new(
+            http,
+            storage,
+            Arc::new(EventBus::new(64)),
+            Arc::new(FixedClock(
+                OffsetDateTime::from_unix_timestamp(100).expect("time"),
+            )),
+        )
+        .with_progress_interval(time::Duration::ZERO)
+    }
+
+    #[tokio::test]
+    async fn full_single_stream_download_completes() {
+        let http = Arc::new(RangeHttp::new(b"hello".to_vec(), false));
+        let storage = Arc::new(MemoryStorage::default());
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let outcome = engine(http, Arc::clone(&storage))
+            .transfer(&request(Some(5), false), cancel)
+            .await
+            .expect("transfer");
+
+        assert_eq!(outcome.downloaded, 5);
+        assert_eq!(*storage.data.lock().expect("lock"), b"hello");
+    }
+
+    #[tokio::test]
+    async fn segmented_download_writes_each_segment_at_its_offset() {
+        let size = 4 * crate::features::downloads::model::segment::MIN_SEGMENT_SIZE;
+        let data: Vec<u8> = (0..size).map(|index| (index % 251) as u8).collect();
+        let http = Arc::new(RangeHttp::new(data.clone(), true));
+        let storage = Arc::new(MemoryStorage::default());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let request = TransferRequest {
+            total: Some(size),
+            ..request(Some(size), true)
+        };
+
+        engine(Arc::clone(&http) as Arc<dyn HttpPort>, Arc::clone(&storage))
+            .transfer(&request, cancel)
+            .await
+            .expect("transfer");
+
+        assert_eq!(*storage.data.lock().expect("lock"), data);
+        let ranges = http.ranges.lock().expect("lock");
+        assert_eq!(ranges.len(), 4);
+        for (index, range) in ranges.iter().enumerate() {
+            let range = range.expect("range");
+            assert_eq!(
+                range.start,
+                index as u64 * crate::features::downloads::model::segment::MIN_SEGMENT_SIZE
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_total_falls_back_to_single_stream() {
+        let http = Arc::new(RangeHttp {
+            total: None,
+            ..RangeHttp::new(b"hello".to_vec(), true)
+        });
+        let storage = Arc::new(MemoryStorage::default());
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        engine(Arc::clone(&http) as Arc<dyn HttpPort>, Arc::clone(&storage))
+            .transfer(&request(None, true), cancel)
+            .await
+            .expect("transfer");
+
+        assert!(storage
+            .ops
+            .lock()
+            .expect("lock")
+            .iter()
+            .all(|op| !op.starts_with("preallocate")));
+        assert_eq!(*http.ranges.lock().expect("lock"), vec![None]);
+    }
+
+    #[tokio::test]
+    async fn preallocation_happens_before_the_first_write() {
+        let size = 4 * crate::features::downloads::model::segment::MIN_SEGMENT_SIZE;
+        let http = Arc::new(RangeHttp::new(
+            vec![7; usize::try_from(size).expect("fits")],
+            true,
+        ));
+        let storage = Arc::new(MemoryStorage::default());
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        engine(http, Arc::clone(&storage))
+            .transfer(&request(Some(size), true), cancel)
+            .await
+            .expect("transfer");
+
+        let ops = storage.ops.lock().expect("lock");
+        let expected = format!("preallocate:{size}");
+        assert_eq!(ops.first().map(String::as_str), Some(expected.as_str()));
+    }
+
+    #[tokio::test]
+    async fn resume_continues_from_the_saved_offset() {
+        let http = Arc::new(RangeHttp::new(b"abcdef".to_vec(), true));
+        let storage = Arc::new(MemoryStorage::default());
+        storage.data.lock().expect("lock").extend_from_slice(b"abc");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let request = TransferRequest {
+            resume_from: 3,
+            ..request(Some(6), true)
+        };
+
+        engine(Arc::clone(&http) as Arc<dyn HttpPort>, Arc::clone(&storage))
+            .transfer(&request, cancel)
+            .await
+            .expect("transfer");
+
+        assert_eq!(*storage.data.lock().expect("lock"), b"abcdef");
+        assert_eq!(
+            *http.ranges.lock().expect("lock"),
+            vec![Some(ByteRange::new(3, 6))]
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_exhausts_its_bounded_attempts() {
+        let http = Arc::new(FailingHttp {
+            failures: AtomicUsize::new(10),
+            status: 200,
+            attempts: AtomicUsize::new(0),
+        });
+        let storage = Arc::new(MemoryStorage::default());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let engine = engine(http.clone(), storage).with_retry(RetryPolicy {
+            max_attempts: 2,
+            initial_backoff: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(2),
+        });
+
+        let result = engine.transfer(&request(Some(2), false), cancel).await;
+
+        assert!(result.is_err());
+        assert_eq!(http.attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn unrecoverable_status_fails_immediately() {
+        let http = Arc::new(FailingHttp {
+            failures: AtomicUsize::new(0),
+            status: 404,
+            attempts: AtomicUsize::new(0),
+        });
+        let storage = Arc::new(MemoryStorage::default());
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let result = engine(http.clone(), storage)
+            .transfer(&request(Some(2), false), cancel)
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(TransferError::Http(HttpError::Status(404)))
+        ));
+        assert_eq!(http.attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn progress_events_carry_progress_and_speed() {
+        let http = Arc::new(RangeHttp::new(b"hello".to_vec(), false));
+        let storage = Arc::new(MemoryStorage::default());
+        let bus = Arc::new(EventBus::new(16));
+        let mut subscription = bus.subscribe();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let engine = TransferEngine::new(
+            http,
+            storage,
+            Arc::clone(&bus),
+            Arc::new(FixedClock(
+                OffsetDateTime::from_unix_timestamp(100).expect("time"),
+            )),
+        )
+        .with_progress_interval(time::Duration::ZERO);
+
+        engine
+            .transfer(&request(Some(5), false), cancel)
+            .await
+            .expect("transfer");
+
+        let event = subscription.try_recv().expect("progress event");
+        let progress = event
+            .as_any()
+            .downcast_ref::<DownloadProgress>()
+            .expect("progress");
+        assert_eq!(progress.downloaded, 5);
+        assert_eq!(progress.total, Some(5));
+    }
+
+    #[tokio::test]
+    async fn storage_failure_is_typed() {
+        let http = Arc::new(RangeHttp::new(b"hello".to_vec(), false));
+        let storage = Arc::new(MemoryStorage::default());
+        *storage.fail_writes.lock().expect("lock") = true;
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let result = engine(http, storage)
+            .transfer(&request(Some(5), false), cancel)
+            .await;
+
+        assert!(matches!(result, Err(TransferError::Storage(_))));
+    }
+
+    #[tokio::test]
+    async fn cancelled_before_start_touches_nothing() {
+        let http = Arc::new(RangeHttp::new(b"hello".to_vec(), false));
+        let storage = Arc::new(MemoryStorage::default());
+        let cancel = Arc::new(AtomicBool::new(true));
+
+        let result = engine(http, Arc::clone(&storage))
+            .transfer(&request(Some(5), false), cancel)
+            .await;
+
+        assert!(matches!(result, Err(TransferError::Cancelled)));
+        assert!(storage.data.lock().expect("lock").is_empty());
+    }
+
+    #[test]
+    fn backoff_grows_exponentially_and_is_capped() {
+        let policy = RetryPolicy {
+            max_attempts: 10,
+            initial_backoff: Duration::from_secs(1),
+            max_backoff: Duration::from_secs(5),
+        };
+
+        assert_eq!(policy.backoff_for(2), Duration::from_secs(1));
+        assert_eq!(policy.backoff_for(3), Duration::from_secs(2));
+        assert_eq!(policy.backoff_for(4), Duration::from_secs(4));
+        assert_eq!(policy.backoff_for(5), Duration::from_secs(5));
+    }
+}

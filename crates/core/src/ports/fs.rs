@@ -1,0 +1,340 @@
+//! Filesystem ports and the standard-library adapter.
+
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+
+use thiserror::Error;
+
+/// Failure while reading or writing a file.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum FsError {
+    /// The file does not exist.
+    #[error("file not found: {0}")]
+    NotFound(String),
+    /// An operating system operation failed.
+    #[error("filesystem error: {0}")]
+    Io(String),
+}
+
+/// Atomic file operations used by configuration and state stores.
+pub trait FileSystem: Send + Sync {
+    /// Reads a file as text, or `None` when it does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError::Io`] for any other read failure.
+    fn read_to_string(&self, path: &Path) -> Result<Option<String>, FsError>;
+
+    /// Writes a file atomically: temporary file, flush, rename.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError::Io`] when any step fails.
+    fn write_atomic(&self, path: &Path, contents: &[u8]) -> Result<(), FsError>;
+
+    /// Removes a file. A missing file is not an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError::Io`] for any other removal failure.
+    fn remove_file(&self, path: &Path) -> Result<(), FsError>;
+
+    /// Creates a directory and its parents.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError::Io`] when the directory cannot be created.
+    fn create_dir_all(&self, path: &Path) -> Result<(), FsError>;
+
+    /// Returns whether a path exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError::Io`] when existence cannot be determined.
+    fn exists(&self, path: &Path) -> Result<bool, FsError>;
+
+    /// Lists file names in a directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError::Io`] when the directory cannot be read.
+    fn list_dir(&self, path: &Path) -> Result<Vec<String>, FsError>;
+}
+
+/// Filesystem adapter over [`std::fs`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StdFileSystem;
+
+impl FileSystem for StdFileSystem {
+    fn read_to_string(&self, path: &Path) -> Result<Option<String>, FsError> {
+        match fs::read_to_string(path) {
+            Ok(contents) => Ok(Some(contents)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(FsError::Io(error.to_string())),
+        }
+    }
+
+    fn write_atomic(&self, path: &Path, contents: &[u8]) -> Result<(), FsError> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| FsError::Io(format!("path has no parent: {}", path.display())))?;
+        fs::create_dir_all(parent).map_err(|error| FsError::Io(error.to_string()))?;
+        let temporary = temporary_path(path);
+        {
+            let mut file =
+                fs::File::create(&temporary).map_err(|error| FsError::Io(error.to_string()))?;
+            file.write_all(contents)
+                .map_err(|error| FsError::Io(error.to_string()))?;
+            file.sync_all()
+                .map_err(|error| FsError::Io(error.to_string()))?;
+        }
+        fs::rename(&temporary, path).map_err(|error| FsError::Io(error.to_string()))
+    }
+
+    fn remove_file(&self, path: &Path) -> Result<(), FsError> {
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(FsError::Io(error.to_string())),
+        }
+    }
+
+    fn create_dir_all(&self, path: &Path) -> Result<(), FsError> {
+        fs::create_dir_all(path).map_err(|error| FsError::Io(error.to_string()))
+    }
+
+    fn exists(&self, path: &Path) -> Result<bool, FsError> {
+        Ok(path.exists())
+    }
+
+    fn list_dir(&self, path: &Path) -> Result<Vec<String>, FsError> {
+        let entries = fs::read_dir(path).map_err(|error| FsError::Io(error.to_string()))?;
+        let mut names = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|error| FsError::Io(error.to_string()))?;
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+        Ok(names)
+    }
+}
+
+/// Returns the sibling temporary path used by atomic writes.
+#[must_use]
+pub fn temporary_path(path: &Path) -> std::path::PathBuf {
+    let mut name = path.file_name().map_or_else(
+        || std::ffi::OsString::from("temporary"),
+        std::ffi::OsStr::to_os_string,
+    );
+    name.push(".tmp");
+    path.with_file_name(name)
+}
+
+/// Writes the whole buffer at a byte offset on the current platform.
+fn write_all_at(file: &fs::File, data: &[u8], offset: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt as _;
+        file.write_all_at(data, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt as _;
+        let mut written = 0;
+        while written < data.len() {
+            let count = file.seek_write(&data[written..], offset + written as u64)?;
+            if count == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                ));
+            }
+            written += count;
+        }
+        Ok(())
+    }
+}
+
+/// Failure from the byte storage port.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum StorageError {
+    /// The file does not exist.
+    #[error("file not found: {0}")]
+    NotFound(String),
+    /// An operating system operation failed.
+    #[error("storage error: {0}")]
+    Io(String),
+}
+
+/// Byte-level storage used by transfers.
+pub trait StoragePort: Send + Sync {
+    /// Creates a file and sets its length to `size` before transfer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Io`] when the file cannot be created.
+    fn preallocate(&self, path: &Path, size: u64) -> Result<(), StorageError>;
+
+    /// Writes `data` at `offset`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Io`] when the write fails.
+    fn write_at(&self, path: &Path, offset: u64, data: &[u8]) -> Result<(), StorageError>;
+
+    /// Appends `data` to the end of a file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Io`] when the write fails.
+    fn append(&self, path: &Path, data: &[u8]) -> Result<(), StorageError>;
+
+    /// Flushes a file to stable storage.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Io`] when the flush fails.
+    fn sync(&self, path: &Path) -> Result<(), StorageError>;
+
+    /// Sets the file length.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Io`] when the file cannot be resized.
+    fn truncate(&self, path: &Path, size: u64) -> Result<(), StorageError>;
+
+    /// Deletes a file. A missing file is not an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Io`] when the file cannot be removed.
+    fn delete(&self, path: &Path) -> Result<(), StorageError>;
+
+    /// Returns the file length.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::NotFound`] when the file is absent.
+    fn len(&self, path: &Path) -> Result<u64, StorageError>;
+}
+
+/// Byte storage adapter over [`std::fs`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StdStorage;
+
+impl StoragePort for StdStorage {
+    fn preallocate(&self, path: &Path, size: u64) -> Result<(), StorageError> {
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|error| StorageError::Io(error.to_string()))?;
+        file.set_len(size)
+            .map_err(|error| StorageError::Io(error.to_string()))
+    }
+
+    fn write_at(&self, path: &Path, offset: u64, data: &[u8]) -> Result<(), StorageError> {
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .map_err(|error| StorageError::Io(error.to_string()))?;
+        write_all_at(&file, data, offset).map_err(|error| StorageError::Io(error.to_string()))
+    }
+
+    fn append(&self, path: &Path, data: &[u8]) -> Result<(), StorageError> {
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(|error| StorageError::Io(error.to_string()))?;
+        file.write_all(data)
+            .map_err(|error| StorageError::Io(error.to_string()))
+    }
+
+    fn sync(&self, path: &Path) -> Result<(), StorageError> {
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .map_err(|error| StorageError::Io(error.to_string()))?;
+        file.sync_all()
+            .map_err(|error| StorageError::Io(error.to_string()))
+    }
+
+    fn truncate(&self, path: &Path, size: u64) -> Result<(), StorageError> {
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .map_err(|error| StorageError::Io(error.to_string()))?;
+        file.set_len(size)
+            .map_err(|error| StorageError::Io(error.to_string()))
+    }
+
+    fn delete(&self, path: &Path) -> Result<(), StorageError> {
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(StorageError::Io(error.to_string())),
+        }
+    }
+
+    fn len(&self, path: &Path) -> Result<u64, StorageError> {
+        fs::metadata(path)
+            .map(|metadata| metadata.len())
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    StorageError::NotFound(path.display().to_string())
+                } else {
+                    StorageError::Io(error.to_string())
+                }
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn std_file_system_round_trips_through_an_atomic_write() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("nested").join("state.json");
+        let file_system = StdFileSystem;
+
+        file_system
+            .write_atomic(&path, b"{\"value\":1}")
+            .expect("write succeeds");
+
+        assert_eq!(
+            file_system.read_to_string(&path).expect("read succeeds"),
+            Some("{\"value\":1}".to_owned())
+        );
+        assert!(!temporary_path(&path).exists());
+    }
+
+    #[test]
+    fn missing_file_reads_as_none() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("absent.json");
+
+        let result = StdFileSystem.read_to_string(&path).expect("read succeeds");
+
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn std_storage_writes_at_offsets_and_reports_length() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("download.bin");
+        let storage = StdStorage;
+
+        storage.preallocate(&path, 8).expect("preallocate");
+        storage.write_at(&path, 2, b"ab").expect("write");
+
+        assert_eq!(storage.len(&path).expect("len"), 8);
+        assert_eq!(
+            std::fs::read(&path).expect("read"),
+            vec![0, 0, b'a', b'b', 0, 0, 0, 0]
+        );
+    }
+}
