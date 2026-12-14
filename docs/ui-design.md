@@ -1,0 +1,111 @@
+# UI Design
+
+Interface principles for the egui front end. Every screen in the app crate follows this document. When a screen needs to break a rule, record the reason in a comment on that screen.
+
+## Principles
+
+1. **The browser is part of the window.** Browse, capture and queue without losing context.
+2. **One primary action per screen.** Competing click targets are a bug.
+3. **Progress is always visible.** Queue state is reachable from every screen.
+4. **Fast feedback.** Any network action shows a pending state before the result arrives.
+
+## Screens
+
+- **Browser** — navigation controls, URL input and link capture for the download queue.
+- **Downloads** — the queue, each download's state and the actions available on it: pause, resume, retry, cancel and remove. Cancel keeps the partial destination and segment state for resume; remove deletes them. Remove is destructive and requires confirmation.
+- **Settings** — user preferences, with save as the only primary action.
+
+Each screen owns one purpose and does not embed another screen's business rules.
+
+## Download progress
+
+Every download in the Downloads screen shows a progress bar with a percentage.
+
+- The percentage is completed bytes divided by total size, shown as a whole number beside the bar. A completed download shows `100%`.
+- A queued download shows `0%` until it starts. `Added` is transient and is not a stable UI state. Paused, failed and cancelled downloads keep their last progress and percentage. Remove deletes the download and its partial data. Remove is an action, not a displayed state.
+- When the server does not report a total size, the bar is indeterminate and the percentage shows `?`.
+- The bar updates from coalesced progress events, not every transport chunk.
+- Progress is monotonic within a run. A retry or restart starts again from zero.
+
+## Download metrics
+
+Each download in the Downloads screen shows its elapsed time and current download speed beside the progress bar.
+
+- Elapsed time is the time since the download started, excluding time while paused. It stops while the download is paused and resumes from the same value. Queued downloads show `--` until they start; `Added` is transient. It resets when a download restarts or retries.
+- Speed is the current transfer rate, shown with the same size formatter as the downloaded amount, followed by `/s`. It shows `--` while no data is transferred, such as when queued, paused or between chunks.
+- Values update from the same coalesced progress events as the bar. They are GUI views of core data; build them when the GUI is created, not before.
+
+## Update cadence and formatting
+
+The progress bar, percentage, downloaded amount, total size and speed refresh every one second while a transfer is active, using the latest coalesced snapshot. Values in one refresh stay consistent. The UI uses the latest coalesced core snapshot and does not redraw from every transport chunk. Paused, failed, cancelled and completed downloads show their final snapshot without a one-second refresh loop.
+
+Downloaded amount is the transfer's completed byte count, not the destination file size; the destination is preallocated to full size.
+
+Format sizes and speeds with decimal SI units: `B`, `KB`, `MB`, `GB`, `TB`, `PB`. `1 KB = 1000 B`, `1 MB = 1000 KB`, and so on. Bytes are integers with no decimal; KB and above use one decimal place, trimming a trailing `.0`. Examples: `512 B`, `1.5 KB`, `12 MB`, `1.5 GB/s`. Use the same formatter for total size, downloaded amount and speed; speed appends `/s`.
+
+When the total size is unknown, the bar is indeterminate, the percentage shows `?`, and the total size shows `?`. The downloaded amount still shows its formatted value. Speed shows `--` when no data is transferred.
+
+Rounding is to the nearest displayed precision. If rounding reaches 1000 in a unit, render the value in the next unit.
+
+## Settings
+
+The Settings screen holds user preferences. Its only primary action is save.
+
+- **Log level:** choose `error`, `warn`, `info`, `debug` or `trace`. The choice saves to config and applies to the logger immediately.
+
+## Embedded browser
+
+- **Any URL loads.** The embedded webview navigates to any URL the user enters. No allowlist blocks navigation.
+- **Capture follows page load.** When navigation finishes, the app scans the whole loaded page, for file links and offers them to the download queue.
+- **Images first.** The scan detects image files only. Wider file types arrive later as a documented extension, not as behaviour the browser screen assumes.
+- **Results live behind one button.** The browser shows a single scan-results button. Clicking it opens a modal that lists every image found, with a download button beside each entry.
+
+Scan results are proposals, never automatic downloads. The user chooses which links to queue.
+
+The modal keeps long links out of the way: each URL is shortened in the middle and never wraps, so the list stays readable. The full URL appears in a tooltip and is used verbatim when the user downloads.
+
+## Visual language
+
+- **Semantic colours only.** Screens consume named roles from the theme (`accent`, `success`, `warning`, `danger`, `surface`, `text`). No screen defines a colour, and no palette value appears in widget code.
+- **Light and dark palettes.** The theme module provides both and follows the system preference by default. Both themes carry the same roles, so a screen never branches on light or dark.
+- **One source for design tokens.** The theme module is the only place that defines colours, sizes, spacing, typography, corner radii and borders. Every screen and widget consumes these named tokens; no literal visual value appears anywhere else.
+- **Change once, apply everywhere.** Editing a token updates every screen that uses it. No screen keeps a private copy of a colour, size or spacing value.
+- **Theme-owned scales.** Spacing, typography, corners and borders come from named theme scales. Widgets do not hardcode visual values.
+- **Modern appearance.** The interface looks current: flat surfaces, restrained depth and a clean type hierarchy. No widget falls back to default egui styling.
+- **Aligned components.** Widgets align to the theme grid, share consistent edges and gaps, and line up along common rows and columns. No screen ships with misaligned or drifting controls.
+- **Consistent icons.** Every icon has a tooltip built from the catalog.
+
+### Palettes
+
+| Role | Light | Dark | Used for |
+|------|-------|------|----------|
+| `accent` | `#2563EB` | `#60A5FA` | Primary action, focus ring, selection |
+| `success` | `#15803D` | `#4ADE80` | Completed downloads, positive status |
+| `warning` | `#B45309` | `#FBBF24` | Paused, degraded state |
+| `danger` | `#B91C1C` | `#F87171` | Failed downloads, destructive actions |
+| `surface` | `#FFFFFF` | `#1E1E22` | Panels, rows, inputs |
+| `text` | `#111827` | `#F3F4F6` | Primary text |
+
+The window background is `#F5F6F8` in light and `#141416` in dark; muted text is `#6B7280` in light and `#A1A1AA` in dark; borders and dividers are `#D1D5DB` in light and `#3F3F46` in dark. These values live in the theme module only.
+
+Theme selection uses the configured `theme` value (`system`, `light` or `dark`), follows the system preference while set to `system`, and switches live without a restart.
+
+## States
+
+Every screen accounts for loading, empty, error, partial and success. Empty and error states offer a next action; loading never leaves a blank region. Success feedback is transient.
+
+## Interaction
+
+- Row selection and activation are separate actions.
+- Destructive actions require confirmation; the confirm button names the action.
+- Recoverable errors appear as a transient message plus a log entry. Blocking errors use a modal.
+
+## Accessibility
+
+- Text and controls meet contrast requirements in both themes.
+- Every interactive element is reachable and usable without a mouse, with a visible focus state.
+- Animated progress respects the OS reduced-motion setting.
+
+## Language and formatting
+
+Language and catalog behavior is documented in [Architecture](architecture.md). Formatting lives in one place. Layout tolerates longer strings: no fixed-width labels around button text, no truncation of action names.

@@ -1,0 +1,266 @@
+# Architecture
+
+Structure, boundaries and data locations. Mandatory rules are in [AGENTS.md](../AGENTS.md); interface behavior is in [UI Design](ui-design.md). This file owns structure and data.
+
+## Goals
+
+- Download manager with an embedded browser: browse, capture and queue without leaving the app.
+- Feature logic free of egui, `wry`, the filesystem and the network.
+- Every user action expressed as a command with a stable ID; results published as events.
+- Configuration and logs discoverable by the user.
+
+## Principles
+
+- **Feature-first:** a feature owns its model, commands, events and adapters. Features do not import each other's internals; shared behavior goes in a shared module.
+- **Command Pattern:** a UI intent becomes a `Command` value. A dispatcher executes it through a feature use case and publishes events. The UI polls results; it does not run work inline.
+- **Single responsibility:** a module, file or type has one reason to change. Extract a helper rather than nest behavior.
+- **Headless core:** `core` builds and tests on a machine with no display.
+
+## Crate split
+
+The workspace contains exactly two crates, and no others: `crates/core` (`dafa-core`) and `crates/app` (`dafa-app`). Each crate has its own `Cargo.toml`; the root `Cargo.toml` is the workspace manifest.
+
+| Crate | Owns | Constraint |
+|-------|-----|------------|
+| `core` | Headless feature logic: models, commands, events, use cases, adapters and feature modules | No egui, `wry` or GUI types. |
+| `app` | eframe/egui rendering, view models, the wry webview and the composition root | Depends on `core`'s public API only. |
+
+Feature folders live inside `core` under `src/features/`. `app` contains no feature folders and no feature logic.
+
+Inside `app`, `ui` holds screens and widgets, `viewmodel` holds screen state and command methods, and `webview` holds the embedded browser adapter.
+
+## Project structure
+
+```text
+dafa/
+├── crates/
+│   ├── core/
+│   │   └── src/
+│   │       └── features/
+│   │           ├── browser/
+│   │           ├── downloads/
+│   │           └── settings/
+│   └── app/
+│       └── src/
+├── locales/
+├── docs/
+└── Cargo.toml
+```
+
+Add a folder under `crates/core/src/features/` for a new concern. A feature owns its model, commands, events and adapters. A new feature gets its own folder inside `core` and is wired by the composition root.
+
+## Execution flow
+
+1. A widget raises an intent. The view model creates a `Command` value; the widget contains no business rules.
+2. The dispatcher validates the command and dispatches it to the feature that owns it.
+3. The feature use case loads or updates its model, enforces invariants and calls the interfaces it needs.
+4. The feature's adapters perform network, filesystem, config, logging or i18n work.
+5. The feature emits events. The dispatcher publishes them to the GUI.
+6. The view model applies events and repaints. The UI thread polls results; it never blocks on network or disk.
+
+Reads use queries; writes use commands. The webview is a GUI adapter: it reports links and messages to the composition root, and the app enqueues captures through a feature use case. `core` never sees `wry`.
+
+## Commands, events and async
+
+Use commands for user intents and writes. Use events to report results and state changes. Use queries for reads. Do not wrap every operation in a command or event: an internal flow with no user intent and no external reaction can call the use case directly.
+
+Command execution runs on a tokio task. The dispatcher validates the command, calls the owning feature use case and publishes the emitted events to the GUI. The view model applies events and repaints; it never blocks on command completion. Event delivery uses tokio channels or messages, and event handlers must not block an async worker. Blocking work uses `spawn_blocking`.
+
+## Core model
+
+| Concept | Responsibility |
+|---------|----------------|
+| `Download` | Unique ID, source URL, destination, resolved filename, optional per-download bandwidth limit, state, progress, active elapsed time, current speed and last error |
+| `DownloadState` | `Added`, `Queued`, `Running`, `Paused`, `Completed`, `Failed`, `Cancelled` |
+| `Segment` | Index, byte range and progress for a segmented transfer, used only when the server supports ranges and reports the total file size |
+| `Queue` | Ordering, concurrency limits and membership operations |
+
+The queue owns ordering and concurrency. A download owns its state and progress. `Added` is transient: it exists only between command acceptance and scheduler admission. Scheduler admission moves a download to `Queued`; acquiring a slot moves it to `Running`. `Queued` means it waits for a concurrency slot. A link captured from the webview becomes a download request; it is not a separate long-lived feature entity.
+
+```text
+Added -> Queued -> Running -> Completed
+Added -> Cancelled
+Queued/Running -> Paused -> Running
+Running/Paused -> Failed
+Failed -> Queued (user retry) or Cancelled
+Added/Queued/Running/Paused/Failed -> Cancelled
+```
+
+`Added` is not persisted and is not a stable UI state. After a process restart, `Queued` and `Running` become `Paused`; terminal states stay terminal. The scheduler is not persisted and does not start downloads on startup.
+
+`Completed` and `Cancelled` are terminal. Remove is a queue operation, not a state. Cancel keeps the partial destination and segment state for resume. Remove deletes the partial destination and segment state. Progress is monotonic within a run and bounded by the total size.
+
+Feature events include `DownloadQueued`, `DownloadStarted`, `DownloadProgress`, `DownloadPaused`, `DownloadResumed`, `DownloadCompleted`, `DownloadFailed`, `DownloadCancelled` and `QueueChanged`. `DownloadProgress` carries progress, elapsed time and current speed. These values are coalesced before they reach the UI; the UI does not need every transport chunk.
+
+## Download requirements
+
+Downloads must support three transfer modes:
+
+- **Single stream.** A download can complete over one HTTP connection. Segmentation is optional; a download does not need parts to finish.
+- **Segments (parts).** A download can be split into segments. Each segment owns an index, byte range and progress. A download owns its segments and segment metadata. Segments run concurrently within the download. The storage adapter creates the destination file at full size before transfer and writes each segment at its byte offset with `pwrite`; there are no per-segment files. Range requests, resume offsets and cancellation apply per segment. Segmentation is used only when the server supports ranges and reports the total file size; otherwise the download falls back to a single stream.
+- **Global bandwidth.** One bandwidth budget is shared by every running download and every segment. The aggregate transfer rate must not exceed the budget. The scheduler allocates a share to each running download, then splits that download's share among its segments. Idle downloads receive no share. When a download starts, stops, is paused or resumed, or the budget changes, shares are recomputed. A new or starting download uses unused headroom or reduces active shares; it never raises the aggregate above the budget. Active downloads slow cooperatively to respect the budget.
+
+The global bandwidth budget is separate from concurrency. More segments or more concurrent downloads do not raise total speed. `max_concurrent_downloads` counts running downloads only, not segments; a running download is bounded by `segment_count` segments.
+
+### Per-download bandwidth
+
+- The global `max_download_speed` is an aggregate cap for all running downloads and segments. `0` means no aggregate cap.
+- Each download can have an optional per-download bandwidth limit in bytes per second. A download without one uses its global allocation.
+- A per-download limit caps that download's aggregate rate across all its segments. Segment rates sum to the download cap.
+- When the global cap is set, the effective cap is the minimum of the download's limit, when set, and its global allocation. A per-download limit never raises a download above its global allocation.
+- When `max_download_speed` is `0`, there is no aggregate cap. A download still obeys its per-download limit when set.
+- The scheduler still allocates global shares. A download below its allocation uses less and leaves headroom for other downloads. A new or starting download uses unused headroom or reduces active shares; the aggregate never exceeds the global cap.
+- Recompute shares when a download starts, stops, pauses, resumes, changes its per-download limit, or the global budget changes.
+- Idle downloads receive no share; their per-download limit does not apply while idle.
+
+### Download identity and filenames
+
+- Every download has a unique ID. Core generates it, persists it in `downloads.json`, and it stays stable across restarts. IDs are never reused.
+- The ID identifies the download in state, events, logs and segment state.
+- Before transfer, resolve the destination filename.
+- First send a `HEAD` request for the source URL. Use the filename from the response headers, normally `Content-Disposition`.
+- If the headers provide no filename, derive it from the URL: last non-empty path segment, percent-decoded, excluding query and fragment.
+- If the resolved filename exists in the destination directory, append `-1`, `-2`, ... before the final extension until the name is free. If the name has no extension, append the suffix after the full name.
+- The app never overwrites an existing file. The first free suffix wins.
+
+### Segment implementation
+
+- The destination file is created at full size before transfer with preallocation (`set_len`/`fallocate`); it is sparse where the filesystem supports it.
+- Segment size is an equal split of the total across `segment_count`, with the last segment shorter. `segment_count` is a target, not a guarantee. Use fewer segments when `total / segment_count` is below the `1 MiB` (1,048,576-byte) minimum.
+- Segments are owned by their download. A running download may use up to `segment_count` segments. There is no separate global segment-worker limit; total segments can exceed `max_concurrent_downloads`.
+- Writes use `pwrite` at segment offsets. Per-download coordination prevents overlapping writes; the preallocated file prevents gaps. The storage adapter fsyncs segment data before marking it complete and fsyncs the destination before completion.
+- On `416`, if the requested range is already covered by the destination, advance past it; otherwise fail or restart that segment.
+- Chunked or unknown-total responses use a single sequential stream. They are not segmented and do not preallocate the destination.
+- Cancel stops workers at checkpoints and keeps the partial destination and segment state for resume. Remove deletes both.
+
+## Feature boundaries
+
+Each feature owns its models, commands, events, use cases and adapters. It exposes only its public API: commands, queries and events. The composition root builds and wires the feature's adapters and passes them to the use cases. Each feature defines the traits (ports) it needs from its adapters. Use cases depend on those traits, never on concrete adapters, so unit tests can inject in-memory fakes and run headless.
+
+A feature may not import another feature's internals. Shared behavior goes in a shared module, or is duplicated when duplication is clearer. Add a new transport or storage backend inside the feature that needs it. Change a feature's model only when its concept, invariant or public API changes.
+
+## Clean architecture rules for core
+
+Apply the dependency rule; do not impose a fixed folder layout. Keep feature-first organization.
+
+- Dependencies point inward. Entities and use cases depend only on inner abstractions and ports. `app`, frameworks, OS, network, UI and webview details depend on core. `core` never depends on `app`.
+- Inner ring: entities hold enterprise/business rules; use cases hold application-specific rules and orchestrate entities. Entities do not depend on use cases or adapters. Use cases depend on entities and ports.
+- Ports owned by core: define traits/ports at the use-case boundary for filesystem, network, config, clock, randomness, i18n, logging and webview messages. Use cases depend on those traits, never on concrete adapters.
+- Adapters implement ports. Adapters sit outside use cases and may depend on concrete technology details. The composition root wires ports to adapters; it is the place that knows concrete adapter implementations.
+- No layer skipping: `app` uses only `core` public API. For business operations it must not call concrete adapters or bypass commands/use cases. Features do not import another feature's internals.
+- Boundary data: pass simple, stable data across boundaries. Do not expose framework, UI, webview, IO or service-locator types through core APIs.
+- Isolate volatile details: egui, `wry`, filesystem, network, clock, randomness and locale live in adapters/ports. Core logic does not call them directly.
+- Inject dependencies through the composition root. No global mutable state, service locators or hidden lookups.
+- One reason to change: entities hold stable business rules, use cases hold workflow rules, adapters hold technology details. Extract helpers or split responsibilities when a member needs "and".
+- Organize by feature and use case, not by technical layer folders. Enforce the dependency rule inside each feature.
+- These rules govern dependency direction and separation of concerns; they are not a testing technique.
+
+## Configuration
+
+`AppPaths` resolves the per-user locations. Code contains no path literals.
+
+| Data | Windows | Linux |
+|------|---------|-------|
+| Config | `%LOCALAPPDATA%\DAFA\config.json` | `$XDG_CONFIG_HOME/dafa/config.json` (default `~/.config/dafa/config.json`) |
+| Logs | `%LOCALAPPDATA%\DAFA\logs\` | `$XDG_STATE_HOME/dafa/logs/` (default `~/.local/state/dafa/logs/`) |
+| Download state | `%LOCALAPPDATA%\DAFA\downloads.json` | `$XDG_STATE_HOME/dafa/downloads.json` (default `~/.local/state/dafa/downloads.json`) |
+| Segment state | `%LOCALAPPDATA%\DAFA\segments\` | `$XDG_STATE_HOME/dafa/segments/` |
+| Downloads | `%USERPROFILE%\Downloads` | `~/Downloads` |
+
+Initial config schema:
+
+| Field | Type | Default | Purpose |
+|-------|------|---------|---------|
+| `locale` | string | `en` | Interface language |
+| `theme` | `system` \| `light` \| `dark` | `system` | Colour theme |
+| `max_concurrent_downloads` | positive integer | `2` | Limit on running downloads; paused, queued and segments do not count |
+| `max_download_speed` | non-negative integer | `0` | Global bandwidth cap in bytes per second across all running downloads and segments; `0` means unlimited |
+| `segment_count` | positive integer | `4` | Segments per download when segmentation is available |
+| `webview_enabled` | boolean | `true` | Embedded browser visibility |
+| `log_level` | `error` \| `warn` \| `info` \| `debug` \| `trace` | `info` | Minimum log level, configurable in Settings |
+
+The config adapter owns defaults, validation and migration. A missing file is created with defaults. A malformed file falls back to defaults, logs a warning and informs the user. An invalid known field falls back to that field's default; unknown fields are ignored. Unsupported versions are logged and fall back to defaults. Saves are atomic: write a temporary file in the same directory, flush it, then rename it into place. The logger starts with the configured level and applies changes made in Settings immediately.
+
+The transport uses segments only when the server supports ranges and reports the total file size; otherwise it falls back to a single stream. There is no separate segment-worker limit. A running download may use up to `segment_count` segments; `max_concurrent_downloads` limits running downloads. All transfers share the global bandwidth budget; each download also obeys its optional per-download limit. Per-download bandwidth limits are optional settings on a download, not global config fields.
+
+## Persistence
+
+Downloads survive restarts through JSON state files, written atomically (temporary file, flush, rename).
+
+### Download state
+
+`downloads.json` stores the queue and every download: id, source URL, destination, resolved filename, optional per-download bandwidth limit, state, progress, segment count, error and timestamps. It is written on state changes and periodically, and flushed on shutdown. The app loads it before the scheduler starts.
+
+- `Added` is transient and is not persisted; a saved entry is `Queued` or later.
+- `Queued` restores as `Paused`; the scheduler does not start it.
+- `Running` restores as `Paused`; it resumes from its saved offset after the user resumes it.
+- `Paused` restores as `Paused`; it resumes from its saved offset after the user resumes it.
+- `Completed` stays completed.
+- `Failed` stays failed for a user retry.
+- `Cancelled` stays cancelled.
+
+A resume requires the destination file and segment state to match the saved ranges. If they are missing or incompatible, the download restarts from the beginning. A missing or unreadable `downloads.json` starts an empty queue and logs a warning.
+
+### Segment state
+
+A segmented download writes one JSON state file per download. The file holds every segment: index, byte range, persisted offset and status. It is named by download ID and stored in the segment state directory. It is updated as the parts advance and read on startup. The storage uses it to resume each part without re-downloading completed bytes. A missing or corrupt file restarts the download from the beginning; an incompatible entry restarts that segment from its byte range. Single-stream downloads resume from the download state offset and do not use segment files.
+
+## Logging
+
+Logs go under the logs directory. The logger writes daily, applies a per-file size cap and retains a bounded number of files; the oldest are deleted. Entries include timestamp, level, event or context, a stable download ID where one exists, and a message. Record download start, progress checkpoints, pause, resume, completion, failure and cancellation, plus config and webview lifecycle problems.
+
+Never log secrets, credentials or a full URL with a query string. Log a redacted URL or the download ID instead. If a log file cannot be written, the application keeps working. Log messages are for developers and are not translated.
+
+## i18n
+
+- English is the only shipped language and the fixed fallback. The catalog is `locales/en.json`, embedded at build time; no catalog is read from disk at runtime.
+- Additional languages can be added as catalog files. A key missing from the selected language resolves in English. Lookup never falls back to the OS locale or another language.
+- Date and time formatting follow the selected language, not the OS locale.
+- All user-visible text comes from the catalog. See [AGENTS.md](../AGENTS.md) rule 8.
+
+## Concurrency and lifecycle
+
+The egui thread owns UI state. The webview owns its platform UI-thread lifecycle and communicates only by messages. Download and filesystem work runs on background tokio tasks; results cross back through channels or messages. Only the UI thread touches egui state.
+
+Segment transfers are bounded by per-download `segment_count`; the global download limit bounds running downloads, not segments. All transfers share the global bandwidth budget. Each download also obeys its optional per-download limit. The storage adapter coordinates byte writes so segments do not corrupt the destination. Cancellation is cooperative: workers stop at checkpoints, and the partial destination and segment state are kept for resume. Remove deletes them. Shutdown stops new work, waits for or cancels active work, flushes logs and saves configuration atomically.
+
+There is no global mutable state. The composition root owns the object graph and injects it.
+
+## Queue scheduler
+
+A scheduler owns queue order and the running-download limit. It exists only while the process runs; it is not persisted. When a slot opens because a download completed, was cancelled, failed, was removed or paused, the scheduler starts the next download in queue order. It does not start downloads after a restart. Queue order is oldest add time first. The scheduler respects `max_concurrent_downloads`, the global bandwidth budget, per-download `segment_count` and each download's optional per-download bandwidth limit. `max_concurrent_downloads` counts only `Running` downloads; `Paused` and `Queued` consume no slot, and segments consume none. Resuming a `Paused` download moves it to `Queued`; the scheduler starts it when it can acquire a slot.
+
+## Async runtime
+
+The program uses [tokio](https://tokio.rs) as its async runtime. All asynchronous application tasks run on tokio, including command dispatch, use-case execution, event delivery, downloads, segment transfers, network requests, filesystem I/O and queue scheduling. The egui thread never blocks on async work; it polls completed results and repaints.
+
+Use one runtime per process, created and owned by the composition root. Run application tasks on that runtime. Offload blocking work, such as synchronous file writes, with `spawn_blocking` instead of blocking an async worker. Share state with tokio channels and synchronization primitives; do not add global mutable state. Do not run application tasks on a second async runtime.
+
+## Errors
+
+Errors are typed at module boundaries. The concrete ban on panics and unwraps outside tests is in [AGENTS.md](../AGENTS.md) rule 6. This section defines the categories:
+
+| Category | Examples | Handling |
+|----------|----------|----------|
+| Feature | Invalid transition, invalid progress, invalid queue operation | Reject the command; no partial state change |
+| Use case | Queue limit, unsupported transfer, retry exhausted | Return a typed use-case error; update state first |
+| Adapter | Transport failure, filesystem failure, config read/write failure | Adapt to a typed error; preserve retry where safe |
+
+Cancellation is not a failure. The feature maps adapter errors to user-facing categories; the mapping policy is here, and the presentation is in [UI Design](ui-design.md). Error logs include the download ID and actionable context, never secrets or full query strings.
+
+## Extensibility
+
+- **New protocol or transport:** add it inside the feature that owns downloads. Add a concept or variant only when the protocol introduces a new one.
+- **New storage backend:** add it inside the feature that needs it.
+- **New screen:** add a GUI screen, view model and commands. Add a feature use case only when a new rule or workflow needs it.
+- **New language:** add a catalog file. No code change.
+- **New platform:** add an adapter inside the feature. The UI crate should not change.
+- **New feature:** add a folder under `crates/core/src/features/`, implement it and wire it in the composition root.
+
+Feature logic stays inside its folder inside `core`. UI changes stay in `app` unless they expose a new command.
+
+## Related documents
+
+- Rules: [AGENTS.md](../AGENTS.md)
+- Interface behavior: [UI Design](ui-design.md)
+- Implementation status: [status.md](status.md)
