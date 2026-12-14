@@ -54,17 +54,14 @@ Rounding is to the nearest displayed precision. If rounding reaches 1000 in a un
 The Settings screen holds user preferences. Its only primary action is save.
 
 - **Log level:** choose `error`, `warn`, `info`, `debug` or `trace`. The choice saves to config and applies to the logger immediately.
+- **Theme and browser:** choose the theme and whether the embedded browser is shown.
+- **Concurrency and segments:** edit the running-download limit and the segment count. Both apply after a restart.
 
 ## Embedded browser
 
 - **Any URL loads.** The embedded webview navigates to any URL the user enters. No allowlist blocks navigation.
-- **Capture follows page load.** When navigation finishes, the app scans the whole loaded page, for file links and offers them to the download queue.
-- **Images first.** The scan detects image files only. Wider file types arrive later as a documented extension, not as behaviour the browser screen assumes.
-- **Results live behind one button.** The browser shows a single scan-results button. Clicking it opens a modal that lists every image found, with a download button beside each entry.
-
-Scan results are proposals, never automatic downloads. The user chooses which links to queue.
-
-The modal keeps long links out of the way: each URL is shortened in the middle and never wraps, so the list stays readable. The full URL appears in a tooltip and is used verbatim when the user downloads.
+- **One link at a time.** The browser captures the current page URL, or a URL started as a download by the page, and shows a confirmation dialog before anything is queued. Page scanning is out of scope for now.
+- **Confirmation shows the source.** The dialog shows the captured URL, the filename the URL suggests and the destination folder. The final filename is resolved by core when the download is queued.
 
 ## Visual language
 

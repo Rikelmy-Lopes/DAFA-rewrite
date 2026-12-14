@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/core"]
+members = ["crates/core", "crates/app"]
 resolver = "2"
 
 [workspace.package]
@@ -23,6 +23,8 @@ percent-encoding = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 time = { version = "0.3", features = ["formatting", "macros", "local-offset"] }
 bytes = "1"
+eframe = "0.38"
+wry = "0.58"
 
 [workspace.lints.rust]
 missing_docs = "deny"

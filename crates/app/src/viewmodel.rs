@@ -1,0 +1,769 @@
+//! Screen state, command dispatch and event polling for the interface.
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use dafa_core::dispatch::{Command, CommandError, Dispatcher, EventSubscription};
+use dafa_core::features::browser::commands::CaptureLink;
+use dafa_core::features::downloads::commands::{
+    CancelDownload, PauseDownload, RemoveDownload, ResumeDownload, RetryDownload,
+};
+use dafa_core::features::downloads::events::{
+    DownloadCompleted, DownloadFailed, DownloadProgress, QueueChanged,
+};
+use dafa_core::features::downloads::model::filename::{filename_from_url, FALLBACK_FILENAME};
+use dafa_core::features::downloads::service::{DownloadView, DownloadsService};
+use dafa_core::features::settings::commands::{
+    SetLogLevel, SetMaxConcurrentDownloads, SetSegmentCount, SetTheme, SetWebviewEnabled,
+};
+use dafa_core::features::settings::events::{ConfigWarning, SettingsChanged};
+use dafa_core::features::settings::model::SettingsSnapshot;
+use dafa_core::i18n::Catalog;
+use dafa_core::ids::DownloadId;
+use eframe::egui;
+use url::Url;
+
+use crate::open;
+
+/// Transient feedback lifetime.
+const TOAST_LIFETIME: Duration = Duration::from_secs(4);
+
+/// Interval between UI polls while idle.
+const POLL_INTERVAL: Duration = Duration::from_millis(150);
+
+/// Screens reachable from the top navigation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    /// Download queue and lifecycle actions.
+    Downloads,
+    /// Embedded browser and URL capture.
+    Browser,
+    /// User preferences.
+    Settings,
+}
+
+/// Browser intents applied to the native webview.
+#[derive(Debug, Clone)]
+pub enum BrowserCommand {
+    /// Load an address.
+    Navigate(String),
+    /// Go back in history.
+    Back,
+    /// Go forward in history.
+    Forward,
+    /// Reload the current page.
+    Reload,
+    /// Return keyboard focus to the parent window.
+    FocusParent,
+}
+
+/// Messages reported by webview callbacks.
+#[derive(Debug, Clone)]
+pub enum BrowserMessage {
+    /// A page started loading.
+    LoadStarted,
+    /// A page finished loading with its final address.
+    Loaded(String),
+    /// The page started a download.
+    DownloadRequested(String),
+}
+
+/// One transient message shown in the navigation bar.
+#[derive(Debug, Clone)]
+pub struct Toast {
+    /// Catalog key of the message.
+    pub key: String,
+    /// Message severity.
+    pub kind: ToastKind,
+    shown_at: Instant,
+}
+
+/// Message severity for transient feedback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastKind {
+    /// Positive outcome.
+    Success,
+    /// Failure or warning.
+    Error,
+}
+
+/// A captured link waiting for user confirmation.
+#[derive(Debug, Clone)]
+pub struct PendingDownload {
+    /// Source URL.
+    pub url: String,
+    /// Page title supplied by the webview, when available.
+    pub title: Option<String>,
+    /// Filename the URL suggests, shown before the source is inspected.
+    pub preview_name: String,
+}
+
+/// One action available on a download row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadAction {
+    /// Pause a queued or running download.
+    Pause(DownloadId),
+    /// Resume a paused download.
+    Resume(DownloadId),
+    /// Retry a failed download.
+    Retry(DownloadId),
+    /// Cancel a download and keep its partial data.
+    Cancel(DownloadId),
+    /// Remove a download and delete its data.
+    Remove(DownloadId),
+    /// Open the completed file.
+    OpenFile(DownloadId),
+    /// Reveal the completed file in the file manager.
+    OpenFolder(DownloadId),
+}
+
+impl DownloadAction {
+    /// Returns the catalog keys when the action is destructive.
+    #[must_use]
+    pub fn confirmation(self) -> Option<(&'static str, &'static str, &'static str)> {
+        match self {
+            Self::Cancel(_) => Some((
+                "downloads.cancel_confirm.title",
+                "downloads.cancel_confirm.body",
+                "downloads.cancel_confirm.confirm",
+            )),
+            Self::Remove(_) => Some((
+                "downloads.remove_confirm.title",
+                "downloads.remove_confirm.body",
+                "downloads.remove_confirm.confirm",
+            )),
+            Self::Pause(_)
+            | Self::Resume(_)
+            | Self::Retry(_)
+            | Self::OpenFile(_)
+            | Self::OpenFolder(_) => None,
+        }
+    }
+}
+
+/// Manual URL dialog state.
+#[derive(Debug, Default)]
+struct ManualUrl {
+    open: bool,
+    url: String,
+    focus: bool,
+}
+
+/// Browser tab state.
+#[derive(Debug, Default)]
+struct BrowserState {
+    input: String,
+    current_url: String,
+    commands: Vec<BrowserCommand>,
+    failed: bool,
+    loading: bool,
+}
+
+/// Result of one dispatched command.
+struct CommandOutcome {
+    result: Result<(), CommandError>,
+    success_key: Option<&'static str>,
+}
+
+/// Startup information handed to the view model.
+#[derive(Debug, Clone, Default)]
+pub struct Startup {
+    /// Catalog keys for recoverable startup problems.
+    pub warnings: Vec<&'static str>,
+}
+
+/// Dependencies assembled by the composition root.
+pub struct ViewModelDeps {
+    /// Command router.
+    pub dispatcher: Dispatcher,
+    /// Handle used to run commands in the background.
+    pub runtime: tokio::runtime::Handle,
+    /// Shared text catalog.
+    pub catalog: Arc<Catalog>,
+    /// Event subscription.
+    pub events: EventSubscription,
+    /// Loaded configuration.
+    pub snapshot: SettingsSnapshot,
+    /// Download service used for snapshots and refresh.
+    pub downloads: Arc<DownloadsService>,
+    /// Directory that receives finished files.
+    pub downloads_dir: PathBuf,
+    /// Startup warnings.
+    pub startup: Startup,
+}
+
+/// All mutable interface state owned by the UI thread.
+pub struct ViewModel {
+    screen: Screen,
+    runtime: tokio::runtime::Handle,
+    catalog: Arc<Catalog>,
+    events: EventSubscription,
+    downloads_service: Arc<DownloadsService>,
+    downloads: Vec<DownloadView>,
+    downloads_dir: PathBuf,
+    current_config: SettingsSnapshot,
+    draft_config: SettingsSnapshot,
+    browser: BrowserState,
+    browser_messages: Receiver<BrowserMessage>,
+    browser_sender: Sender<BrowserMessage>,
+    pending: VecDeque<PendingDownload>,
+    manual_url: ManualUrl,
+    menu: Option<DownloadId>,
+    confirmation: Option<DownloadAction>,
+    outcomes: Receiver<CommandOutcome>,
+    command_sender: tokio::sync::mpsc::UnboundedSender<(Box<dyn Command>, Option<&'static str>)>,
+    toast: Option<Toast>,
+    context: egui::Context,
+}
+
+impl ViewModel {
+    /// Builds the view model and drains the restored queue.
+    #[must_use]
+    pub fn new(context: egui::Context, deps: ViewModelDeps) -> Self {
+        let mut downloads = deps.downloads.downloads();
+        downloads.reverse();
+        let (outcome_sender, outcomes) = mpsc::channel();
+        let (browser_sender, browser_messages) = mpsc::channel();
+        let (command_sender, mut command_receiver) =
+            tokio::sync::mpsc::unbounded_channel::<(Box<dyn Command>, Option<&'static str>)>();
+        let worker_dispatcher = deps.dispatcher.clone();
+        let worker_outcomes = outcome_sender.clone();
+        deps.runtime.spawn(async move {
+            // One worker keeps every command in order, so settings commands that
+            // read, modify and save the same file never overwrite each other.
+            while let Some((command, success_key)) = command_receiver.recv().await {
+                let result = worker_dispatcher.dispatch(command.as_ref()).await;
+                let outcome = CommandOutcome {
+                    result,
+                    success_key,
+                };
+                if worker_outcomes.send(outcome).is_err() {
+                    tracing::warn!("command outcome receiver is closed");
+                    break;
+                }
+            }
+        });
+        let mut view_model = Self {
+            screen: Screen::Downloads,
+            runtime: deps.runtime,
+            catalog: deps.catalog,
+            events: deps.events,
+            downloads_service: deps.downloads,
+            downloads,
+            downloads_dir: deps.downloads_dir,
+            current_config: deps.snapshot.clone(),
+            draft_config: deps.snapshot,
+            browser: BrowserState::default(),
+            browser_messages,
+            browser_sender,
+            pending: VecDeque::new(),
+            manual_url: ManualUrl::default(),
+            menu: None,
+            confirmation: None,
+            outcomes,
+            command_sender,
+            toast: None,
+            context,
+        };
+        if let Some(key) = deps.startup.warnings.first() {
+            view_model.show_toast(key, ToastKind::Error);
+        }
+        view_model
+    }
+
+    /// Translates a catalog key for the active locale.
+    #[must_use]
+    pub fn t(&self, key: &str) -> String {
+        match self.catalog.t(key) {
+            Ok(text) => text.to_owned(),
+            Err(error) => {
+                tracing::warn!(%error, key, "catalog key is missing");
+                key.to_owned()
+            }
+        }
+    }
+
+    /// Returns the active screen.
+    #[must_use]
+    pub fn screen(&self) -> Screen {
+        self.screen
+    }
+
+    /// Switches screens.
+    pub fn set_screen(&mut self, screen: Screen) {
+        self.screen = screen;
+    }
+
+    /// Returns the download queue in display order.
+    #[must_use]
+    pub fn downloads(&self) -> &[DownloadView] {
+        &self.downloads
+    }
+
+    /// Returns the transient message, if any.
+    #[must_use]
+    pub fn toast(&self) -> Option<&Toast> {
+        self.toast.as_ref()
+    }
+
+    /// Returns the loaded configuration.
+    #[must_use]
+    pub fn current_config(&self) -> &SettingsSnapshot {
+        &self.current_config
+    }
+
+    /// Returns the editable configuration draft mutably.
+    pub fn draft_config_mut(&mut self) -> &mut SettingsSnapshot {
+        &mut self.draft_config
+    }
+
+    /// Discards draft edits.
+    pub fn reset_draft(&mut self) {
+        self.draft_config = self.current_config.clone();
+    }
+
+    /// Persists every draft field that changed.
+    pub fn save_settings(&mut self) {
+        let draft = self.draft_config.clone();
+        let current = self.current_config.clone();
+        let mut commands: Vec<Box<dyn Command>> = Vec::new();
+        if draft.theme != current.theme {
+            commands.push(Box::new(SetTheme { theme: draft.theme }));
+        }
+        if draft.webview_enabled != current.webview_enabled {
+            commands.push(Box::new(SetWebviewEnabled {
+                value: draft.webview_enabled,
+            }));
+        }
+        if draft.max_concurrent_downloads != current.max_concurrent_downloads {
+            commands.push(Box::new(SetMaxConcurrentDownloads {
+                value: draft.max_concurrent_downloads,
+            }));
+        }
+        if draft.segment_count != current.segment_count {
+            commands.push(Box::new(SetSegmentCount {
+                value: draft.segment_count,
+            }));
+        }
+        if draft.log_level != current.log_level {
+            commands.push(Box::new(SetLogLevel {
+                level: draft.log_level,
+            }));
+        }
+        if commands.is_empty() {
+            self.show_toast("settings.saved", ToastKind::Success);
+            return;
+        }
+        let last = commands.len() - 1;
+        for (index, command) in commands.into_iter().enumerate() {
+            let success_key = (index == last).then_some("settings.saved");
+            self.dispatch(command, success_key);
+        }
+    }
+
+    /// Returns the id of the download whose menu is open.
+    #[must_use]
+    pub fn download_menu_open(&self) -> Option<DownloadId> {
+        self.menu
+    }
+
+    /// Opens the action menu for one download.
+    pub fn open_download_menu(&mut self, id: DownloadId) {
+        self.menu = Some(id);
+    }
+
+    /// Closes the action menu.
+    pub fn close_download_menu(&mut self) {
+        self.menu = None;
+    }
+
+    /// Returns the pending destructive confirmation.
+    #[must_use]
+    pub fn confirmation(&self) -> Option<DownloadAction> {
+        self.confirmation
+    }
+
+    /// Confirms the pending destructive action.
+    pub fn confirm_action(&mut self) {
+        if let Some(action) = self.confirmation.take() {
+            self.perform_action(action);
+        }
+    }
+
+    /// Dismisses the pending destructive action.
+    pub fn dismiss_confirmation(&mut self) {
+        self.confirmation = None;
+    }
+
+    /// Runs an action, asking first when it is destructive.
+    pub fn request_action(&mut self, action: DownloadAction) {
+        match action {
+            DownloadAction::OpenFile(_) | DownloadAction::OpenFolder(_) => {
+                self.perform_action(action);
+            }
+            _ if action.confirmation().is_some() => self.confirmation = Some(action),
+            _ => self.perform_action(action),
+        }
+    }
+
+    /// Opens the manual URL dialog.
+    pub fn open_manual_url_dialog(&mut self) {
+        self.manual_url.open = true;
+        self.manual_url.url.clear();
+        self.manual_url.focus = true;
+    }
+
+    /// Returns whether the manual URL dialog is open.
+    #[must_use]
+    pub fn manual_url_dialog_open(&self) -> bool {
+        self.manual_url.open
+    }
+
+    /// Returns the manual URL field mutably.
+    pub fn manual_url_mut(&mut self) -> &mut String {
+        &mut self.manual_url.url
+    }
+
+    /// Returns true once after the manual dialog opens.
+    pub fn take_manual_focus(&mut self) -> bool {
+        std::mem::take(&mut self.manual_url.focus)
+    }
+
+    /// Moves the entered URL into the confirmation dialog.
+    pub fn submit_manual_url(&mut self) {
+        let url = self.manual_url.url.trim().to_owned();
+        if url.is_empty() {
+            return;
+        }
+        self.manual_url.open = false;
+        self.push_pending(url, None);
+    }
+
+    /// Closes the manual URL dialog without queueing.
+    pub fn cancel_manual_url(&mut self) {
+        self.manual_url.open = false;
+    }
+
+    /// Returns the captured link waiting for confirmation.
+    #[must_use]
+    pub fn pending_download(&self) -> Option<&PendingDownload> {
+        self.pending.front()
+    }
+
+    /// Queues the pending link through the browser feature.
+    pub fn confirm_pending_download(&mut self) {
+        let Some(pending) = self.pending.pop_front() else {
+            return;
+        };
+        self.dispatch(
+            Box::new(CaptureLink {
+                url: pending.url,
+                title: pending.title,
+            }),
+            Some("browser.capture.success"),
+        );
+    }
+
+    /// Discards the pending link.
+    pub fn cancel_pending_download(&mut self) {
+        self.pending.pop_front();
+    }
+
+    /// Returns the address field mutably.
+    pub fn browser_input_mut(&mut self) -> &mut String {
+        &mut self.browser.input
+    }
+
+    /// Returns the last loaded page URL.
+    #[must_use]
+    pub fn current_url(&self) -> &str {
+        &self.browser.current_url
+    }
+
+    /// Returns whether the embedded browser is enabled.
+    #[must_use]
+    pub fn webview_enabled(&self) -> bool {
+        self.current_config.webview_enabled
+    }
+
+    /// Returns whether the webview failed to start.
+    #[must_use]
+    pub fn webview_failed(&self) -> bool {
+        self.browser.failed
+    }
+
+    /// Returns whether the current page is loading.
+    #[must_use]
+    pub fn webview_loading(&self) -> bool {
+        self.browser.loading
+    }
+
+    /// Queues navigation to the address field.
+    pub fn navigate(&mut self) {
+        let url = self.browser.input.trim().to_owned();
+        if url.is_empty() {
+            return;
+        }
+        self.browser.commands.push(BrowserCommand::Navigate(url));
+    }
+
+    /// Queues a back navigation.
+    pub fn go_back(&mut self) {
+        self.browser.commands.push(BrowserCommand::Back);
+    }
+
+    /// Queues a forward navigation.
+    pub fn go_forward(&mut self) {
+        self.browser.commands.push(BrowserCommand::Forward);
+    }
+
+    /// Queues a reload.
+    pub fn reload(&mut self) {
+        self.browser.commands.push(BrowserCommand::Reload);
+    }
+
+    /// Queues a request to return focus to the parent window.
+    pub fn focus_parent(&mut self) {
+        self.browser.commands.push(BrowserCommand::FocusParent);
+    }
+
+    /// Opens the confirmation dialog for the current page URL.
+    pub fn download_current_page(&mut self) {
+        let url = self.browser.current_url.clone();
+        if url.is_empty() {
+            return;
+        }
+        self.push_pending(url, None);
+    }
+
+    /// Returns and clears pending webview commands.
+    pub fn take_browser_commands(&mut self) -> Vec<BrowserCommand> {
+        std::mem::take(&mut self.browser.commands)
+    }
+
+    /// Returns a sender for webview callbacks.
+    #[must_use]
+    pub fn browser_sender(&self) -> Sender<BrowserMessage> {
+        self.browser_sender.clone()
+    }
+
+    /// Marks the webview as unavailable after a creation or navigation failure.
+    pub fn report_webview_failure(&mut self) {
+        self.browser.failed = true;
+    }
+
+    /// Refreshes snapshots from every background source.
+    pub fn poll(&mut self) {
+        self.poll_browser_messages();
+        self.poll_events();
+        self.poll_outcomes();
+        self.expire_toast();
+        self.context.request_repaint_after(POLL_INTERVAL);
+    }
+
+    /// Stops every transfer and persists the queue before the window closes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error when the queue cannot be written.
+    pub fn shutdown(&self) -> Result<(), dafa_core::features::downloads::error::DownloadError> {
+        self.runtime.block_on(self.downloads_service.shutdown());
+        self.downloads_service.flush()
+    }
+
+    /// Returns the directory that receives finished files.
+    #[must_use]
+    pub fn downloads_dir(&self) -> &Path {
+        &self.downloads_dir
+    }
+
+    fn poll_browser_messages(&mut self) {
+        while let Ok(message) = self.browser_messages.try_recv() {
+            match message {
+                BrowserMessage::LoadStarted => self.browser.loading = true,
+                BrowserMessage::Loaded(url) => {
+                    self.browser.loading = false;
+                    self.browser.input.clone_from(&url);
+                    self.browser.current_url = url;
+                }
+                BrowserMessage::DownloadRequested(url) => self.push_pending(url, None),
+            }
+        }
+    }
+
+    fn poll_events(&mut self) {
+        while let Some(event) = self.events.try_recv() {
+            let any = event.as_any();
+            if let Some(changed) = any.downcast_ref::<SettingsChanged>() {
+                self.apply_snapshot(changed.snapshot.clone());
+            } else if let Some(warning) = any.downcast_ref::<ConfigWarning>() {
+                self.show_toast(&warning.key, ToastKind::Error);
+            } else if let Some(failed) = any.downcast_ref::<DownloadFailed>() {
+                self.show_toast(&failed.message_key, ToastKind::Error);
+                self.refresh_downloads();
+            } else if any.downcast_ref::<DownloadCompleted>().is_some() {
+                self.show_toast("downloads.state.completed", ToastKind::Success);
+                self.refresh_downloads();
+            } else if any.downcast_ref::<DownloadProgress>().is_some()
+                || any.downcast_ref::<QueueChanged>().is_some()
+            {
+                self.refresh_downloads();
+            }
+        }
+    }
+
+    fn poll_outcomes(&mut self) {
+        while let Ok(outcome) = self.outcomes.try_recv() {
+            match outcome.result {
+                Ok(()) => {
+                    if let Some(key) = outcome.success_key {
+                        self.show_toast(key, ToastKind::Success);
+                    }
+                }
+                Err(error) => {
+                    tracing::error!(%error, "command failed");
+                    let key = command_error_key(&error).to_owned();
+                    self.show_toast(&key, ToastKind::Error);
+                }
+            }
+        }
+    }
+
+    fn apply_snapshot(&mut self, snapshot: SettingsSnapshot) {
+        self.current_config = snapshot.clone();
+        self.draft_config = snapshot;
+    }
+
+    fn refresh_downloads(&mut self) {
+        let mut downloads = self.downloads_service.downloads();
+        downloads.reverse();
+        self.downloads = downloads;
+    }
+
+    fn perform_action(&mut self, action: DownloadAction) {
+        match action {
+            DownloadAction::Pause(id) => self.dispatch(Box::new(PauseDownload { id }), None),
+            DownloadAction::Resume(id) => self.dispatch(Box::new(ResumeDownload { id }), None),
+            DownloadAction::Retry(id) => self.dispatch(Box::new(RetryDownload { id }), None),
+            DownloadAction::Cancel(id) => self.dispatch(Box::new(CancelDownload { id }), None),
+            DownloadAction::Remove(id) => self.dispatch(Box::new(RemoveDownload { id }), None),
+            DownloadAction::OpenFile(id) => self.open_download(id, false),
+            DownloadAction::OpenFolder(id) => self.open_download(id, true),
+        }
+    }
+
+    fn open_download(&mut self, id: DownloadId, folder: bool) {
+        let Some(download) = self.downloads.iter().find(|item| item.id == id) else {
+            return;
+        };
+        let result = if folder {
+            open::open_folder(&download.destination)
+        } else {
+            open::open_path(&download.destination)
+        };
+        if let Err(error) = result {
+            tracing::warn!(%error, %id, "download could not be opened");
+            self.show_toast("error.open", ToastKind::Error);
+        }
+    }
+
+    fn dispatch(&self, command: Box<dyn Command>, success_key: Option<&'static str>) {
+        if self.command_sender.send((command, success_key)).is_err() {
+            tracing::warn!("command queue receiver is closed");
+        }
+    }
+
+    fn push_pending(&mut self, url: String, title: Option<String>) {
+        if self.pending.iter().any(|pending| pending.url == url) {
+            return;
+        }
+        let preview_name = preview_name(&url);
+        self.pending.push_back(PendingDownload {
+            url,
+            title,
+            preview_name,
+        });
+    }
+
+    fn show_toast(&mut self, key: &str, kind: ToastKind) {
+        self.toast = Some(Toast {
+            key: key.to_owned(),
+            kind,
+            shown_at: Instant::now(),
+        });
+    }
+
+    fn expire_toast(&mut self) {
+        let expired = self
+            .toast
+            .as_ref()
+            .is_some_and(|toast| toast.shown_at.elapsed() > TOAST_LIFETIME);
+        if expired {
+            self.toast = None;
+        }
+    }
+}
+
+/// Returns the filename a URL suggests, for the confirmation preview.
+fn preview_name(url: &str) -> String {
+    Url::parse(url)
+        .ok()
+        .and_then(|parsed| filename_from_url(&parsed))
+        .unwrap_or_else(|| FALLBACK_FILENAME.to_owned())
+}
+
+/// Maps a command failure to its catalog key.
+fn command_error_key(error: &CommandError) -> &str {
+    match error {
+        CommandError::Unknown(_) => "errors.dispatch.unknown_command",
+        CommandError::Rejected { message_key, .. } | CommandError::Handler { message_key, .. } => {
+            message_key
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dafa_core::dispatch::CommandId;
+
+    #[test]
+    fn preview_uses_the_last_path_segment() {
+        assert_eq!(
+            preview_name("https://example.test/files/report.pdf"),
+            "report.pdf"
+        );
+    }
+
+    #[test]
+    fn preview_falls_back_when_the_url_has_no_file_name() {
+        assert_eq!(preview_name("not a url"), FALLBACK_FILENAME);
+        assert_eq!(preview_name("https://example.test/"), FALLBACK_FILENAME);
+    }
+
+    #[test]
+    fn unknown_command_maps_to_its_catalog_key() {
+        let error = CommandError::Unknown(CommandId::new("test.unknown"));
+
+        assert_eq!(command_error_key(&error), "errors.dispatch.unknown_command");
+    }
+
+    #[test]
+    fn rejected_command_maps_to_the_carried_key() {
+        let error = CommandError::rejected("errors.browser.invalid_url", "detail");
+
+        assert_eq!(command_error_key(&error), "errors.browser.invalid_url");
+    }
+
+    #[test]
+    fn destructive_actions_require_confirmation() {
+        let id = DownloadId::from_uuid(uuid::Uuid::from_u128(4));
+
+        assert!(DownloadAction::Cancel(id).confirmation().is_some());
+        assert!(DownloadAction::Remove(id).confirmation().is_some());
+        assert!(DownloadAction::Pause(id).confirmation().is_none());
+    }
+}

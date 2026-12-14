@@ -1,0 +1,168 @@
+//! Composition root: builds adapters, services, the runtime and the view model.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use dafa_core::clock::SystemClock;
+use dafa_core::dispatch::event_bus::DEFAULT_EVENT_CAPACITY;
+use dafa_core::dispatch::{Dispatcher, EventBus};
+use dafa_core::features::browser::ports::DownloadSink;
+use dafa_core::features::browser::service::{
+    register_handlers as register_browser_handlers, BrowserService,
+};
+use dafa_core::features::downloads::http_adapter::ReqwestHttp;
+use dafa_core::features::downloads::ports::FileProbe;
+use dafa_core::features::downloads::segment_store::SegmentStateStore;
+use dafa_core::features::downloads::service::{
+    register_handlers as register_download_handlers, DownloadsPorts, DownloadsService,
+};
+use dafa_core::features::downloads::state_store::DownloadStateStore;
+use dafa_core::features::settings::config_store::JsonConfigStore;
+use dafa_core::features::settings::logging::{start, LoggingController, LoggingError};
+use dafa_core::features::settings::model::ConfigError;
+use dafa_core::features::settings::ports::ConfigStore;
+use dafa_core::features::settings::service::{
+    register_handlers as register_settings_handlers, SettingsService,
+};
+use dafa_core::i18n::{Catalog, I18nError};
+use dafa_core::ids::UuidIdSource;
+use dafa_core::paths::{AppPaths, PathError};
+use dafa_core::ports::fs::{StdFileSystem, StdStorage, StorageError};
+use dafa_core::ports::net::HttpError;
+use thiserror::Error;
+use tokio::runtime::{Builder, Runtime};
+
+use crate::viewmodel::{Startup, ViewModelDeps};
+
+/// Failure while assembling the application.
+#[derive(Debug, Error)]
+pub enum ComposeError {
+    /// Application paths could not be resolved.
+    #[error(transparent)]
+    Path(#[from] PathError),
+    /// The embedded catalog is malformed.
+    #[error(transparent)]
+    Catalog(#[from] I18nError),
+    /// The configuration could not be read.
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    /// Logging could not be started.
+    #[error(transparent)]
+    Logging(#[from] LoggingError),
+    /// The HTTP client could not be built.
+    #[error(transparent)]
+    Http(#[from] HttpError),
+    /// Download state could not be restored.
+    #[error(transparent)]
+    Downloads(#[from] dafa_core::features::downloads::error::DownloadError),
+    /// The async runtime could not be started.
+    #[error("async runtime failed: {0}")]
+    Runtime(#[from] std::io::Error),
+}
+
+/// Everything the application shell needs after composition.
+pub struct Bootstrap {
+    /// Catalog shared by every widget.
+    pub catalog: Arc<Catalog>,
+    /// Dependencies for the view model.
+    pub view_model: ViewModelDeps,
+    /// Async runtime that owns every background task.
+    pub runtime: Runtime,
+    /// Logger handle; kept alive for the process lifetime.
+    pub logging: Arc<LoggingController>,
+}
+
+/// Filesystem existence probe backed by [`std::fs`].
+#[derive(Debug, Clone, Copy, Default)]
+struct StdProbe;
+
+impl FileProbe for StdProbe {
+    fn exists(&self, path: &Path) -> Result<bool, StorageError> {
+        match std::fs::metadata(path) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(StorageError::Io(error.to_string())),
+        }
+    }
+}
+
+/// Builds every adapter, service and runtime handle.
+///
+/// # Errors
+///
+/// Returns a typed [`ComposeError`] when a required file, catalog entry or
+/// adapter cannot be prepared.
+pub fn bootstrap() -> Result<Bootstrap, ComposeError> {
+    let paths = AppPaths::system()?;
+    let catalog = Arc::new(Catalog::english()?);
+    let events = Arc::new(EventBus::new(DEFAULT_EVENT_CAPACITY));
+    let dispatcher = Dispatcher::new(Arc::clone(&events));
+
+    let file_system = Arc::new(StdFileSystem);
+    let config_store = JsonConfigStore::new(Arc::clone(&file_system), paths.config_file());
+    let initial_config = config_store.load()?.config;
+    let logging = Arc::new(start(&paths.logs_dir(), initial_config.log_level)?);
+    let runtime = Builder::new_multi_thread().enable_all().build()?;
+
+    let settings = Arc::new(SettingsService::new(
+        Arc::new(config_store),
+        Arc::clone(&logging) as Arc<dyn dafa_core::features::settings::ports::LogLevelSink>,
+        Arc::clone(&events),
+    ));
+    let subscription = events.subscribe();
+    let settings_load = runtime.block_on(settings.load())?;
+    let snapshot = settings_load.snapshot.clone();
+    let mut startup_keys = settings_load.warnings;
+    register_settings_handlers(&dispatcher, Arc::clone(&settings));
+
+    let state_store =
+        DownloadStateStore::new(Arc::clone(&file_system), paths.download_state_file());
+    let segment_store = SegmentStateStore::new(Arc::clone(&file_system), paths.segments_dir());
+    let downloads = Arc::new(DownloadsService::new(DownloadsPorts {
+        state: Arc::new(state_store),
+        segments: Arc::new(segment_store),
+        http: Arc::new(ReqwestHttp::new()?),
+        storage: Arc::new(StdStorage),
+        probe: Arc::new(StdProbe),
+        ids: Arc::new(UuidIdSource),
+        clock: Arc::new(SystemClock),
+        events: Arc::clone(&events),
+        directory: paths.downloads_dir().to_path_buf(),
+        segment_count: snapshot.segment_count,
+        max_concurrent: snapshot.max_concurrent_downloads,
+    }));
+    let report = downloads.restore()?;
+    if let Some(warning) = report.warning {
+        startup_keys.push(warning);
+    }
+    register_download_handlers(&dispatcher, (*downloads).clone());
+
+    let sink: Arc<dyn DownloadSink> = Arc::clone(&downloads) as Arc<dyn DownloadSink>;
+    let browser = Arc::new(BrowserService::new(
+        sink,
+        Arc::clone(&events),
+        None,
+        Arc::new(SystemClock),
+    ));
+    register_browser_handlers(&dispatcher, browser);
+
+    let view_model = ViewModelDeps {
+        dispatcher,
+        runtime: runtime.handle().clone(),
+        catalog: Arc::clone(&catalog),
+        events: subscription,
+        snapshot,
+        downloads: Arc::clone(&downloads),
+        downloads_dir: paths.downloads_dir().to_path_buf(),
+        startup: Startup {
+            warnings: startup_keys,
+        },
+    };
+
+    Ok(Bootstrap {
+        catalog,
+        view_model,
+        runtime,
+        logging,
+    })
+}
