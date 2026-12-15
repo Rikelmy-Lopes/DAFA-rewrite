@@ -218,6 +218,7 @@ impl TransferEngine {
     ) -> Result<TransferOutcome, TransferError> {
         let started_at = self.clock.now();
         let mut downloaded = request.resume_from;
+        let mut session_downloaded = 0_u64;
         let mut coalescer = crate::dispatch::ProgressCoalescer::new(self.progress_interval);
         let outcome = single_stream::run(
             self.http.as_ref(),
@@ -226,13 +227,26 @@ impl TransferEngine {
             cancel,
             &mut |length| {
                 downloaded = downloaded.saturating_add(length);
+                session_downloaded = session_downloaded.saturating_add(length);
                 if coalescer.push(self.clock.now(), ()).is_some() {
-                    self.publish_progress(request, downloaded, started_at, listener);
+                    self.publish_progress(
+                        request,
+                        downloaded,
+                        session_downloaded,
+                        started_at,
+                        listener,
+                    );
                 }
             },
         )
         .await?;
-        self.publish_progress(request, outcome, started_at, listener);
+        self.publish_progress(
+            request,
+            outcome,
+            outcome - request.resume_from,
+            started_at,
+            listener,
+        );
         Ok(TransferOutcome {
             downloaded: outcome,
             total: request.total,
@@ -273,14 +287,14 @@ impl TransferEngine {
             while let Some(length) = receiver.recv().await {
                 downloaded = downloaded.saturating_add(length);
                 if coalescer.push(self.clock.now(), ()).is_some() {
-                    self.publish_progress(request, downloaded, started_at, listener);
+                    self.publish_progress(request, downloaded, downloaded, started_at, listener);
                 }
             }
         };
         let (result, ()) = tokio::join!(run, pump);
         let _ = result?;
         self.storage.sync(&request.destination)?;
-        self.publish_progress(request, total, started_at, listener);
+        self.publish_progress(request, total, total, started_at, listener);
         Ok(TransferOutcome {
             downloaded: total,
             total: Some(total),
@@ -291,12 +305,13 @@ impl TransferEngine {
         &self,
         request: &TransferRequest,
         downloaded: u64,
+        session_downloaded: u64,
         started_at: OffsetDateTime,
         listener: Option<&dyn ProgressListener>,
     ) {
         let elapsed = self.clock.now() - started_at;
         let seconds = elapsed.whole_seconds().max(1);
-        let speed = downloaded / u64::try_from(seconds).unwrap_or(1);
+        let speed = session_downloaded / u64::try_from(seconds).unwrap_or(1);
         let update = ProgressUpdate {
             id: request.id,
             downloaded,
@@ -725,6 +740,56 @@ mod tests {
             .expect("progress");
         assert_eq!(progress.downloaded, 5);
         assert_eq!(progress.total, Some(5));
+    }
+
+    #[tokio::test]
+    async fn resume_speed_uses_session_bytes_not_total() {
+        let data = b"abcdefghijklmnopqrstuvwxyz".to_vec();
+        let http: Arc<dyn HttpPort> = Arc::new(RangeHttp::new(data.clone(), true));
+        let storage_concrete = Arc::new(MemoryStorage::default());
+        storage_concrete
+            .data
+            .lock()
+            .expect("lock")
+            .extend_from_slice(b"abcdefghijklmnop");
+        let storage: Arc<dyn crate::ports::fs::StoragePort> =
+            storage_concrete as Arc<dyn crate::ports::fs::StoragePort>;
+        let bus = Arc::new(EventBus::new(16));
+        let mut subscription = bus.subscribe();
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        struct AdvancingClock {
+            time: std::sync::Mutex<OffsetDateTime>,
+        }
+
+        impl crate::clock::Clock for AdvancingClock {
+            fn now(&self) -> OffsetDateTime {
+                *self.time.lock().expect("lock")
+            }
+        }
+
+        let clock: Arc<dyn crate::clock::Clock> = Arc::new(AdvancingClock {
+            time: std::sync::Mutex::new(OffsetDateTime::from_unix_timestamp(100).expect("time")),
+        });
+
+        let engine = TransferEngine::new(http, storage, bus, clock)
+            .with_progress_interval(time::Duration::ZERO);
+
+        let req = TransferRequest {
+            resume_from: 16,
+            ..request(Some(26), true)
+        };
+
+        engine.transfer(&req, cancel).await.expect("transfer");
+
+        let event = subscription.try_recv().expect("progress event");
+        let progress = event
+            .as_any()
+            .downcast_ref::<DownloadProgress>()
+            .expect("progress");
+        assert_eq!(progress.downloaded, 26);
+        assert_eq!(progress.total, Some(26));
+        assert_eq!(progress.speed, 10);
     }
 
     #[tokio::test]
