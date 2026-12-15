@@ -2,24 +2,27 @@
 
 use time::Duration;
 
-/// Decimal SI unit suffixes, lowest first.
+/// Unit suffixes, lowest first.
 const UNITS: [&str; 6] = ["B", "KB", "MB", "GB", "TB", "PB"];
 
-/// Formats a byte count with decimal SI units.
+/// Number of bytes in the next unit.
+const UNIT_STEP: f64 = 1024.0;
+
+/// Formats a byte count with binary units.
 #[must_use]
 pub fn format_size(bytes: u64) -> String {
-    if bytes < 1_000 {
+    if bytes < 1_024 {
         return format!("{bytes} B");
     }
     let mut value = bytes as f64;
     let mut unit = 0;
-    while value >= 1_000.0 && unit < UNITS.len() - 1 {
-        value /= 1_000.0;
+    while value >= UNIT_STEP && unit < UNITS.len() - 1 {
+        value /= UNIT_STEP;
         unit += 1;
     }
     let mut rounded = (value * 10.0).round() / 10.0;
-    if rounded >= 1_000.0 && unit < UNITS.len() - 1 {
-        rounded /= 1_000.0;
+    if rounded >= UNIT_STEP && unit < UNITS.len() - 1 {
+        rounded /= UNIT_STEP;
         unit += 1;
     }
     if (rounded - rounded.round()).abs() < 0.05 {
@@ -85,18 +88,18 @@ mod tests {
     #[test]
     fn bytes_below_one_thousand_have_no_unit_prefix() {
         assert_eq!(format_size(0), "0 B");
-        assert_eq!(format_size(999), "999 B");
+        assert_eq!(format_size(1_023), "1023 B");
     }
 
     #[test]
-    fn sizes_use_decimal_si_units_with_one_decimal() {
+    fn sizes_use_binary_units_with_one_decimal() {
         assert_eq!(format_size(1_500), "1.5 KB");
-        assert_eq!(format_size(12_000_000), "12 MB");
+        assert_eq!(format_size(12_000_000), "11.4 MB");
     }
 
     #[test]
     fn rounding_at_the_unit_boundary_promotes_the_value() {
-        assert_eq!(format_size(999_950), "1 MB");
+        assert_eq!(format_size(1_048_525), "1 MB");
     }
 
     #[test]
@@ -122,7 +125,7 @@ mod tests {
     fn progress_label_reports_percentage_or_an_unknown_total() {
         assert_eq!(
             progress_label(500, Some(1_000), "?"),
-            "50% \u{00B7} 500 B / 1 KB"
+            "50% \u{00B7} 500 B / 1000 B"
         );
         assert_eq!(progress_label(500, None, "?"), "? \u{00B7} 500 B");
     }

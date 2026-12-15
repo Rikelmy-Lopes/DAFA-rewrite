@@ -43,11 +43,11 @@ The progress bar, percentage, downloaded amount, total size and speed refresh ev
 
 Downloaded amount is the transfer's completed byte count. Segmented downloads preallocate the destination to full size; unknown-total single-stream downloads grow as data arrives.
 
-Format sizes and speeds with decimal SI units: `B`, `KB`, `MB`, `GB`, `TB`, `PB`. `1 KB = 1000 B`, `1 MB = 1000 KB`, and so on. Bytes are integers with no decimal; KB and above use one decimal place, trimming a trailing `.0`. Examples: `512 B`, `1.5 KB`, `12 MB`, `1.5 GB/s`. Use the same formatter for total size, downloaded amount and speed; speed appends `/s`.
+Format sizes and speeds with binary units: `B`, `KB`, `MB`, `GB`, `TB`, `PB`. `1 KB = 1024 B`, `1 MB = 1024 KB`, and so on. Bytes are integers with no decimal; KB and above use one decimal place, trimming a trailing `.0`. Examples: `512 B`, `1.5 KB`, `12 MB`, `1.5 GB/s`. Use the same formatter for total size, downloaded amount and speed; speed appends `/s`.
 
 When the total size is unknown before completion, the bar is indeterminate, the percentage shows `?`, and the total size shows `?`. A completed download uses the destination file size as its total. The downloaded amount still shows its formatted value. Speed shows `--` when no data is transferred.
 
-Rounding is to the nearest displayed precision. If rounding reaches 1000 in a unit, render the value in the next unit.
+Rounding is to the nearest displayed precision. If rounding reaches 1024 in a unit, render the value in the next unit.
 
 ## Settings
 
