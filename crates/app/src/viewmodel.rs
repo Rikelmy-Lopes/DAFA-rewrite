@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dafa_core::dispatch::{Command, CommandError, CommandId, Dispatcher, EventSubscription};
+use dafa_core::features::browser::history::{BrowserHistory, HistoryEntry};
 use dafa_core::features::downloads::commands::{
     CancelDownload, EnqueueDownload, EnqueueMode, PauseDownload, RemoveDownload, ResumeDownload,
     RetryDownload,
@@ -94,6 +95,8 @@ pub enum BrowserCommand {
     Forward,
     /// Reload the current page.
     Reload,
+    /// Read the document title of a loaded page.
+    FetchTitle(String),
     /// Return keyboard focus to the parent window.
     FocusParent,
 }
@@ -105,6 +108,13 @@ pub enum BrowserMessage {
     LoadStarted,
     /// A page finished loading with its final address.
     Loaded(String),
+    /// A loaded page reported its document title.
+    Title {
+        /// Address of the page that reported the title.
+        url: String,
+        /// Document title.
+        title: String,
+    },
     /// The page started a download.
     DownloadRequested(String),
 }
@@ -299,6 +309,10 @@ pub struct ViewModelDeps {
     pub downloads: Arc<DownloadsService>,
     /// Directory that receives finished files.
     pub downloads_dir: PathBuf,
+    /// Visited-page history shared with the browser feature.
+    pub history: Arc<BrowserHistory>,
+    /// Directory that holds the embedded browser profile.
+    pub webview_data_dir: PathBuf,
     /// Startup warnings.
     pub startup: Startup,
 }
@@ -316,6 +330,10 @@ pub struct ViewModel {
     current_config: SettingsSnapshot,
     draft_config: SettingsSnapshot,
     browser: BrowserState,
+    history_service: Arc<BrowserHistory>,
+    history: Vec<HistoryEntry>,
+    history_open: bool,
+    webview_data_dir: PathBuf,
     browser_messages: Receiver<BrowserMessage>,
     browser_sender: Sender<BrowserMessage>,
     pending: VecDeque<PendingDownload>,
@@ -346,6 +364,7 @@ impl ViewModel {
         let (folder_sender, folder_choices) = mpsc::channel();
         let (command_sender, mut command_receiver) =
             tokio::sync::mpsc::unbounded_channel::<(Box<dyn Command>, Option<&'static str>)>();
+        let history = deps.history.entries();
         let worker_dispatcher = deps.dispatcher.clone();
         let worker_outcomes = outcome_sender.clone();
         deps.runtime.spawn(async move {
@@ -377,6 +396,10 @@ impl ViewModel {
             current_config: deps.snapshot.clone(),
             draft_config: deps.snapshot,
             browser: BrowserState::default(),
+            history_service: deps.history,
+            history,
+            history_open: false,
+            webview_data_dir: deps.webview_data_dir,
             browser_messages,
             browser_sender,
             pending: VecDeque::new(),
@@ -686,6 +709,41 @@ impl ViewModel {
         self.browser.loading
     }
 
+    /// Returns the visited pages, newest first.
+    #[must_use]
+    pub fn history_entries(&self) -> &[HistoryEntry] {
+        &self.history
+    }
+
+    /// Returns whether the history column is shown.
+    #[must_use]
+    pub fn history_open(&self) -> bool {
+        self.history_open
+    }
+
+    /// Shows or hides the history column.
+    pub fn toggle_history(&mut self) {
+        self.history_open = !self.history_open;
+    }
+
+    /// Returns the directory that holds the embedded browser profile.
+    #[must_use]
+    pub fn webview_data_dir(&self) -> &std::path::Path {
+        &self.webview_data_dir
+    }
+
+    /// Navigates to a visited page and closes the history column.
+    pub fn navigate_to(&mut self, url: &str) {
+        if url.is_empty() {
+            return;
+        }
+        self.browser.input = url.to_owned();
+        self.browser
+            .commands
+            .push(BrowserCommand::Navigate(url.to_owned()));
+        self.history_open = false;
+    }
+
     /// Queues navigation to the address field.
     pub fn navigate(&mut self) {
         let url = self.browser.input.trim().to_owned();
@@ -770,10 +828,39 @@ impl ViewModel {
                     self.browser.loading = false;
                     self.browser.input.clone_from(&url);
                     self.browser.current_url = url;
+                    self.record_visit();
+                    let url = self.browser.current_url.clone();
+                    self.browser.commands.push(BrowserCommand::FetchTitle(url));
+                }
+                BrowserMessage::Title { url, title } => {
+                    if self.history_service.update_title(&url, &title) {
+                        self.history = self.history_service.entries();
+                        self.persist_history();
+                    }
                 }
                 BrowserMessage::DownloadRequested(url) => self.push_pending(url),
             }
         }
+    }
+
+    fn record_visit(&mut self) {
+        let url = self.browser.current_url.clone();
+        if self.history_service.record(&url, None) {
+            self.history = self.history_service.entries();
+            self.persist_history();
+        }
+    }
+
+    fn persist_history(&self) {
+        let history = Arc::clone(&self.history_service);
+        self.runtime.spawn_blocking(move || {
+            if let Err(error) = history.persist() {
+                tracing::warn!(
+                    error = %format_error_chain(&error),
+                    "browser history could not be saved"
+                );
+            }
+        });
     }
 
     fn poll_events(&mut self) {

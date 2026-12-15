@@ -165,6 +165,8 @@ Apply the dependency rule; do not impose a fixed folder layout. Keep feature-fir
 | Logs | `%LOCALAPPDATA%\DAFA\logs\` | `$XDG_STATE_HOME/dafa/logs/` (default `~/.local/state/dafa/logs/`) |
 | Download state | `%LOCALAPPDATA%\DAFA\downloads.json` | `$XDG_STATE_HOME/dafa/downloads.json` (default `~/.local/state/dafa/downloads.json`) |
 | Segment state | `%LOCALAPPDATA%\DAFA\segments\` | `$XDG_STATE_HOME/dafa/segments/` |
+| Browser history | `%LOCALAPPDATA%\DAFA\history.json` | `$XDG_STATE_HOME/dafa/history.json` |
+| Browser profile | `%LOCALAPPDATA%\DAFA\webview\` | `$XDG_STATE_HOME/dafa/webview/` |
 | Downloads | `%USERPROFILE%\Downloads` | `~/Downloads` |
 
 Initial config schema:

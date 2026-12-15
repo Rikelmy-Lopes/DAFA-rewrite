@@ -157,6 +157,18 @@ impl AppPaths {
         self.root.join("segments")
     }
 
+    /// Visited-page history file `history.json`.
+    #[must_use]
+    pub fn history_file(&self) -> PathBuf {
+        self.root.join("history.json")
+    }
+
+    /// Directory that holds the embedded browser profile.
+    #[must_use]
+    pub fn webview_data_dir(&self) -> PathBuf {
+        self.root.join("webview")
+    }
+
     /// Directory where completed and partial downloads are written.
     #[must_use]
     pub fn downloads_dir(&self) -> &Path {
@@ -207,6 +219,14 @@ mod tests {
             paths.segments_dir(),
             PathBuf::from(r"C:\Users\test\AppData\Local\DAFA\segments")
         );
+        assert_eq!(
+            paths.history_file(),
+            PathBuf::from(r"C:\Users\test\AppData\Local\DAFA\history.json")
+        );
+        assert_eq!(
+            paths.webview_data_dir(),
+            PathBuf::from(r"C:\Users\test\AppData\Local\DAFA\webview")
+        );
         assert_eq!(paths.downloads_dir(), Path::new(r"C:\Users\test\Downloads"));
     }
 
@@ -225,6 +245,14 @@ mod tests {
             PathBuf::from("/state/dafa/downloads.json")
         );
         assert_eq!(paths.segments_dir(), PathBuf::from("/state/dafa/segments"));
+        assert_eq!(
+            paths.history_file(),
+            PathBuf::from("/state/dafa/history.json")
+        );
+        assert_eq!(
+            paths.webview_data_dir(),
+            PathBuf::from("/state/dafa/webview")
+        );
         assert_eq!(paths.downloads_dir(), Path::new("/home/test/Downloads"));
     }
 
@@ -249,6 +277,8 @@ mod tests {
             assert!(paths.logs_dir().starts_with(root));
             assert!(paths.download_state_file().starts_with(root));
             assert!(paths.segments_dir().starts_with(root));
+            assert!(paths.history_file().starts_with(root));
+            assert!(paths.webview_data_dir().starts_with(root));
         }
     }
 

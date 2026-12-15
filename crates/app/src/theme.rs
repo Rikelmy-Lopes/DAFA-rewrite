@@ -91,6 +91,8 @@ pub struct Metrics {
     pub columns: Columns,
     pub dialogs: Dialogs,
     pub glyphs: Glyphs,
+    /// Width of the browser history column.
+    pub history_width: f32,
 }
 
 /// Resolved theme consumed by screens.
@@ -178,6 +180,7 @@ impl Theme {
                     reload_head: 0.5,
                     reload_angle: -std::f32::consts::FRAC_PI_4,
                 },
+                history_width: 280.0,
             },
             dark,
         }

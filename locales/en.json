@@ -81,6 +81,8 @@
   "browser.back": "Back",
   "browser.forward": "Forward",
   "browser.reload": "Reload",
+  "browser.history": "History",
+  "browser.history.empty": "No pages visited yet.",
   "browser.capture": "Download this page",
   "browser.url.placeholder": "Enter an address",
   "browser.webview_disabled": "The embedded browser is disabled in Settings.",

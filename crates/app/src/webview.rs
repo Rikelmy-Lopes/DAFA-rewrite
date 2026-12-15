@@ -1,11 +1,12 @@
 //! Embedded wry browser owned by the UI thread.
 
 use std::cell::Cell;
+use std::path::Path;
 use std::sync::mpsc::Sender;
 
 use eframe::egui;
 use wry::dpi::{PhysicalPosition, PhysicalSize};
-use wry::{PageLoadEvent, Rect, WebView, WebViewBuilder};
+use wry::{PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder};
 
 use crate::viewmodel::BrowserMessage;
 
@@ -18,6 +19,8 @@ const DEFAULT_URL: &str = "https://www.google.com";
 /// One native child webview owned by the UI thread.
 pub struct BrowserWebView {
     view: WebView,
+    _context: WebContext,
+    messages: Sender<BrowserMessage>,
     last_bounds: Cell<Option<Rect>>,
     on_screen: Cell<bool>,
 }
@@ -33,11 +36,14 @@ impl BrowserWebView {
         rect: egui::Rect,
         scale: f32,
         initial_url: &str,
+        data_dir: &Path,
         messages: Sender<BrowserMessage>,
     ) -> Result<Self, String> {
         let download_messages = messages.clone();
+        let view_messages = messages.clone();
         let bounds = bounds(rect, scale);
-        let builder = WebViewBuilder::new()
+        let mut context = WebContext::new(Some(data_dir.to_path_buf()));
+        let builder = WebViewBuilder::new_with_web_context(&mut context)
             .with_url(if initial_url.is_empty() {
                 DEFAULT_URL
             } else {
@@ -62,6 +68,8 @@ impl BrowserWebView {
             .map_err(|error| error.to_string())?;
         Ok(Self {
             view,
+            _context: context,
+            messages: view_messages,
             last_bounds: Cell::new(Some(bounds)),
             on_screen: Cell::new(true),
         })
@@ -127,6 +135,29 @@ impl BrowserWebView {
     /// Returns the platform error text when the address is rejected.
     pub fn navigate(&self, url: &str) -> Result<(), String> {
         self.view.load_url(url).map_err(|error| error.to_string())
+    }
+
+    /// Reads the document title of the loaded page.
+    ///
+    /// # Errors
+    ///
+    /// Returns the platform error text when the script cannot run.
+    pub fn fetch_title(&self, url: &str) -> Result<(), String> {
+        let messages = self.messages.clone();
+        let url = url.to_owned();
+        self.view
+            .evaluate_script_with_callback("document.title", move |result| {
+                let Ok(title) = serde_json::from_str::<String>(&result) else {
+                    return;
+                };
+                if !title.is_empty() {
+                    let _ = messages.send(BrowserMessage::Title {
+                        url: url.clone(),
+                        title,
+                    });
+                }
+            })
+            .map_err(|error| error.to_string())
     }
 
     /// Navigates back in history.

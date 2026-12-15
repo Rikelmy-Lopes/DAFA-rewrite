@@ -126,6 +126,17 @@ mod tests {
     }
 
     #[test]
+    fn browser_history_keys_resolve() {
+        let catalog = Catalog::english().expect("embedded catalog loads");
+
+        assert_eq!(catalog.t("browser.history"), Ok("History"));
+        assert_eq!(
+            catalog.t("browser.history.empty"),
+            Ok("No pages visited yet.")
+        );
+    }
+
+    #[test]
     fn missing_key_returns_a_typed_error() {
         let catalog = Catalog::english().expect("embedded catalog loads");
 

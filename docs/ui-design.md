@@ -61,6 +61,7 @@ The Settings screen holds user preferences. Its only primary action is save.
 ## Embedded browser
 
 - **Any URL loads.** The embedded webview navigates to any URL the user enters. No allowlist blocks navigation.
+- **History column.** The History toggle shows the visited pages vertically beside the webview, newest first. Each row shows the visit hour (`HH:MM`), the title and the domain. Selecting an entry navigates to it and closes the column. Core records web URLs only, ignores consecutive repeats, moves revisits to the front and keeps the newest 500 entries in `history.json`. The webview profile under the app-data directory keeps cookies, cache and session navigation across restarts.
 - **One link at a time.** The browser captures the current page URL, or a URL started as a download by the page, and shows a confirmation dialog before anything is queued. Page scanning is out of scope for now.
 - **Confirmation shows resolved details.** The dialog shows the captured URL with a copy action, the resolved filename split from its extension, the file size, and the destination folder. Core resolves the filename and size from a `HEAD` request before the dialog opens, so the automatic numeric suffix is visible. The folder is read-only and changes only through the folder picker. Add keeps the entry paused; Start queues it and lets the scheduler start it when a concurrency slot is free.
 

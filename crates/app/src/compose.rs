@@ -6,6 +6,7 @@ use std::sync::Arc;
 use dafa_core::clock::SystemClock;
 use dafa_core::dispatch::event_bus::DEFAULT_EVENT_CAPACITY;
 use dafa_core::dispatch::{Dispatcher, EventBus};
+use dafa_core::features::browser::history::{BrowserHistory, JsonHistoryStore};
 use dafa_core::features::browser::ports::DownloadSink;
 use dafa_core::features::browser::service::{
     register_handlers as register_browser_handlers, BrowserService,
@@ -193,6 +194,18 @@ pub fn bootstrap() -> Result<Bootstrap, ComposeError> {
     }
     register_download_handlers(&dispatcher, (*downloads).clone());
 
+    let history_store = Arc::new(JsonHistoryStore::new(
+        Arc::clone(&file_system),
+        paths.history_file(),
+    ));
+    let history = Arc::new(BrowserHistory::new(history_store, Arc::new(SystemClock)));
+    if let Err(error) = history.restore() {
+        tracing::warn!(
+            error = %format_error_chain(&error),
+            "browser history could not be restored"
+        );
+    }
+
     let sink: Arc<dyn DownloadSink> = Arc::clone(&downloads) as Arc<dyn DownloadSink>;
     let browser = Arc::new(BrowserService::new(
         sink,
@@ -210,6 +223,8 @@ pub fn bootstrap() -> Result<Bootstrap, ComposeError> {
         snapshot,
         downloads: Arc::clone(&downloads),
         downloads_dir: paths.downloads_dir().to_path_buf(),
+        history: Arc::clone(&history),
+        webview_data_dir: paths.webview_data_dir(),
         startup: Startup {
             warnings: startup_keys,
         },

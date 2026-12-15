@@ -1,7 +1,10 @@
-//! Browser screen: address bar and webview placement.
+//! Browser screen: address bar, history column and webview placement.
 
+use dafa_core::features::browser::history::HistoryEntry;
 use eframe::egui::{self, RichText};
+use time::UtcOffset;
 
+use crate::format::{domain, format_hour_minute};
 use crate::theme::Theme;
 use crate::ui::common::{primary_button, toolbar_button, ToolbarIcon};
 use crate::viewmodel::ViewModel;
@@ -12,6 +15,7 @@ pub fn show(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) -> Opt
     let forward = view_model.t("browser.forward");
     let reload = view_model.t("browser.reload");
     let capture = view_model.t("browser.capture");
+    let history = view_model.t("browser.history");
     let placeholder = view_model.t("browser.url.placeholder");
 
     ui.horizontal(|ui| {
@@ -23,6 +27,12 @@ pub fn show(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) -> Opt
         }
         if toolbar_button(ui, ToolbarIcon::Reload, &reload, theme).clicked() {
             view_model.reload();
+        }
+        if ui
+            .selectable_label(view_model.history_open(), history)
+            .clicked()
+        {
+            view_model.toggle_history();
         }
         ui.add_space(theme.spacing.xs);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -49,16 +59,88 @@ pub fn show(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) -> Opt
         return None;
     }
 
-    let rect = ui.available_rect_before_wrap();
     if view_model.webview_failed() {
         empty_panel(ui, &view_model.t("browser.webview_unavailable"), theme);
         return None;
     }
-    if rect.height() > theme.spacing.xl {
-        ui.allocate_rect(rect, egui::Sense::hover());
-    }
 
-    (rect.height() > theme.spacing.xl).then_some(rect)
+    let mut reserved = None;
+    ui.horizontal_top(|ui| {
+        if view_model.history_open() {
+            history_column(ui, view_model, theme);
+        }
+        let rect = ui.available_rect_before_wrap();
+        if rect.height() > theme.spacing.xl {
+            ui.allocate_rect(rect, egui::Sense::hover());
+            reserved = Some(rect);
+        }
+    });
+    reserved
+}
+
+fn history_column(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) {
+    let entries = view_model.history_entries().to_vec();
+    let empty = view_model.t("browser.history.empty");
+    let offset = UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC);
+    egui::Frame::new()
+        .fill(theme.palette.surface)
+        .stroke(egui::Stroke::new(theme.shape.border, theme.palette.border))
+        .corner_radius(egui::CornerRadius::same(theme.shape.corner))
+        .inner_margin(theme.spacing.sm)
+        .show(ui, |ui| {
+            ui.set_width(theme.metrics.history_width);
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .max_height(ui.available_height())
+                .show(ui, |ui| {
+                    if entries.is_empty() {
+                        ui.label(RichText::new(empty).color(theme.palette.muted));
+                        return;
+                    }
+                    for entry in &entries {
+                        let visited = format_hour_minute(entry.visited_at, offset);
+                        if history_row(ui, entry, &visited, theme) {
+                            view_model.navigate_to(&entry.url);
+                        }
+                        ui.add_space(theme.spacing.xs);
+                    }
+                });
+        });
+    ui.add_space(theme.spacing.sm);
+}
+
+fn history_row(ui: &mut egui::Ui, entry: &HistoryEntry, visited: &str, theme: &Theme) -> bool {
+    let site = domain(&entry.url);
+    let title = entry
+        .title
+        .as_deref()
+        .filter(|title| !title.is_empty())
+        .unwrap_or(&site);
+    ui.scope(|ui| {
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(visited)
+                        .size(theme.typography.small)
+                        .color(theme.palette.muted),
+                );
+                ui.add(egui::Label::new(RichText::new(title).strong()).truncate());
+            });
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&site)
+                        .size(theme.typography.small)
+                        .color(theme.palette.muted),
+                )
+                .truncate(),
+            );
+        });
+    })
+    .response
+    .interact(egui::Sense::click())
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+    .on_hover_text(&entry.url)
+    .clicked()
 }
 
 fn empty_panel(ui: &mut egui::Ui, message: &str, theme: &Theme) {

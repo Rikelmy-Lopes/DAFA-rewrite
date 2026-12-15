@@ -1,6 +1,6 @@
 //! Size, speed, elapsed-time and percentage formatting for the interface.
 
-use time::Duration;
+use time::{Duration, OffsetDateTime, UtcOffset};
 
 /// Unit suffixes, lowest first.
 const UNITS: [&str; 6] = ["B", "KB", "MB", "GB", "TB", "PB"];
@@ -62,6 +62,23 @@ pub fn format_elapsed(duration: Duration) -> String {
     } else {
         format!("{minutes:02}:{seconds:02}")
     }
+}
+
+/// Formats a visit time as `HH:MM` in the given offset.
+#[must_use]
+pub fn format_hour_minute(visited_at: OffsetDateTime, offset: UtcOffset) -> String {
+    let local = visited_at.to_offset(offset);
+    format!("{:02}:{:02}", local.hour(), local.minute())
+}
+
+/// Returns the display domain of a URL, without a leading `www.`.
+#[must_use]
+pub fn domain(url: &str) -> String {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return url.to_owned();
+    };
+    let host = parsed.host_str().unwrap_or(url);
+    host.strip_prefix("www.").unwrap_or(host).to_owned()
 }
 
 /// Returns the completed fraction, clamped to the unit interval.
@@ -138,6 +155,24 @@ mod tests {
         assert_eq!(fraction(50, Some(100)), 0.5);
         assert_eq!(fraction(200, Some(100)), 1.0);
         assert_eq!(fraction(50, None), 0.0);
+    }
+
+    #[test]
+    fn hour_minute_uses_the_given_offset() {
+        let visited_at = OffsetDateTime::from_unix_timestamp(3_600 + 38 * 60).expect("time");
+
+        assert_eq!(format_hour_minute(visited_at, UtcOffset::UTC), "01:38");
+        assert_eq!(
+            format_hour_minute(visited_at, UtcOffset::from_hms(1, 0, 0).expect("offset")),
+            "02:38"
+        );
+    }
+
+    #[test]
+    fn domain_drops_the_www_prefix() {
+        assert_eq!(domain("https://www.google.com/search?q=rust"), "google.com");
+        assert_eq!(domain("https://chatgpt.com/"), "chatgpt.com");
+        assert_eq!(domain("https://github.com/user/repo"), "github.com");
     }
 
     #[test]

@@ -40,7 +40,14 @@ pub fn sync_webview(
     let scale = context.pixels_per_point();
     if webview.is_none() {
         let initial = view_model.current_url().to_owned();
-        match BrowserWebView::create(frame, rect, scale, &initial, view_model.browser_sender()) {
+        match BrowserWebView::create(
+            frame,
+            rect,
+            scale,
+            &initial,
+            view_model.webview_data_dir(),
+            view_model.browser_sender(),
+        ) {
             Ok(created) => *webview = Some(created),
             Err(error) => {
                 tracing::error!(%error, "webview could not be created");
@@ -77,6 +84,7 @@ pub fn apply_browser_commands(webview: &mut Option<BrowserWebView>, commands: Ve
             BrowserCommand::Back => webview.back(),
             BrowserCommand::Forward => webview.forward(),
             BrowserCommand::Reload => webview.reload(),
+            BrowserCommand::FetchTitle(url) => webview.fetch_title(&url),
             BrowserCommand::FocusParent => {
                 webview.focus_parent();
                 Ok(())
