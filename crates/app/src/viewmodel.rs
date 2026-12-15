@@ -16,7 +16,8 @@ use dafa_core::features::downloads::model::filename::{filename_from_url, FALLBAC
 use dafa_core::features::downloads::model::state::DownloadState;
 use dafa_core::features::downloads::service::{DownloadView, DownloadsService};
 use dafa_core::features::settings::commands::{
-    SetLogLevel, SetMaxConcurrentDownloads, SetSegmentCount, SetTheme, SetWebviewEnabled,
+    SetLogLevel, SetMaxConcurrentDownloads, SetMaxDownloadSpeed, SetSegmentCount, SetTheme,
+    SetWebviewEnabled,
 };
 use dafa_core::features::settings::events::{ConfigWarning, SettingsChanged};
 use dafa_core::features::settings::model::SettingsSnapshot;
@@ -386,6 +387,11 @@ impl ViewModel {
         if draft.max_concurrent_downloads != current.max_concurrent_downloads {
             commands.push(Box::new(SetMaxConcurrentDownloads {
                 value: draft.max_concurrent_downloads,
+            }));
+        }
+        if draft.max_download_speed != current.max_download_speed {
+            commands.push(Box::new(SetMaxDownloadSpeed {
+                value: draft.max_download_speed,
             }));
         }
         if draft.segment_count != current.segment_count {

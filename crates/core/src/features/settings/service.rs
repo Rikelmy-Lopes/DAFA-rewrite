@@ -11,8 +11,15 @@ use crate::features::settings::commands::{
 };
 use crate::features::settings::events::{ConfigWarning, SettingsChanged};
 use crate::features::settings::model::{Config, ConfigError, SettingsSnapshot};
-use crate::features::settings::ports::{ConfigLoad, ConfigStore, LogLevelSink};
+use crate::features::settings::ports::{ConfigLoad, ConfigStore, LogLevelSink, SpeedLimitSink};
 use crate::logging::format_error_chain;
+
+/// Fields changed by a settings command.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ConfigChanges {
+    log_level: bool,
+    speed_limit: bool,
+}
 
 /// Result of loading settings for the UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +34,7 @@ pub struct SettingsLoad {
 pub struct SettingsService {
     store: Arc<dyn ConfigStore>,
     sink: Arc<dyn LogLevelSink>,
+    speed: Arc<dyn SpeedLimitSink>,
     events: Arc<EventBus>,
 }
 
@@ -44,11 +52,13 @@ impl SettingsService {
     pub fn new(
         store: Arc<dyn ConfigStore>,
         sink: Arc<dyn LogLevelSink>,
+        speed: Arc<dyn SpeedLimitSink>,
         events: Arc<EventBus>,
     ) -> Self {
         Self {
             store,
             sink,
+            speed,
             events,
         }
     }
@@ -96,11 +106,18 @@ impl SettingsService {
             })
             .collect();
         let mut config = load.config;
-        let log_level_changed = apply_to_config(&mut config, command)?;
+        let changes = apply_to_config(&mut config, command)?;
         save_config(Arc::clone(&self.store), config.clone())
             .await
             .map_err(config_write_error)?;
-        if log_level_changed {
+        if changes.speed_limit {
+            self.speed.set_limit(config.max_download_speed);
+            tracing::info!(
+                limit = config.max_download_speed,
+                "global download speed limit changed at runtime"
+            );
+        }
+        if changes.log_level {
             self.sink.set_level(config.log_level).map_err(|detail| {
                 tracing::error!(
                     level = config.log_level.as_str(),
@@ -134,17 +151,20 @@ async fn save_config(store: Arc<dyn ConfigStore>, config: Config) -> Result<(), 
         .map_err(|error| ConfigError::Write(format_error_chain(&error)))?
 }
 
-fn apply_to_config(config: &mut Config, command: &dyn Command) -> Result<bool, CommandError> {
+fn apply_to_config(
+    config: &mut Config,
+    command: &dyn Command,
+) -> Result<ConfigChanges, CommandError> {
     let any = command.as_any();
     if let Some(command) = any.downcast_ref::<SetLocale>() {
         if command.locale.trim().is_empty() {
             return Err(rejected("locale", "errors.config.invalid_value"));
         }
         command.locale.clone_into(&mut config.locale);
-        Ok(false)
+        Ok(ConfigChanges::default())
     } else if let Some(command) = any.downcast_ref::<SetTheme>() {
         config.theme = command.theme;
-        Ok(false)
+        Ok(ConfigChanges::default())
     } else if let Some(command) = any.downcast_ref::<SetMaxConcurrentDownloads>() {
         if command.value == 0 {
             return Err(rejected(
@@ -153,22 +173,28 @@ fn apply_to_config(config: &mut Config, command: &dyn Command) -> Result<bool, C
             ));
         }
         config.max_concurrent_downloads = command.value;
-        Ok(false)
+        Ok(ConfigChanges::default())
     } else if let Some(command) = any.downcast_ref::<SetMaxDownloadSpeed>() {
         config.max_download_speed = command.value;
-        Ok(false)
+        Ok(ConfigChanges {
+            speed_limit: true,
+            ..ConfigChanges::default()
+        })
     } else if let Some(command) = any.downcast_ref::<SetSegmentCount>() {
         if command.value == 0 {
             return Err(rejected("segment_count", "errors.config.invalid_value"));
         }
         config.segment_count = command.value;
-        Ok(false)
+        Ok(ConfigChanges::default())
     } else if let Some(command) = any.downcast_ref::<SetWebviewEnabled>() {
         config.webview_enabled = command.value;
-        Ok(false)
+        Ok(ConfigChanges::default())
     } else if let Some(command) = any.downcast_ref::<SetLogLevel>() {
         config.log_level = command.level;
-        Ok(true)
+        Ok(ConfigChanges {
+            log_level: true,
+            ..ConfigChanges::default()
+        })
     } else {
         Err(CommandError::Unknown(command.id()))
     }
@@ -286,20 +312,38 @@ mod tests {
         }
     }
 
-    fn service() -> (Arc<SettingsService>, Arc<MemoryStore>, Arc<RecordingSink>) {
+    #[derive(Debug, Default)]
+    struct RecordingSpeed {
+        limits: Mutex<Vec<u64>>,
+    }
+
+    impl SpeedLimitSink for RecordingSpeed {
+        fn set_limit(&self, bytes_per_second: u64) {
+            self.limits.lock().expect("lock").push(bytes_per_second);
+        }
+    }
+
+    fn service() -> (
+        Arc<SettingsService>,
+        Arc<MemoryStore>,
+        Arc<RecordingSink>,
+        Arc<RecordingSpeed>,
+    ) {
         let store = Arc::new(MemoryStore::default());
         let sink = Arc::new(RecordingSink::default());
+        let speed = Arc::new(RecordingSpeed::default());
         let service = Arc::new(SettingsService::new(
             Arc::clone(&store) as Arc<dyn ConfigStore>,
             Arc::clone(&sink) as Arc<dyn LogLevelSink>,
+            Arc::clone(&speed) as Arc<dyn SpeedLimitSink>,
             Arc::new(EventBus::new(16)),
         ));
-        (service, store, sink)
+        (service, store, sink, speed)
     }
 
     #[tokio::test]
     async fn valid_theme_change_is_persisted_and_emitted() {
-        let (service, store, _sink) = service();
+        let (service, store, _sink, _speed) = service();
 
         let events = service
             .apply(&SetTheme { theme: Theme::Dark })
@@ -316,7 +360,7 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_segment_count_is_rejected_without_saving() {
-        let (service, store, _sink) = service();
+        let (service, store, _sink, _speed) = service();
 
         let result = service.apply(&SetSegmentCount { value: 0 }).await;
 
@@ -326,7 +370,7 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_concurrent_downloads_is_rejected() {
-        let (service, store, _sink) = service();
+        let (service, store, _sink, _speed) = service();
 
         let result = service.apply(&SetMaxConcurrentDownloads { value: 0 }).await;
 
@@ -336,7 +380,7 @@ mod tests {
 
     #[tokio::test]
     async fn empty_locale_is_rejected() {
-        let (service, _store, _sink) = service();
+        let (service, _store, _sink, _speed) = service();
 
         let result = service
             .apply(&SetLocale {
@@ -349,7 +393,7 @@ mod tests {
 
     #[tokio::test]
     async fn log_level_change_applies_to_the_sink() {
-        let (service, _store, sink) = service();
+        let (service, _store, sink, _speed) = service();
 
         service
             .apply(&SetLogLevel {
@@ -363,11 +407,44 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_command_returns_unknown_error() {
-        let (service, _store, _sink) = service();
+        let (service, _store, _sink, _speed) = service();
 
         let result = service.apply(&Unknown).await;
 
         assert!(matches!(result, Err(CommandError::Unknown(_))));
+    }
+
+    #[tokio::test]
+    async fn speed_limit_change_is_persisted_and_applied_immediately() {
+        let (service, store, _sink, speed) = service();
+
+        service
+            .apply(&SetMaxDownloadSpeed { value: 1_048_576 })
+            .await
+            .expect("apply succeeds");
+
+        assert_eq!(
+            store
+                .config
+                .lock()
+                .expect("lock")
+                .as_ref()
+                .map(|config| config.max_download_speed),
+            Some(1_048_576)
+        );
+        assert_eq!(*speed.limits.lock().expect("lock"), vec![1_048_576]);
+    }
+
+    #[tokio::test]
+    async fn unlimited_speed_limit_is_applied_as_zero() {
+        let (service, _store, _sink, speed) = service();
+
+        service
+            .apply(&SetMaxDownloadSpeed { value: 0 })
+            .await
+            .expect("apply succeeds");
+
+        assert_eq!(*speed.limits.lock().expect("lock"), vec![0]);
     }
 
     #[tokio::test]
@@ -379,6 +456,7 @@ mod tests {
         let service = SettingsService::new(
             Arc::clone(&store) as Arc<dyn ConfigStore>,
             Arc::new(RecordingSink::default()),
+            Arc::new(RecordingSpeed::default()),
             Arc::new(warnings),
         );
 

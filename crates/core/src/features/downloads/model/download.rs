@@ -78,18 +78,14 @@ impl Download {
         Ok(())
     }
 
-    /// Returns the effective cap given this download's global allocation.
+    /// Returns the effective cap: the private limit when set, otherwise the
+    /// global limit.
     ///
-    /// The per-download limit caps the download; it never raises it above the
-    /// global allocation. `None` for the allocation means there is no global
-    /// cap.
+    /// A per-download limit replaces the global limit for this download. `None`
+    /// for the global limit means no global cap.
     #[must_use]
-    pub fn effective_bandwidth_limit(&self, global_allocation: Option<u64>) -> Option<u64> {
-        match (self.bandwidth_limit, global_allocation) {
-            (Some(limit), Some(allocation)) => Some(limit.min(allocation)),
-            (Some(limit), None) => Some(limit),
-            (None, allocation) => allocation,
-        }
+    pub fn effective_bandwidth_limit(&self, global_limit: Option<u64>) -> Option<u64> {
+        self.bandwidth_limit.or(global_limit)
     }
 }
 
@@ -112,11 +108,11 @@ mod tests {
     }
 
     #[test]
-    fn effective_cap_is_the_minimum_of_limit_and_allocation() {
+    fn effective_cap_prefers_the_private_limit() {
         let download = download(Some(500));
 
         assert_eq!(download.effective_bandwidth_limit(Some(1000)), Some(500));
-        assert_eq!(download.effective_bandwidth_limit(Some(200)), Some(200));
+        assert_eq!(download.effective_bandwidth_limit(Some(200)), Some(500));
     }
 
     #[test]

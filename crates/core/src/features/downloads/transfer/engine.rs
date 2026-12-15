@@ -16,7 +16,8 @@ use crate::features::downloads::events::DownloadProgress;
 use crate::features::downloads::model::segment::{split, Segment};
 use crate::features::downloads::model::speed::{SpeedMeter, DEFAULT_SPEED_WINDOW};
 use crate::features::downloads::transfer::{
-    segmented, single_stream, ProgressListener, ProgressUpdate, SegmentCheckpoint, TransferError,
+    segmented, single_stream, Pacing, ProgressListener, ProgressUpdate, SegmentCheckpoint,
+    TransferError,
 };
 use crate::ids::DownloadId;
 use crate::logging::{format_error_chain, redact_url};
@@ -94,6 +95,7 @@ pub struct TransferEngine {
     progress_interval: time::Duration,
     retry: RetryPolicy,
     checkpoint: Option<Arc<dyn SegmentCheckpoint>>,
+    pacing: Option<Arc<dyn Pacing>>,
 }
 
 impl std::fmt::Debug for TransferEngine {
@@ -122,6 +124,7 @@ impl TransferEngine {
             progress_interval: time::Duration::milliseconds(250),
             retry: RetryPolicy::default(),
             checkpoint: None,
+            pacing: None,
         }
     }
 
@@ -129,6 +132,13 @@ impl TransferEngine {
     #[must_use]
     pub fn with_checkpoint(mut self, checkpoint: Arc<dyn SegmentCheckpoint>) -> Self {
         self.checkpoint = Some(checkpoint);
+        self
+    }
+
+    /// Attaches the bandwidth pacer used before each chunk is written.
+    #[must_use]
+    pub fn with_pacing(mut self, pacing: Arc<dyn Pacing>) -> Self {
+        self.pacing = Some(pacing);
         self
     }
 
@@ -265,6 +275,7 @@ impl TransferEngine {
             self.storage.as_ref(),
             request,
             cancel,
+            self.pacing.as_deref(),
             &mut on_chunk,
         );
         tokio::pin!(run);
@@ -328,6 +339,7 @@ impl TransferEngine {
             Arc::clone(&cancel),
             sender,
             self.checkpoint.clone(),
+            self.pacing.clone(),
         );
         let mut downloaded = 0_u64;
         let mut meter = SpeedMeter::new(DEFAULT_SPEED_WINDOW);
@@ -645,6 +657,34 @@ mod tests {
 
         assert_eq!(outcome.downloaded, 5);
         assert_eq!(*storage.data.lock().expect("lock"), b"hello");
+    }
+
+    #[derive(Debug, Default)]
+    struct RecordingPacing {
+        bytes: Mutex<u64>,
+    }
+
+    impl Pacing for RecordingPacing {
+        fn pace<'a>(&'a self, _id: DownloadId, bytes: u64) -> crate::dispatch::BoxFuture<'a, ()> {
+            *self.bytes.lock().expect("lock") += bytes;
+            Box::pin(async {})
+        }
+    }
+
+    #[tokio::test]
+    async fn paced_transfers_acquire_every_chunk() {
+        let http = Arc::new(RangeHttp::new(b"hello".to_vec(), false));
+        let storage = Arc::new(MemoryStorage::default());
+        let pacing = Arc::new(RecordingPacing::default());
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        engine(http, storage)
+            .with_pacing(Arc::clone(&pacing) as Arc<dyn Pacing>)
+            .transfer(&request(Some(5), false), cancel)
+            .await
+            .expect("transfer");
+
+        assert_eq!(*pacing.bytes.lock().expect("lock"), 5);
     }
 
     #[tokio::test]

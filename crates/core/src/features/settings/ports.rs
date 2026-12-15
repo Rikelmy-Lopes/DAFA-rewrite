@@ -56,3 +56,9 @@ pub trait LogLevelSink: Send + Sync {
     /// Changes the minimum level of the running subscriber.
     fn set_level(&self, level: LogLevel) -> Result<(), String>;
 }
+
+/// Applies the global download speed limit to running transfers.
+pub trait SpeedLimitSink: Send + Sync {
+    /// Replaces the aggregate limit in bytes per second; `0` means unlimited.
+    fn set_limit(&self, bytes_per_second: u64);
+}

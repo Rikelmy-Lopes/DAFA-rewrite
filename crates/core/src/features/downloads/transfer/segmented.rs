@@ -9,13 +9,14 @@ use tokio::task::JoinSet;
 use url::Url;
 
 use crate::features::downloads::model::segment::{Segment, SegmentStatus};
-use crate::features::downloads::transfer::{SegmentCheckpoint, TransferError};
+use crate::features::downloads::transfer::{Pacing, SegmentCheckpoint, TransferError};
 use crate::ids::DownloadId;
 use crate::ports::fs::StoragePort;
 use crate::ports::net::{ByteRange, HttpError, HttpPort};
 
 /// Shared endpoint of every segment request.
 struct Endpoint<'a> {
+    id: DownloadId,
     http: &'a dyn HttpPort,
     storage: &'a dyn StoragePort,
     url: &'a Url,
@@ -74,6 +75,7 @@ pub async fn run(
     cancel: Arc<AtomicBool>,
     progress: UnboundedSender<u64>,
     checkpoint: Option<Arc<dyn SegmentCheckpoint>>,
+    pacing: Option<Arc<dyn Pacing>>,
 ) -> Result<Vec<Segment>, TransferError> {
     let SegmentRequest {
         id,
@@ -95,14 +97,24 @@ pub async fn run(
         let cancel = Arc::clone(&cancel);
         let progress = progress.clone();
         let checkpoint = Arc::clone(&checkpoint);
+        let pacing = pacing.clone();
         set.spawn(async move {
             let endpoint = Endpoint {
+                id,
                 http: http.as_ref(),
                 storage: storage.as_ref(),
                 url: &url,
                 destination: &destination,
             };
-            download_segment(&endpoint, segment, cancel.as_ref(), &progress, &checkpoint).await
+            download_segment(
+                &endpoint,
+                segment,
+                cancel.as_ref(),
+                &progress,
+                &checkpoint,
+                pacing.as_deref(),
+            )
+            .await
         });
     }
     drop(progress);
@@ -131,6 +143,7 @@ async fn download_segment(
     cancel: &AtomicBool,
     progress: &UnboundedSender<u64>,
     checkpoint: &Checkpoint,
+    pacing: Option<&dyn Pacing>,
 ) -> Result<Segment, TransferError> {
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -170,10 +183,13 @@ async fn download_segment(
             if chunk.is_empty() {
                 continue;
             }
+            let length = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+            if let Some(pacing) = pacing {
+                pacing.pace(endpoint.id, length).await;
+            }
             endpoint
                 .storage
                 .write_at(endpoint.destination, segment.file_offset(), &chunk)?;
-            let length = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
             if !segment.advance(length) {
                 return Err(TransferError::Http(HttpError::Body(
                     "segment write exceeded its range".to_owned(),

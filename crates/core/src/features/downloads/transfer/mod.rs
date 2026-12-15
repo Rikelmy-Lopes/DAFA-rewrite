@@ -8,9 +8,16 @@ use thiserror::Error;
 
 pub use engine::{RetryPolicy, TransferEngine, TransferOutcome, TransferRequest};
 
+use crate::dispatch::BoxFuture;
 use crate::ids::DownloadId;
 use crate::ports::fs::StorageError;
 use crate::ports::net::HttpError;
+
+/// Applies backpressure to a running transfer.
+pub trait Pacing: Send + Sync {
+    /// Waits until `bytes` may be transferred for one download.
+    fn pace<'a>(&'a self, id: DownloadId, bytes: u64) -> BoxFuture<'a, ()>;
+}
 
 /// Live transfer progress reported by the engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -10,6 +10,7 @@ use dafa_core::features::browser::ports::DownloadSink;
 use dafa_core::features::browser::service::{
     register_handlers as register_browser_handlers, BrowserService,
 };
+use dafa_core::features::downloads::bandwidth::BandwidthGovernor;
 use dafa_core::features::downloads::http_adapter::ReqwestHttp;
 use dafa_core::features::downloads::ports::FileProbe;
 use dafa_core::features::downloads::segment_store::SegmentStateStore;
@@ -20,7 +21,7 @@ use dafa_core::features::downloads::state_store::DownloadStateStore;
 use dafa_core::features::settings::config_store::JsonConfigStore;
 use dafa_core::features::settings::logging::{start, LoggingController, LoggingError};
 use dafa_core::features::settings::model::ConfigError;
-use dafa_core::features::settings::ports::ConfigStore;
+use dafa_core::features::settings::ports::{ConfigStore, SpeedLimitSink};
 use dafa_core::features::settings::service::{
     register_handlers as register_settings_handlers, SettingsService,
 };
@@ -77,6 +78,24 @@ pub struct Bootstrap {
 #[derive(Debug, Clone, Copy, Default)]
 struct StdProbe;
 
+/// Returns the optional limit for a configured bytes-per-second value.
+fn speed_limit(bytes_per_second: u64) -> Option<u64> {
+    (bytes_per_second > 0).then_some(bytes_per_second)
+}
+
+/// Bridges the settings speed limit to the downloads bandwidth governor.
+#[derive(Debug, Clone)]
+struct SpeedLimitAdapter {
+    bandwidth: Arc<BandwidthGovernor>,
+}
+
+impl SpeedLimitSink for SpeedLimitAdapter {
+    fn set_limit(&self, bytes_per_second: u64) {
+        self.bandwidth
+            .set_global_limit(speed_limit(bytes_per_second));
+    }
+}
+
 impl FileProbe for StdProbe {
     fn exists(&self, path: &Path) -> Result<bool, StorageError> {
         match std::fs::metadata(path) {
@@ -115,14 +134,21 @@ pub fn bootstrap() -> Result<Bootstrap, ComposeError> {
     );
     let runtime = Builder::new_multi_thread().enable_all().build()?;
 
+    let bandwidth = Arc::new(BandwidthGovernor::new(speed_limit(
+        initial_config.max_download_speed,
+    )));
     let settings = Arc::new(SettingsService::new(
         Arc::new(config_store),
         Arc::clone(&logging) as Arc<dyn dafa_core::features::settings::ports::LogLevelSink>,
+        Arc::new(SpeedLimitAdapter {
+            bandwidth: Arc::clone(&bandwidth),
+        }),
         Arc::clone(&events),
     ));
     let subscription = events.subscribe();
     let settings_load = runtime.block_on(settings.load())?;
     let snapshot = settings_load.snapshot.clone();
+    bandwidth.set_global_limit(speed_limit(snapshot.max_download_speed));
     let mut startup_keys = settings_load.warnings;
     register_settings_handlers(&dispatcher, Arc::clone(&settings));
 
@@ -141,6 +167,7 @@ pub fn bootstrap() -> Result<Bootstrap, ComposeError> {
         directory: paths.downloads_dir().to_path_buf(),
         segment_count: snapshot.segment_count,
         max_concurrent: snapshot.max_concurrent_downloads,
+        bandwidth,
     }));
     let report = downloads.restore()?;
     if let Some(warning) = report.warning {

@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::features::downloads::transfer::{TransferError, TransferRequest};
+use crate::features::downloads::transfer::{Pacing, TransferError, TransferRequest};
 use crate::ports::fs::StoragePort;
 use crate::ports::net::{ByteRange, HttpPort};
 
@@ -10,7 +10,7 @@ use crate::ports::net::{ByteRange, HttpPort};
 ///
 /// The destination is not preallocated. A resumed download appends at
 /// `resume_from` when the server honors the range, and restarts from zero when
-/// it ignores the range.
+/// it ignores the range. Each chunk is paced before it is written.
 ///
 /// # Errors
 ///
@@ -20,6 +20,7 @@ pub async fn run(
     storage: &dyn StoragePort,
     request: &TransferRequest,
     cancel: &AtomicBool,
+    pacing: Option<&dyn Pacing>,
     on_chunk: &mut (dyn FnMut(u64) + Send),
 ) -> Result<u64, TransferError> {
     if cancel.load(Ordering::Relaxed) {
@@ -63,12 +64,15 @@ pub async fn run(
         if chunk.is_empty() {
             continue;
         }
+        let length = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+        if let Some(pacing) = pacing {
+            pacing.pace(request.id, length).await;
+        }
         if offset == 0 {
             storage.append(destination, &chunk)?;
         } else {
             storage.write_at(destination, offset, &chunk)?;
         }
-        let length = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
         offset = offset.saturating_add(length);
         on_chunk(length);
     }
@@ -215,6 +219,7 @@ mod tests {
             storage.as_ref(),
             &request(Some(5), 0),
             &cancel,
+            None,
             &mut |len| chunks.push(len),
         )
         .await
@@ -241,6 +246,7 @@ mod tests {
             storage.as_ref(),
             &request(Some(3), 2),
             &cancel,
+            None,
             &mut |_| {},
         )
         .await
@@ -264,6 +270,7 @@ mod tests {
             storage.as_ref(),
             &request(Some(5), 0),
             &cancel,
+            None,
             &mut |_| {},
         )
         .await;

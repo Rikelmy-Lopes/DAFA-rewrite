@@ -100,20 +100,18 @@ Downloads must support the following transfer modes and bandwidth control:
 
 - **Single stream.** A download can complete over one HTTP connection. Segmentation is optional; a download does not need parts to finish.
 - **Segments (parts).** A download can be split into segments. Each segment owns an index, byte range and progress. A download owns its segments and segment metadata. Segments run concurrently within the download. The storage adapter creates the destination file at full size before transfer and writes each segment at its byte offset with `pwrite`; there are no per-segment files. Range requests, resume offsets and cancellation apply per segment. Segmentation is used only when the server supports ranges and reports the total file size; otherwise the download falls back to a single stream.
-- **Global bandwidth.** One bandwidth budget is shared by every running download and every segment. The aggregate transfer rate must not exceed the budget. The scheduler allocates a share to each running download, then splits that download's share among its segments. Idle downloads receive no share. When a download starts, stops, is paused or resumed, or the budget changes, shares are recomputed. A new or starting download uses unused headroom or reduces active shares; it never raises the aggregate above the budget. Active downloads slow cooperatively to respect the budget.
+- **Global bandwidth.** One global limit is shared by every running download that has no individual limit. Those downloads draw from a single token bucket, so their combined rate never exceeds `max_download_speed`. A download with its own limit uses a separate bucket and keeps that limit. More segments or more concurrent downloads do not raise total speed; every chunk is paced before it is written.
 
 The global bandwidth budget is separate from concurrency. More segments or more concurrent downloads do not raise total speed. `max_concurrent_downloads` counts running downloads only, not segments; a running download is bounded by `segment_count` segments.
 
 ### Per-download bandwidth
 
-- The global `max_download_speed` is an aggregate cap for all running downloads and segments. `0` means no aggregate cap.
-- Each download can have an optional per-download bandwidth limit in bytes per second. A download without one uses its global allocation.
-- A per-download limit caps that download's aggregate rate across all its segments. Segment rates sum to the download cap.
-- When the global cap is set, the effective cap is the minimum of the download's limit, when set, and its global allocation. A per-download limit never raises a download above its global allocation.
-- When `max_download_speed` is `0`, there is no aggregate cap. A download still obeys its per-download limit when set.
-- The scheduler still allocates global shares. A download below its allocation uses less and leaves headroom for other downloads. A new or starting download uses unused headroom or reduces active shares; the aggregate never exceeds the global cap.
-- Recompute shares when a download starts, stops, pauses, resumes, changes its per-download limit, or the global budget changes.
-- Idle downloads receive no share; their per-download limit does not apply while idle.
+- The global `max_download_speed` is a combined cap for all running downloads and segments that have no individual limit. `0` means no cap.
+- Each download can have an optional per-download bandwidth limit in bytes per second. A download without one uses the global limit.
+- A per-download limit caps that download's aggregate rate across all its segments and replaces the global limit for that download.
+- When `max_download_speed` is `0`, downloads without an individual limit are not paced. A download still obeys its per-download limit when set.
+- Changing the global limit applies to running transfers at once, without a restart, pause or resume. A running transfer wakes on the change and refills at the new rate. Changing a per-download limit applies the same way to that download.
+- Idle downloads consume no bandwidth; their per-download limit does not apply while idle.
 
 ### Download identity and filenames
 
@@ -181,9 +179,9 @@ Initial config schema:
 | `webview_enabled` | boolean | `true` | Embedded browser visibility |
 | `log_level` | `error` \| `warn` \| `info` \| `debug` \| `trace` | `info` | Minimum log level, configurable in Settings |
 
-The config adapter owns defaults, validation and migration. A missing file is created with defaults. A malformed file falls back to defaults, logs a warning and informs the user. An invalid known field falls back to that field's default; unknown fields are ignored. Unsupported versions are logged and fall back to defaults. Saves are atomic: write a temporary file in the same directory, flush it, then rename it into place. The logger starts with the configured level and applies changes made in Settings immediately.
+The config adapter owns defaults, validation and migration. A missing file is created with defaults. A malformed file falls back to defaults, logs a warning and informs the user. An invalid known field falls back to that field's default; unknown fields are ignored. Unsupported versions are logged and fall back to defaults. Saves are atomic: write a temporary file in the same directory, flush it, then rename it into place. The logger and the global download speed limit apply changes made in Settings immediately.
 
-The transport uses segments only when the server supports ranges and reports the total file size; otherwise it falls back to a single stream. There is no separate segment-worker limit. A running download may use up to `segment_count` segments; `max_concurrent_downloads` limits running downloads. All transfers share the global bandwidth budget; each download also obeys its optional per-download limit. Per-download bandwidth limits are optional settings on a download, not global config fields.
+The transport uses segments only when the server supports ranges and reports the total file size; otherwise it falls back to a single stream. There is no separate segment-worker limit. A running download may use up to `segment_count` segments; `max_concurrent_downloads` limits running downloads. Transfers without an individual limit share the global bandwidth budget; each download with a limit uses that limit instead. Per-download bandwidth limits are optional settings on a download, not global config fields. The global limit is applied at runtime, so a change takes effect on running transfers immediately.
 
 ## Persistence
 

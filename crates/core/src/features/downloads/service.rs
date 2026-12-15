@@ -17,6 +17,7 @@ use crate::clock::Clock;
 use crate::dispatch::{
     BoxFuture, Command, CommandError, CommandHandler, CommandId, Dispatcher, Event, EventBus,
 };
+use crate::features::downloads::bandwidth::BandwidthGovernor;
 use crate::features::downloads::commands::{
     CancelDownload, EnqueueDownload, PauseDownload, RemoveDownload, ResumeDownload, RetryDownload,
     SetDownloadBandwidthLimit,
@@ -36,7 +37,7 @@ use crate::features::downloads::ports::{DownloadStatePersistence, FileProbe, Seg
 use crate::features::downloads::scheduler::Scheduler;
 use crate::features::downloads::segment_store::{resume_plan, SegmentLoad};
 use crate::features::downloads::transfer::{
-    ProgressListener, ProgressUpdate, SegmentCheckpoint, TransferEngine, TransferError,
+    Pacing, ProgressListener, ProgressUpdate, SegmentCheckpoint, TransferEngine, TransferError,
     TransferOutcome, TransferRequest,
 };
 use crate::ids::{DownloadId, IdSource};
@@ -68,6 +69,8 @@ pub struct DownloadsPorts {
     pub segment_count: u32,
     /// Maximum number of running downloads.
     pub max_concurrent: u32,
+    /// Shared bandwidth budget for every running transfer.
+    pub bandwidth: Arc<BandwidthGovernor>,
 }
 
 /// Read-only download snapshot for the UI.
@@ -151,6 +154,7 @@ struct Shared {
     events: Arc<EventBus>,
     directory: PathBuf,
     segment_count: u32,
+    bandwidth: Arc<BandwidthGovernor>,
     cancels: Mutex<HashMap<DownloadId, Arc<AtomicBool>>>,
     hints: Mutex<HashMap<DownloadId, TransferHint>>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -210,7 +214,8 @@ impl DownloadsService {
         )
         .with_checkpoint(Arc::new(StoreCheckpoint {
             segments: Arc::clone(&ports.segments),
-        }));
+        }))
+        .with_pacing(Arc::clone(&ports.bandwidth) as Arc<dyn Pacing>);
         let shared = Shared {
             queue: Mutex::new(Queue::new()),
             scheduler: Scheduler::new(ports.max_concurrent),
@@ -225,6 +230,7 @@ impl DownloadsService {
             events: ports.events,
             directory: ports.directory,
             segment_count: ports.segment_count.max(1),
+            bandwidth: ports.bandwidth,
             cancels: Mutex::new(HashMap::new()),
             hints: Mutex::new(HashMap::new()),
             tasks: Mutex::new(Vec::new()),
@@ -546,6 +552,7 @@ impl DownloadsService {
             );
         }
         self.shared.forget_cancel(id);
+        self.shared.bandwidth.unregister(id);
         if let Ok(mut hints) = self.shared.hints.lock() {
             hints.remove(&id);
         }
@@ -568,8 +575,12 @@ impl DownloadsService {
         let Some(download) = queue.get_mut(id) else {
             return Err(DownloadError::NotFound(id));
         };
+        let running = download.state == DownloadState::Running;
         download.bandwidth_limit = limit;
         download.updated_at = self.shared.clock.now();
+        if running {
+            self.shared.bandwidth.set_download_limit(id, limit);
+        }
         self.shared.save_queue(&queue)
     }
 
@@ -749,6 +760,7 @@ impl Shared {
             saved_segments,
         };
         let cancel = Arc::new(AtomicBool::new(false));
+        self.bandwidth.register(id, download.bandwidth_limit);
         if let Ok(mut cancels) = self.cancels.lock() {
             cancels.insert(id, Arc::clone(&cancel));
         }
@@ -852,6 +864,7 @@ impl Shared {
             }
         }
         self.forget_cancel(id);
+        self.bandwidth.unregister(id);
         if delete_segments {
             if let Err(error) = self.segments.delete(id) {
                 tracing::warn!(
@@ -1365,6 +1378,7 @@ mod tests {
             directory: PathBuf::from("downloads"),
             segment_count: 1,
             max_concurrent,
+            bandwidth: Arc::new(BandwidthGovernor::new(None)),
         });
         Fixture {
             service,
@@ -1744,6 +1758,54 @@ mod tests {
             fixture.service.download(id).map(|view| view.state),
             Some(DownloadState::Completed)
         );
+    }
+
+    #[tokio::test]
+    async fn per_download_bandwidth_limit_is_stored() {
+        let fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 1);
+        fixture
+            .service
+            .apply(&enqueue("https://example.test/file.bin"))
+            .await
+            .expect("enqueue");
+        fixture.service.wait_for_idle().await;
+        let id = fixture.service.downloads()[0].id;
+
+        fixture
+            .service
+            .apply(&SetDownloadBandwidthLimit {
+                id,
+                limit: Some(100),
+            })
+            .await
+            .expect("limit");
+
+        assert_eq!(
+            fixture
+                .service
+                .download(id)
+                .map(|view| view.bandwidth_limit),
+            Some(Some(100))
+        );
+    }
+
+    #[tokio::test]
+    async fn zero_per_download_bandwidth_limit_is_rejected() {
+        let fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 1);
+        fixture
+            .service
+            .apply(&enqueue("https://example.test/file.bin"))
+            .await
+            .expect("enqueue");
+        fixture.service.wait_for_idle().await;
+        let id = fixture.service.downloads()[0].id;
+
+        let result = fixture
+            .service
+            .apply(&SetDownloadBandwidthLimit { id, limit: Some(0) })
+            .await;
+
+        assert!(matches!(result, Err(CommandError::Rejected { .. })));
     }
 
     #[tokio::test]

@@ -115,6 +115,17 @@ mod tests {
     }
 
     #[test]
+    fn speed_limit_keys_resolve() {
+        let catalog = Catalog::english().expect("embedded catalog loads");
+
+        assert_eq!(
+            catalog.t("settings.max_download_speed"),
+            Ok("Maximum download speed")
+        );
+        assert_eq!(catalog.t("settings.speed.unlimited"), Ok("Unlimited"));
+    }
+
+    #[test]
     fn missing_key_returns_a_typed_error() {
         let catalog = Catalog::english().expect("embedded catalog loads");
 
