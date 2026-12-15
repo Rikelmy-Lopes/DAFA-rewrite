@@ -178,20 +178,22 @@ mod tests {
     }
 
     #[test]
-    fn options_are_sorted_and_unique() {
-        let mut sorted = SPEED_LIMITS.to_vec();
-        sorted.sort_unstable();
-        sorted.dedup();
+    fn speed_options_are_sorted_with_unlimited_last() {
+        assert_eq!(SPEED_LIMITS.last(), Some(&0));
 
-        assert_eq!(sorted.as_slice(), SPEED_LIMITS.as_slice());
+        let mut limits = SPEED_LIMITS[..SPEED_LIMITS.len() - 1].to_vec();
+        limits.sort_unstable();
+        limits.dedup();
+
+        assert_eq!(limits.as_slice(), &SPEED_LIMITS[..SPEED_LIMITS.len() - 1]);
         assert_eq!(SPEED_LIMITS.len(), 13);
     }
 
     #[test]
     fn configured_speed_selects_the_nearest_option() {
-        assert_eq!(nearest_speed_index(0), 0);
-        assert_eq!(nearest_speed_index(1024 * 1024), 3);
-        assert_eq!(nearest_speed_index(900 * 1024), 3);
-        assert_eq!(nearest_speed_index(130 * 1024), 1);
+        assert_eq!(SPEED_LIMITS[nearest_speed_index(0)], 0);
+        assert_eq!(SPEED_LIMITS[nearest_speed_index(1024 * 1024)], 1024 * 1024);
+        assert_eq!(SPEED_LIMITS[nearest_speed_index(900 * 1024)], 1024 * 1024);
+        assert_eq!(SPEED_LIMITS[nearest_speed_index(130 * 1024)], 128 * 1024);
     }
 }
