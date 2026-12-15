@@ -16,7 +16,6 @@ const SEGMENT_LIMIT: u32 = 32;
 
 /// Global speed limits offered in the form, in bytes per second.
 const SPEED_LIMITS: [u64; 13] = [
-    0,
     128 * 1024,
     512 * 1024,
     1024 * 1024,
@@ -29,6 +28,7 @@ const SPEED_LIMITS: [u64; 13] = [
     25 * 1024 * 1024,
     50 * 1024 * 1024,
     100 * 1024 * 1024,
+    0,
 ];
 
 /// Renders the settings form.
@@ -74,28 +74,21 @@ pub fn show(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) {
             );
             ui.end_row();
 
-            ui.label(speed);
-            let mut index = nearest_speed_index(draft.max_download_speed);
-            let response = ui.add(
-                egui::Slider::new(&mut index, 0..=SPEED_LIMITS.len() - 1)
-                    .custom_formatter(|value, _| {
-                        speed_text(SPEED_LIMITS[speed_index(value)], &unlimited)
-                    })
-                    .custom_parser(|text| {
-                        let text = text.trim();
-                        SPEED_LIMITS
-                            .iter()
-                            .position(|limit| speed_text(*limit, &unlimited) == text)
-                            .map(|position| position as f64)
-                    }),
-            );
-            if response.changed() {
-                draft.max_download_speed = SPEED_LIMITS[index];
-            }
-            ui.end_row();
-
             ui.label(segments);
             ui.add(egui::DragValue::new(&mut draft.segment_count).range(1..=SEGMENT_LIMIT));
+            ui.end_row();
+
+            ui.label(speed);
+            let mut index = nearest_speed_index(draft.max_download_speed);
+            ui.horizontal(|ui| {
+                let response = ui.add(
+                    egui::Slider::new(&mut index, 0..=SPEED_LIMITS.len() - 1).show_value(false),
+                );
+                ui.label(speed_text(SPEED_LIMITS[index], &unlimited));
+                if response.changed() {
+                    draft.max_download_speed = SPEED_LIMITS[index];
+                }
+            });
             ui.end_row();
 
             ui.label(webview);
@@ -169,16 +162,6 @@ fn nearest_speed_index(bytes_per_second: u64) -> usize {
         .unwrap_or(0)
 }
 
-/// Returns the speed option selected by the slider value.
-fn speed_index(value: f64) -> usize {
-    let rounded = value.round();
-    if rounded.is_finite() && rounded >= 0.0 {
-        (rounded as usize).min(SPEED_LIMITS.len() - 1)
-    } else {
-        0
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,14 +185,6 @@ mod tests {
 
         assert_eq!(sorted.as_slice(), SPEED_LIMITS.as_slice());
         assert_eq!(SPEED_LIMITS.len(), 13);
-    }
-
-    #[test]
-    fn slider_index_maps_to_its_speed_option() {
-        assert_eq!(speed_index(0.0), 0);
-        assert_eq!(speed_index(3.4), 3);
-        assert_eq!(speed_index(999.0), SPEED_LIMITS.len() - 1);
-        assert_eq!(speed_index(f64::NAN), 0);
     }
 
     #[test]
