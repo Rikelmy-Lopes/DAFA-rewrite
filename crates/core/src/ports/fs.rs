@@ -176,6 +176,9 @@ pub enum StorageError {
     /// An operating system operation failed.
     #[error("storage error: {0}")]
     Io(String),
+    /// A rename was rejected because the target already exists.
+    #[error("rename target already exists: {0}")]
+    AlreadyExists(String),
 }
 
 /// Byte-level storage used by transfers.
@@ -214,6 +217,14 @@ pub trait StoragePort: Send + Sync {
     ///
     /// Returns [`StorageError::Io`] when the file cannot be resized.
     fn truncate(&self, path: &Path, size: u64) -> Result<(), StorageError>;
+
+    /// Renames a file without replacing an existing target.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::AlreadyExists`] when the target exists, and
+    /// [`StorageError::Io`] or [`StorageError::NotFound`] when the rename fails.
+    fn rename_no_replace(&self, from: &Path, to: &Path) -> Result<(), StorageError>;
 
     /// Deletes a file. A missing file is not an error.
     ///
@@ -282,6 +293,30 @@ impl StoragePort for StdStorage {
             .map_err(|error| storage_error("truncate", path, &error))
     }
 
+    fn rename_no_replace(&self, from: &Path, to: &Path) -> Result<(), StorageError> {
+        if from == to {
+            return Ok(());
+        }
+        fs::hard_link(from, to).map_err(|error| match error.kind() {
+            std::io::ErrorKind::AlreadyExists => StorageError::AlreadyExists(format!(
+                "rename {} to {} fails because the target exists",
+                from.display(),
+                to.display()
+            )),
+            std::io::ErrorKind::NotFound => StorageError::NotFound(format!(
+                "rename source {} to target {}",
+                from.display(),
+                to.display()
+            )),
+            _ => storage_error("hard_link", to, &error),
+        })?;
+        if let Err(error) = fs::remove_file(from) {
+            let _ = fs::remove_file(to);
+            return Err(storage_error("remove_source_after_hard_link", from, &error));
+        }
+        Ok(())
+    }
+
     fn delete(&self, path: &Path) -> Result<(), StorageError> {
         match fs::remove_file(path) {
             Ok(()) => Ok(()),
@@ -345,6 +380,36 @@ mod tests {
 
         assert!(message.contains("list_dir"));
         assert!(message.contains(&path.display().to_string()));
+    }
+
+    #[test]
+    fn std_storage_never_replaces_the_rename_target() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let source = directory.path().join("download.bin.part");
+        let target = directory.path().join("download.bin");
+        std::fs::write(&source, b"part").expect("write source");
+        std::fs::write(&target, b"final").expect("write target");
+
+        let result = StdStorage.rename_no_replace(&source, &target);
+
+        assert!(matches!(result, Err(StorageError::AlreadyExists(_))));
+        assert_eq!(std::fs::read(&source).expect("read source"), b"part");
+        assert_eq!(std::fs::read(&target).expect("read target"), b"final");
+    }
+
+    #[test]
+    fn std_storage_rename_no_replace_moves_the_source() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let source = directory.path().join("download.bin.part");
+        let target = directory.path().join("download.bin");
+        std::fs::write(&source, b"part").expect("write source");
+
+        StdStorage
+            .rename_no_replace(&source, &target)
+            .expect("rename succeeds");
+
+        assert!(!source.exists());
+        assert_eq!(std::fs::read(&target).expect("read target"), b"part");
     }
 
     #[test]

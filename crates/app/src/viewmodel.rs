@@ -1000,12 +1000,12 @@ impl ViewModel {
         let result = if folder {
             open::open_folder(&download.destination)
         } else {
-            open::open_path(&download.destination)
+            open::open_path(&download.file_path())
         };
         if let Err(error) = result {
             tracing::warn!(
                 id = %id,
-                path = %download.destination.display(),
+                path = %download.file_path().display(),
                 error = %format_error_chain(&error),
                 "download could not be opened"
             );

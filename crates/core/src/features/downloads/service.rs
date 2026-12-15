@@ -27,8 +27,9 @@ use crate::features::downloads::events::{
     DownloadCancelled, DownloadCompleted, DownloadFailed, DownloadPaused, DownloadQueued,
     DownloadRemoved, DownloadResumed, DownloadStarted, QueueChanged,
 };
-use crate::features::downloads::filename_resolver::resolve_target;
+use crate::features::downloads::filename_resolver::{resolve_available_filename, resolve_target};
 use crate::features::downloads::model::download::Download;
+use crate::features::downloads::model::filename::part_path;
 use crate::features::downloads::model::progress::Progress;
 use crate::features::downloads::model::queue::Queue;
 use crate::features::downloads::model::segment::Segment;
@@ -102,6 +103,19 @@ pub struct DownloadView {
     pub created_at: OffsetDateTime,
     /// Last modification time.
     pub updated_at: OffsetDateTime,
+}
+
+impl DownloadView {
+    /// Returns the file the user can open: the final name when completed,
+    /// otherwise the temporary name.
+    #[must_use]
+    pub fn file_path(&self) -> PathBuf {
+        if self.state == DownloadState::Completed {
+            self.destination.clone()
+        } else {
+            part_path(&self.destination)
+        }
+    }
 }
 
 impl From<&Download> for DownloadView {
@@ -466,7 +480,12 @@ impl DownloadsService {
             CommandError::rejected(error.message_key(), error.to_string())
         })?;
         let id = self.shared.ids.next_id();
-        let filename = command.filename.clone().unwrap_or(target.filename);
+        let filename = match command.filename.as_deref() {
+            Some(requested) => {
+                resolve_available_filename(requested, &directory, &*self.shared.probe)?
+            }
+            None => target.filename,
+        };
         let destination = directory.join(&filename);
         let mut download = Download::new(
             id,
@@ -565,6 +584,14 @@ impl DownloadsService {
                     "segment state could not be cleared on retry"
                 );
             }
+            if let Err(error) = shared.storage.delete(&download.part_path()) {
+                tracing::warn!(
+                    id = %id,
+                    path = %download.part_path().display(),
+                    error = %format_error_chain(&error),
+                    "temporary download could not be cleared on retry"
+                );
+            }
             shared.forget_cancel(id);
             shared.publish(Arc::new(DownloadQueued { id }));
         })?;
@@ -588,10 +615,15 @@ impl DownloadsService {
         let Some(download) = removed else {
             return Err(DownloadError::NotFound(id));
         };
-        if let Err(error) = self.shared.storage.delete(&download.destination) {
+        let partial = if download.state == DownloadState::Completed {
+            download.destination.clone()
+        } else {
+            download.part_path()
+        };
+        if let Err(error) = self.shared.storage.delete(&partial) {
             tracing::warn!(
                 id = %id,
-                path = %download.destination.display(),
+                path = %partial.display(),
                 error = %format_error_chain(&error),
                 "partial download could not be deleted"
             );
@@ -775,13 +807,14 @@ impl Shared {
                 Vec::new()
             }
         };
-        let file_len = match self.storage.len(&download.destination) {
+        let part = download.part_path();
+        let file_len = match self.storage.len(&part) {
             Ok(length) => length,
             Err(StorageError::NotFound(_)) => 0,
             Err(error) => {
                 tracing::warn!(
                     id = %id,
-                    path = %download.destination.display(),
+                    path = %part.display(),
                     error = %format_error_chain(&error),
                     "destination length could not be read; the download restarts from zero"
                 );
@@ -804,7 +837,7 @@ impl Shared {
         let request = TransferRequest {
             id,
             url: download.source_url.clone(),
-            destination: download.destination.clone(),
+            destination: part,
             total,
             resume_from: download.progress.downloaded(),
             segment_count: download.segment_count,
@@ -852,20 +885,47 @@ impl Shared {
                                 "final progress could not be recorded"
                             );
                         }
-                        if download.state == DownloadState::Running
-                            && download
+                        if download.state == DownloadState::Running {
+                            let part = download.part_path();
+                            let rename_failed = if part == download.destination {
+                                false
+                            } else {
+                                match self.storage.rename_no_replace(&part, &download.destination) {
+                                    Ok(()) => false,
+                                    Err(error) => {
+                                        tracing::error!(
+                                            id = %id,
+                                            part = %part.display(),
+                                            destination = %download.destination.display(),
+                                            error = %format_error_chain(&error),
+                                            "completed download could not be renamed from its temporary path"
+                                        );
+                                        true
+                                    }
+                                }
+                            };
+                            if rename_failed {
+                                download.last_error = Some("errors.download.storage".to_owned());
+                                if download.transition_to(DownloadState::Failed, now).is_ok() {
+                                    events.push(Arc::new(DownloadFailed {
+                                        id,
+                                        message_key: "errors.download.storage".to_owned(),
+                                    }));
+                                }
+                            } else if download
                                 .transition_to(DownloadState::Completed, now)
                                 .is_ok()
-                        {
-                            delete_segments = true;
-                            tracing::info!(
-                                id = %id,
-                                destination = %download.destination.display(),
-                                downloaded = outcome.downloaded,
-                                total = ?total,
-                                "download completed"
-                            );
-                            events.push(Arc::new(DownloadCompleted { id }));
+                            {
+                                delete_segments = true;
+                                tracing::info!(
+                                    id = %id,
+                                    destination = %download.destination.display(),
+                                    downloaded = outcome.downloaded,
+                                    total = ?total,
+                                    "download completed"
+                                );
+                                events.push(Arc::new(DownloadCompleted { id }));
+                            }
                         }
                     }
                     Err(TransferError::Cancelled) => {
@@ -1039,11 +1099,11 @@ fn checkpoint_bytes(shared: &Shared, download: &Download) -> u64 {
         } else {
             shared
                 .storage
-                .len(&download.destination)
+                .len(&download.part_path())
                 .unwrap_or_else(|error| {
                     tracing::warn!(
                         id = %download.id,
-                        path = %download.destination.display(),
+                        path = %download.part_path().display(),
                         error = %format_error_chain(&error),
                         "destination length could not be read; using the recorded progress"
                     );
@@ -1161,6 +1221,7 @@ mod tests {
 
     use super::*;
     use crate::clock::Clock;
+    use crate::features::downloads::model::filename::{filename_from_url, FALLBACK_FILENAME};
     use crate::features::downloads::segment_store::SegmentLoad;
     use crate::features::downloads::state_store::RestoredDownloads;
     use crate::ports::fs::StorageError;
@@ -1237,6 +1298,7 @@ mod tests {
     #[derive(Debug, Default)]
     struct MemoryStorage {
         files: Mutex<HashMap<PathBuf, Vec<u8>>>,
+        fail_writes: Mutex<bool>,
     }
 
     impl MemoryStorage {
@@ -1256,6 +1318,9 @@ mod tests {
         }
 
         fn write_at(&self, path: &Path, offset: u64, data: &[u8]) -> Result<(), StorageError> {
+            if *self.fail_writes.lock().expect("lock") {
+                return Err(StorageError::Io("disk full".to_owned()));
+            }
             let mut files = self.files.lock().expect("lock");
             let buffer = files.entry(path.to_path_buf()).or_default();
             let start = usize::try_from(offset).expect("fits");
@@ -1268,6 +1333,9 @@ mod tests {
         }
 
         fn append(&self, path: &Path, data: &[u8]) -> Result<(), StorageError> {
+            if *self.fail_writes.lock().expect("lock") {
+                return Err(StorageError::Io("disk full".to_owned()));
+            }
             self.files
                 .lock()
                 .expect("lock")
@@ -1285,6 +1353,26 @@ mod tests {
             let mut files = self.files.lock().expect("lock");
             let buffer = files.entry(path.to_path_buf()).or_default();
             buffer.resize(usize::try_from(size).expect("fits"), 0);
+            Ok(())
+        }
+
+        fn rename_no_replace(&self, from: &Path, to: &Path) -> Result<(), StorageError> {
+            let mut files = self.files.lock().expect("lock");
+            if files.contains_key(to) {
+                return Err(StorageError::AlreadyExists(format!(
+                    "rename {} to {} fails because the target exists",
+                    from.display(),
+                    to.display()
+                )));
+            }
+            let contents = files.remove(from).ok_or_else(|| {
+                StorageError::NotFound(format!(
+                    "rename source {} to target {}",
+                    from.display(),
+                    to.display()
+                ))
+            })?;
+            files.insert(to.to_path_buf(), contents);
             Ok(())
         }
 
@@ -1337,6 +1425,10 @@ mod tests {
                 if let Some(chunk) = self.chunks.pop_front() {
                     if let Some(signal) = self.signal.take() {
                         let _ = signal.send(());
+                        return Ok(Some(Bytes::from(chunk)));
+                    }
+                    if let Some(gate) = self.gate.take() {
+                        let _ = gate.acquire().await;
                     }
                     return Ok(Some(Bytes::from(chunk)));
                 }
@@ -1353,6 +1445,7 @@ mod tests {
         filename: Option<String>,
         supports_ranges: bool,
         chunks: Vec<Vec<u8>>,
+        data: Vec<u8>,
         status: AtomicU16,
         signal: Option<mpsc::UnboundedSender<()>>,
         gate: Option<Arc<Semaphore>>,
@@ -1360,16 +1453,23 @@ mod tests {
 
     impl MemoryHttp {
         fn new(chunks: Vec<Vec<u8>>) -> Self {
-            let total = chunks.iter().map(Vec::len).sum::<usize>();
+            let data = chunks.concat();
+            let total = data.len();
             Self {
                 total: Some(u64::try_from(total).expect("fits")),
-                filename: Some("file.bin".to_owned()),
+                filename: None,
                 supports_ranges: false,
                 chunks,
+                data,
                 status: AtomicU16::new(200),
                 signal: None,
                 gate: None,
             }
+        }
+
+        fn ranges(mut self, supports: bool) -> Self {
+            self.supports_ranges = supports;
+            self
         }
 
         fn gated(mut self, signal: mpsc::UnboundedSender<()>, gate: Arc<Semaphore>) -> Self {
@@ -1388,10 +1488,15 @@ mod tests {
     }
 
     impl HttpPort for MemoryHttp {
-        fn head(&self, _url: &Url) -> HttpFuture<'_, Result<HeadResponse, HttpError>> {
+        fn head(&self, url: &Url) -> HttpFuture<'_, Result<HeadResponse, HttpError>> {
             let response = HeadResponse {
                 total_size: self.total,
-                filename: self.filename.clone(),
+                filename: Some(
+                    self.filename
+                        .clone()
+                        .or_else(|| filename_from_url(url))
+                        .unwrap_or_else(|| FALLBACK_FILENAME.to_owned()),
+                ),
                 supports_ranges: self.supports_ranges,
             };
             Box::pin(async move { Ok(response) })
@@ -1400,12 +1505,27 @@ mod tests {
         fn get(
             &self,
             _url: &Url,
-            _range: Option<ByteRange>,
+            range: Option<ByteRange>,
         ) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
             let status = self.status.load(Ordering::SeqCst);
             let total = self.total;
+            let (status, body) = match range {
+                Some(byte_range) => {
+                    let start = usize::try_from(byte_range.start).unwrap_or(usize::MAX);
+                    let end = usize::try_from(byte_range.end).unwrap_or(self.data.len());
+                    (
+                        if status == 200 { 206 } else { status },
+                        self.data.get(start..end).unwrap_or(&[]).to_vec(),
+                    )
+                }
+                None => (status, self.data.clone()),
+            };
+            let chunks: std::collections::VecDeque<Vec<u8>> = match range {
+                Some(_) => vec![body].into(),
+                None => self.chunks.iter().cloned().collect(),
+            };
             let body = GatedBody {
-                chunks: self.chunks.iter().cloned().collect(),
+                chunks,
                 signal: self.signal.clone(),
                 gate: self.gate.clone(),
             };
@@ -1432,7 +1552,11 @@ mod tests {
         events: Arc<EventBus>,
     }
 
-    fn fixture(http: MemoryHttp, max_concurrent: u32) -> Fixture {
+    fn fixture_with_segment_count(
+        http: MemoryHttp,
+        max_concurrent: u32,
+        segment_count: u32,
+    ) -> Fixture {
         let http = Arc::new(http);
         let state = Arc::new(MemoryState::default());
         let segments = Arc::new(MemorySegments::default());
@@ -1452,7 +1576,7 @@ mod tests {
             )),
             events: Arc::clone(&events),
             directory: PathBuf::from("downloads"),
-            segment_count: 1,
+            segment_count,
             max_concurrent,
             bandwidth: Arc::new(BandwidthGovernor::new(None)),
         });
@@ -1467,8 +1591,16 @@ mod tests {
         }
     }
 
+    fn fixture(http: MemoryHttp, max_concurrent: u32) -> Fixture {
+        fixture_with_segment_count(http, max_concurrent, 1)
+    }
+
     fn destination() -> PathBuf {
         PathBuf::from("downloads").join("file.bin")
+    }
+
+    fn part_destination() -> PathBuf {
+        PathBuf::from("downloads").join("file.bin.part")
     }
 
     fn drain(subscription: &mut crate::dispatch::EventSubscription) -> Vec<String> {
@@ -1504,12 +1636,14 @@ mod tests {
 
         let view = &fixture.service.downloads()[0];
         assert_eq!(view.state, DownloadState::Completed);
+        assert_eq!(view.file_path(), destination());
         assert_eq!(view.downloaded, 5);
         assert_eq!(view.total, Some(5));
         assert_eq!(
             fixture.storage.contents(&destination()),
             Some(b"hello".to_vec())
         );
+        assert!(fixture.storage.contents(&part_destination()).is_none());
         let names = drain(&mut events);
         assert!(names.contains(&"DownloadQueued".to_owned()));
         assert!(names.contains(&"DownloadStarted".to_owned()));
@@ -1550,7 +1684,9 @@ mod tests {
 
         let downloads = fixture.service.downloads();
         assert_eq!(downloads[0].state, DownloadState::Paused);
+        assert_eq!(downloads[0].file_path(), part_destination());
         assert_eq!(fixture.storage.contents(&destination()), None);
+        assert!(fixture.storage.contents(&part_destination()).is_none());
         let names = drain(&mut events);
         assert!(!names.contains(&"DownloadStarted".to_owned()));
     }
@@ -1568,6 +1704,33 @@ mod tests {
 
         assert_eq!(fixture.service.downloads()[0].destination, expected);
         assert_eq!(fixture.storage.contents(&expected), Some(b"hello".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn explicit_filename_also_avoids_an_existing_part_file() {
+        let fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 1);
+        fixture
+            .probe
+            .existing
+            .lock()
+            .expect("lock")
+            .insert(PathBuf::from("chosen").join("renamed.bin.part"));
+        let mut command = enqueue("https://example.test/file.bin");
+        command.directory = Some(PathBuf::from("chosen"));
+        command.filename = Some("renamed.bin".to_owned());
+
+        fixture.service.apply(&command).await.expect("enqueue");
+        fixture.service.wait_for_idle().await;
+
+        let view = &fixture.service.downloads()[0];
+        assert_eq!(view.filename, "renamed-1.bin");
+        assert_eq!(view.destination, PathBuf::from("chosen/renamed-1.bin"));
+        assert_eq!(
+            fixture
+                .storage
+                .contents(&PathBuf::from("chosen/renamed-1.bin")),
+            Some(b"hello".to_vec())
+        );
     }
 
     #[tokio::test]
@@ -1663,7 +1826,8 @@ mod tests {
         let view = fixture.service.download(id).expect("download");
         assert_eq!(view.state, DownloadState::Paused);
         assert_eq!(view.downloaded, 5);
-        assert!(fixture.storage.contents(&destination()).is_some());
+        assert!(fixture.storage.contents(&part_destination()).is_some());
+        assert!(fixture.storage.contents(&destination()).is_none());
     }
 
     #[tokio::test]
@@ -1698,10 +1862,12 @@ mod tests {
 
         let view = fixture.service.download(id).expect("download");
         assert_eq!(view.state, DownloadState::Completed);
+        assert_eq!(view.file_path(), destination());
         assert_eq!(
             fixture.storage.contents(&destination()),
             Some(b"hello".to_vec())
         );
+        assert!(fixture.storage.contents(&part_destination()).is_none());
     }
 
     #[tokio::test]
@@ -1730,7 +1896,8 @@ mod tests {
 
         let view = fixture.service.download(id).expect("download");
         assert_eq!(view.state, DownloadState::Cancelled);
-        assert!(fixture.storage.contents(&destination()).is_some());
+        assert!(fixture.storage.contents(&part_destination()).is_some());
+        assert!(fixture.storage.contents(&destination()).is_none());
     }
 
     #[tokio::test]
@@ -1788,8 +1955,153 @@ mod tests {
 
         assert!(fixture.service.download(id).is_none());
         assert!(fixture.storage.contents(&destination()).is_none());
+        assert!(fixture.storage.contents(&part_destination()).is_none());
         assert!(fixture.segments.deletes.load(Ordering::SeqCst) >= 1);
         assert!(drain(&mut events).contains(&"DownloadRemoved".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn running_download_writes_only_the_part_until_completion() {
+        let (signal, mut first_chunk) = mpsc::unbounded_channel();
+        let gate = Arc::new(Semaphore::new(0));
+        let fixture = fixture(
+            MemoryHttp::new(vec![b"hello".to_vec()]).gated(signal, Arc::clone(&gate)),
+            1,
+        );
+
+        fixture
+            .service
+            .apply(&enqueue("https://example.test/file.bin"))
+            .await
+            .expect("enqueue");
+        first_chunk.recv().await.expect("first chunk");
+
+        assert_eq!(fixture.service.downloads()[0].state, DownloadState::Running);
+        assert!(fixture.storage.contents(&part_destination()).is_some());
+        assert!(fixture.storage.contents(&destination()).is_none());
+
+        gate.add_permits(1);
+        fixture.service.wait_for_idle().await;
+
+        assert_eq!(
+            fixture.service.downloads()[0].state,
+            DownloadState::Completed
+        );
+        assert!(fixture.storage.contents(&destination()).is_some());
+        assert!(fixture.storage.contents(&part_destination()).is_none());
+    }
+
+    #[tokio::test]
+    async fn completion_rename_failure_keeps_the_part_and_marks_failed() {
+        let (signal, mut first_chunk) = mpsc::unbounded_channel();
+        let gate = Arc::new(Semaphore::new(0));
+        let fixture = fixture(
+            MemoryHttp::new(vec![b"hello".to_vec()]).gated(signal, Arc::clone(&gate)),
+            1,
+        );
+
+        fixture
+            .service
+            .apply(&enqueue("https://example.test/file.bin"))
+            .await
+            .expect("enqueue");
+        first_chunk.recv().await.expect("first chunk");
+        fixture
+            .storage
+            .files
+            .lock()
+            .expect("lock")
+            .insert(destination(), b"final".to_vec());
+
+        gate.add_permits(1);
+        fixture.service.wait_for_idle().await;
+
+        let view = fixture.service.downloads()[0].clone();
+        assert_eq!(view.state, DownloadState::Failed);
+        assert_eq!(view.last_error.as_deref(), Some("errors.download.storage"));
+        assert!(fixture.storage.contents(&part_destination()).is_some());
+        assert_eq!(
+            fixture.storage.contents(&destination()),
+            Some(b"final".to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_discards_the_temporary_file_before_restarting() {
+        let (signal, mut first_chunk) = mpsc::unbounded_channel();
+        let gate = Arc::new(Semaphore::new(0));
+        let fixture = fixture(
+            MemoryHttp::new(vec![b"hel".to_vec(), b"lo".to_vec()]).gated(signal, Arc::clone(&gate)),
+            1,
+        );
+
+        fixture
+            .service
+            .apply(&enqueue("https://example.test/file.bin"))
+            .await
+            .expect("enqueue");
+        first_chunk.recv().await.expect("first chunk");
+        let id = fixture.service.downloads()[0].id;
+        assert_eq!(
+            fixture.storage.contents(&part_destination()),
+            Some(b"hel".to_vec())
+        );
+
+        *fixture.storage.fail_writes.lock().expect("lock") = true;
+        gate.add_permits(1);
+        fixture.service.wait_for_idle().await;
+        assert_eq!(
+            fixture.service.download(id).map(|view| view.state),
+            Some(DownloadState::Failed)
+        );
+        assert!(fixture.storage.contents(&part_destination()).is_some());
+
+        *fixture.storage.fail_writes.lock().expect("lock") = false;
+        fixture.http.succeed();
+        fixture
+            .service
+            .apply(&RetryDownload { id })
+            .await
+            .expect("retry");
+        fixture.service.wait_for_idle().await;
+
+        let view = fixture.service.download(id).expect("download");
+        assert_eq!(view.state, DownloadState::Completed);
+        assert_eq!(view.file_path(), destination());
+        assert_eq!(
+            fixture.storage.contents(&destination()),
+            Some(b"hello".to_vec())
+        );
+        assert!(fixture.storage.contents(&part_destination()).is_none());
+    }
+
+    #[tokio::test]
+    async fn segmented_download_writes_only_the_part_until_completion() {
+        let size = 4 * crate::features::downloads::model::segment::MIN_SEGMENT_SIZE;
+        let data: Vec<u8> = (0..size).map(|index| (index % 251) as u8).collect();
+        let fixture =
+            fixture_with_segment_count(MemoryHttp::new(vec![data.clone()]).ranges(true), 1, 4);
+
+        fixture
+            .service
+            .apply(&enqueue("https://example.test/segment.bin"))
+            .await
+            .expect("enqueue");
+        fixture.service.wait_for_idle().await;
+
+        let view = fixture.service.downloads()[0].clone();
+        assert_eq!(view.state, DownloadState::Completed);
+        assert_eq!(view.file_path(), PathBuf::from("downloads/segment.bin"));
+        assert_eq!(
+            fixture
+                .storage
+                .contents(&PathBuf::from("downloads/segment.bin")),
+            Some(data)
+        );
+        assert!(fixture
+            .storage
+            .contents(&PathBuf::from("downloads/segment.bin.part"))
+            .is_none());
     }
 
     #[tokio::test]
@@ -1866,11 +2178,15 @@ mod tests {
         gate.add_permits(1);
         fixture.service.wait_for_idle().await;
 
-        assert!(fixture
-            .service
-            .downloads()
-            .iter()
-            .all(|view| view.state == DownloadState::Completed));
+        assert!(
+            fixture
+                .service
+                .downloads()
+                .iter()
+                .all(|view| view.state == DownloadState::Completed),
+            "states: {:?}",
+            fixture.service.downloads()
+        );
     }
 
     #[tokio::test]
@@ -1913,11 +2229,15 @@ mod tests {
 
         gate.add_permits(2);
         fixture.service.wait_for_idle().await;
-        assert!(fixture
-            .service
-            .downloads()
-            .iter()
-            .all(|view| view.state == DownloadState::Completed));
+        assert!(
+            fixture
+                .service
+                .downloads()
+                .iter()
+                .all(|view| view.state == DownloadState::Completed),
+            "states: {:?}",
+            fixture.service.downloads()
+        );
     }
 
     #[tokio::test]
@@ -1979,11 +2299,15 @@ mod tests {
 
         gate.add_permits(3);
         fixture.service.wait_for_idle().await;
-        assert!(fixture
-            .service
-            .downloads()
-            .iter()
-            .all(|view| view.state == DownloadState::Completed));
+        assert!(
+            fixture
+                .service
+                .downloads()
+                .iter()
+                .all(|view| view.state == DownloadState::Completed),
+            "states: {:?}",
+            fixture.service.downloads()
+        );
     }
 
     #[tokio::test]
@@ -2025,11 +2349,15 @@ mod tests {
 
         gate.add_permits(3);
         fixture.service.wait_for_idle().await;
-        assert!(fixture
-            .service
-            .downloads()
-            .iter()
-            .all(|view| view.state == DownloadState::Completed));
+        assert!(
+            fixture
+                .service
+                .downloads()
+                .iter()
+                .all(|view| view.state == DownloadState::Completed),
+            "states: {:?}",
+            fixture.service.downloads()
+        );
     }
 
     #[tokio::test]

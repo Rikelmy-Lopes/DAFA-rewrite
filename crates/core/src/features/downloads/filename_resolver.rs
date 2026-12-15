@@ -7,12 +7,12 @@ use url::Url;
 
 use crate::features::downloads::error::DownloadError;
 use crate::features::downloads::model::filename::{
-    filename_from_url, unique_filename, FALLBACK_FILENAME,
+    filename_from_url, part_filename, unique_filename, FALLBACK_FILENAME,
 };
 use crate::features::downloads::ports::FileProbe;
 use crate::logging::{format_error_chain, redact_url};
 use crate::ports::fs::StorageError;
-use crate::ports::net::HttpPort;
+use crate::ports::net::{HeadResponse, HttpPort};
 
 /// Metadata and filename resolved before a transfer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,28 +45,44 @@ pub async fn resolve_target(
             format_error_chain(&error)
         ))
     })?;
+    let filename = resolve_name(&base_filename(&head, url), directory, probe)?;
+    Ok(ResolvedTarget {
+        filename,
+        total_size: head.total_size,
+        supports_ranges: head.supports_ranges,
+    })
+}
+
+/// Returns a final filename that is free as both the final path and the
+/// incomplete-download path.
+pub(crate) fn resolve_available_filename(
+    base: &str,
+    directory: &Path,
+    probe: &dyn FileProbe,
+) -> Result<String, DownloadError> {
+    resolve_name(base, directory, probe)
+}
+
+fn resolve_name(
+    base: &str,
+    directory: &Path,
+    probe: &dyn FileProbe,
+) -> Result<String, DownloadError> {
     let directory: PathBuf = directory.to_path_buf();
     let probe_error: RefCell<Option<StorageError>> = RefCell::new(None);
-    let exists = |name: &str| {
-        let path = directory.join(name);
-        match probe.exists(&path) {
-            Ok(exists) => exists,
-            Err(error) => {
-                tracing::warn!(
-                    path = %path.display(),
-                    error = %format_error_chain(&error),
-                    "destination existence could not be checked"
-                );
-                probe_error.borrow_mut().get_or_insert(error);
-                false
-            }
+    let exists = |name: &str| match path_exists(probe, &directory, name) {
+        Ok(exists) => exists,
+        Err(error) => {
+            tracing::warn!(
+                path = %directory.join(name).display(),
+                error = %format_error_chain(&error),
+                "destination existence could not be checked"
+            );
+            probe_error.borrow_mut().get_or_insert(error);
+            false
         }
     };
-    let base = head
-        .filename
-        .or_else(|| filename_from_url(url))
-        .unwrap_or_else(|| FALLBACK_FILENAME.to_owned());
-    let filename = unique_filename(&base, &exists);
+    let filename = unique_filename(base, &exists);
     if let Some(error) = probe_error.into_inner() {
         return Err(DownloadError::Storage(format!(
             "inspect destination directory {}: {}",
@@ -74,11 +90,21 @@ pub async fn resolve_target(
             format_error_chain(&error)
         )));
     }
-    Ok(ResolvedTarget {
-        filename,
-        total_size: head.total_size,
-        supports_ranges: head.supports_ranges,
-    })
+    Ok(filename)
+}
+
+fn base_filename(head: &HeadResponse, url: &Url) -> String {
+    head.filename
+        .clone()
+        .or_else(|| filename_from_url(url))
+        .unwrap_or_else(|| FALLBACK_FILENAME.to_owned())
+}
+
+fn path_exists(probe: &dyn FileProbe, directory: &Path, name: &str) -> Result<bool, StorageError> {
+    if probe.exists(&directory.join(name))? {
+        return Ok(true);
+    }
+    probe.exists(&directory.join(part_filename(name)))
 }
 
 #[cfg(test)]
@@ -141,6 +167,26 @@ mod tests {
         assert_eq!(target.total_size, Some(10));
         assert!(target.supports_ranges);
         assert_eq!(http.seen.lock().expect("lock").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn existing_part_file_causes_the_final_name_to_be_suffixed() {
+        let http = HeadOnly {
+            response: Ok(HeadResponse {
+                total_size: Some(10),
+                filename: Some("report.pdf".to_owned()),
+                supports_ranges: true,
+            }),
+            seen: Mutex::new(Vec::new()),
+        };
+        let url = Url::parse("https://example.test/other.bin").expect("url");
+        let probe = ExistingFiles(vec!["report.pdf.part"]);
+
+        let target = resolve_target(&http, &url, Path::new("downloads"), &probe)
+            .await
+            .expect("resolve");
+
+        assert_eq!(target.filename, "report-1.pdf");
     }
 
     #[tokio::test]

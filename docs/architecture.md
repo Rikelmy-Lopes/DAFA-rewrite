@@ -90,7 +90,7 @@ Added/Queued/Running/Paused/Failed -> Cancelled
 
 `Added` is not persisted and is not a stable UI state. After a process restart, `Queued` and `Running` become `Paused`; terminal states stay terminal. The scheduler is not persisted and does not start downloads on startup.
 
-`Completed` and `Cancelled` are terminal. Remove is a queue operation, not a state. Cancel keeps the partial destination and segment state for resume. Remove deletes the partial destination and segment state. Progress is monotonic within a run and bounded by the total size.
+`Completed` and `Cancelled` are terminal. Remove is a queue operation, not a state. Cancel keeps the partial `.part` and segment state for resume. Remove deletes the `.part` and segment state; removing a completed download deletes the final file. Progress is monotonic within a run and bounded by the total size.
 
 Feature events include `DownloadQueued`, `DownloadStarted`, `DownloadProgress`, `DownloadPaused`, `DownloadResumed`, `DownloadCompleted`, `DownloadFailed`, `DownloadCancelled` and `QueueChanged`. `DownloadProgress` carries progress, elapsed time and current speed. These values are coalesced before they reach the UI; the UI does not need every transport chunk.
 
@@ -99,7 +99,7 @@ Feature events include `DownloadQueued`, `DownloadStarted`, `DownloadProgress`, 
 Downloads must support the following transfer modes and bandwidth control:
 
 - **Single stream.** A download can complete over one HTTP connection. Segmentation is optional; a download does not need parts to finish.
-- **Segments (parts).** A download can be split into segments. Each segment owns an index, byte range and progress. A download owns its segments and segment metadata. Segments run concurrently within the download. The storage adapter creates the destination file at full size before transfer and writes each segment at its byte offset with `pwrite`; there are no per-segment files. Range requests, resume offsets and cancellation apply per segment. Segmentation is used only when the server supports ranges and reports the total file size; otherwise the download falls back to a single stream.
+- **Segments (parts).** A download can be split into segments. Each segment owns an index, byte range and progress. A download owns its segments and segment metadata. Segments run concurrently within the download. The storage adapter creates the `.part` file at full size before transfer and writes each segment at its byte offset with `pwrite`; there are no per-segment files. Range requests, resume offsets and cancellation apply per segment. Segmentation is used only when the server supports ranges and reports the total file size; otherwise the download falls back to a single stream.
 - **Global bandwidth.** One global limit is shared by every running download that has no individual limit. Those downloads draw from a single token bucket, so their combined rate never exceeds `max_download_speed`. A download with its own limit uses a separate bucket and keeps that limit. More segments or more concurrent downloads do not raise total speed; every chunk is paced before it is written.
 
 The global bandwidth budget is separate from concurrency. More segments or more concurrent downloads do not raise total speed. `max_concurrent_downloads` counts running downloads only, not segments; a running download is bounded by `segment_count` segments.
@@ -122,16 +122,20 @@ The global bandwidth budget is separate from concurrency. More segments or more 
 - If the headers provide no filename, derive it from the URL: last non-empty path segment, percent-decoded, excluding query and fragment.
 - If the resolved filename exists in the destination directory, append `-1`, `-2`, ... before the final extension until the name is free. If the name has no extension, append the suffix after the full name.
 - The app never overwrites an existing file. The first free suffix wins.
+- The app resolves both the final filename and its `.part` path before queueing. Either name being present forces a suffix.
+- A download that is not `Completed` writes to `<resolved filename>.part`. The final name appears only after a successful no-replace rename.
+- Completion syncs the file, renames `.part` to the final name and only then marks the download `Completed`. A failed rename keeps the `.part` and marks the download `Failed`.
+- Removing a completed download deletes the final name. Removing any other state deletes its `.part` and segment state. Retry deletes any stale `.part` before restarting.
 
 ### Segment implementation
 
-- The destination file is created at full size before transfer with preallocation (`set_len`/`fallocate`); it is sparse where the filesystem supports it.
+- The destination is created at full size before transfer with preallocation (`set_len`/`fallocate`) on the `.part` path; it is sparse where the filesystem supports it.
 - Segment size is an equal split of the total across `segment_count`, with the last segment shorter. `segment_count` is a target, not a guarantee. Use fewer segments when `total / segment_count` is below the `1 MiB` (1,048,576-byte) minimum.
 - Segments are owned by their download. A running download may use up to `segment_count` segments. There is no separate global segment-worker limit; total segments can exceed `max_concurrent_downloads`.
-- Writes use `pwrite` at segment offsets. Per-download coordination prevents overlapping writes; the preallocated file prevents gaps. The storage adapter fsyncs segment data before marking it complete and fsyncs the destination before completion.
-- On `416`, if the requested range is already covered by the destination, advance past it; otherwise fail or restart that segment.
-- Chunked or unknown-total responses use a single sequential stream. They are not segmented and do not preallocate the destination.
-- Cancel stops workers at checkpoints and keeps the partial destination and segment state for resume. Remove deletes both.
+- Writes use `pwrite` at segment offsets on the `.part` path. Per-download coordination prevents overlapping writes; the preallocated file prevents gaps. The storage adapter fsyncs segment data before marking it complete and fsyncs the `.part` before completion.
+- On `416`, if the requested range is already covered by the `.part`, advance past it; otherwise fail or restart that segment.
+- Chunked or unknown-total responses use a single sequential stream on the `.part`. They are not segmented and do not preallocate the `.part`.
+- Cancel stops workers at checkpoints and keeps the partial `.part` and segment state for resume. Remove deletes the `.part`. Completion renames the `.part` to the final name.
 
 ## Feature boundaries
 
@@ -201,7 +205,7 @@ Downloads survive restarts through JSON state files, written atomically (tempora
 - `Failed` stays failed for a user retry.
 - `Cancelled` stays cancelled.
 
-A resume requires the destination file and segment state to match the saved ranges. If they are missing or incompatible, the download restarts from the beginning. A missing or unreadable `downloads.json` starts an empty queue and logs a warning.
+A resume requires the `.part` file and segment state to match the saved ranges. If they are missing or incompatible, the download restarts from the beginning. A missing or unreadable `downloads.json` starts an empty queue and logs a warning.
 
 ### Segment state
 
@@ -230,7 +234,7 @@ Never log secrets, credentials or a full URL with a query string. Log a redacted
 
 The egui thread owns UI state. The webview owns its platform UI-thread lifecycle and communicates only by messages. Download and filesystem work runs on background tokio tasks; results cross back through channels or messages. Only the UI thread touches egui state.
 
-Segment transfers are bounded by per-download `segment_count`; the global download limit bounds running downloads, not segments. All transfers share the global bandwidth budget. Each download also obeys its optional per-download limit. The storage adapter coordinates byte writes so segments do not corrupt the destination. Cancellation is cooperative: workers stop at checkpoints, and the partial destination and segment state are kept for resume. Remove deletes them. Shutdown stops new work, waits for or cancels active work, flushes logs and saves configuration atomically.
+Segment transfers are bounded by per-download `segment_count`; the global download limit bounds running downloads, not segments. All transfers share the global bandwidth budget. Each download also obeys its optional per-download limit. The storage adapter coordinates byte writes so segments do not corrupt the `.part`. Cancellation is cooperative: workers stop at checkpoints, and the partial `.part` and segment state are kept for resume. Remove deletes them; completion renames the `.part` to the final file. Shutdown stops new work, waits for or cancels active work, flushes logs and saves configuration atomically.
 
 There is no global mutable state. The composition root owns the object graph and injects it.
 

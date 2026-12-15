@@ -106,29 +106,44 @@ mod tests {
 
     #[derive(Debug, Default)]
     struct MemoryStorage {
-        data: std::sync::Mutex<Vec<u8>>,
+        files: std::sync::Mutex<std::collections::HashMap<PathBuf, Vec<u8>>>,
         appends: std::sync::Mutex<usize>,
     }
 
+    impl MemoryStorage {
+        fn contents(&self, path: &Path) -> Option<Vec<u8>> {
+            self.files.lock().expect("lock").get(path).cloned()
+        }
+    }
+
     impl StoragePort for MemoryStorage {
-        fn preallocate(&self, _path: &Path, size: u64) -> Result<(), StorageError> {
-            self.data
-                .lock()
-                .expect("lock")
-                .resize(usize::try_from(size).unwrap_or(usize::MAX), 0);
+        fn preallocate(&self, path: &Path, size: u64) -> Result<(), StorageError> {
+            self.files.lock().expect("lock").insert(
+                path.to_path_buf(),
+                vec![0; usize::try_from(size).unwrap_or(usize::MAX)],
+            );
             Ok(())
         }
 
-        fn write_at(&self, _path: &Path, offset: u64, data: &[u8]) -> Result<(), StorageError> {
-            let mut buffer = self.data.lock().expect("lock");
+        fn write_at(&self, path: &Path, offset: u64, data: &[u8]) -> Result<(), StorageError> {
+            let mut files = self.files.lock().expect("lock");
+            let buffer = files.entry(path.to_path_buf()).or_default();
             let start = usize::try_from(offset).unwrap_or(usize::MAX);
+            if buffer.len() < start {
+                buffer.resize(start, 0);
+            }
             buffer[start..start + data.len()].copy_from_slice(data);
             Ok(())
         }
 
-        fn append(&self, _path: &Path, data: &[u8]) -> Result<(), StorageError> {
+        fn append(&self, path: &Path, data: &[u8]) -> Result<(), StorageError> {
             *self.appends.lock().expect("lock") += 1;
-            self.data.lock().expect("lock").extend_from_slice(data);
+            self.files
+                .lock()
+                .expect("lock")
+                .entry(path.to_path_buf())
+                .or_default()
+                .extend_from_slice(data);
             Ok(())
         }
 
@@ -136,21 +151,48 @@ mod tests {
             Ok(())
         }
 
-        fn truncate(&self, _path: &Path, size: u64) -> Result<(), StorageError> {
-            self.data
+        fn truncate(&self, path: &Path, size: u64) -> Result<(), StorageError> {
+            self.files
                 .lock()
                 .expect("lock")
-                .truncate(usize::try_from(size).unwrap_or(0));
+                .entry(path.to_path_buf())
+                .or_default()
+                .resize(usize::try_from(size).unwrap_or(0), 0);
             Ok(())
         }
 
-        fn delete(&self, _path: &Path) -> Result<(), StorageError> {
-            self.data.lock().expect("lock").clear();
+        fn rename_no_replace(&self, from: &Path, to: &Path) -> Result<(), StorageError> {
+            let mut files = self.files.lock().expect("lock");
+            if files.contains_key(to) {
+                return Err(StorageError::AlreadyExists(format!(
+                    "rename {} to {} fails because the target exists",
+                    from.display(),
+                    to.display()
+                )));
+            }
+            let contents = files.remove(from).ok_or_else(|| {
+                StorageError::NotFound(format!(
+                    "rename source {} to target {}",
+                    from.display(),
+                    to.display()
+                ))
+            })?;
+            files.insert(to.to_path_buf(), contents);
             Ok(())
         }
 
-        fn len(&self, _path: &Path) -> Result<u64, StorageError> {
-            Ok(u64::try_from(self.data.lock().expect("lock").len()).unwrap_or(u64::MAX))
+        fn delete(&self, path: &Path) -> Result<(), StorageError> {
+            self.files.lock().expect("lock").remove(path);
+            Ok(())
+        }
+
+        fn len(&self, path: &Path) -> Result<u64, StorageError> {
+            self.files
+                .lock()
+                .expect("lock")
+                .get(path)
+                .map(|data| u64::try_from(data.len()).unwrap_or(u64::MAX))
+                .ok_or_else(|| StorageError::NotFound(path.display().to_string()))
         }
     }
 
@@ -226,14 +268,21 @@ mod tests {
         .expect("transfer");
 
         assert_eq!(written, 5);
-        assert_eq!(*storage.data.lock().expect("lock"), b"hello");
+        assert_eq!(
+            storage.contents(Path::new("file.bin")),
+            Some(b"hello".to_vec())
+        );
         assert_eq!(chunks, vec![5]);
     }
 
     #[tokio::test]
     async fn ignored_range_restarts_from_zero() {
         let storage = Arc::new(MemoryStorage::default());
-        storage.data.lock().expect("lock").extend_from_slice(b"old");
+        storage
+            .files
+            .lock()
+            .expect("lock")
+            .insert(PathBuf::from("file.bin"), b"old".to_vec());
         let http = FakeHttp {
             status: 200,
             body: b"new".to_vec(),
@@ -252,7 +301,10 @@ mod tests {
         .await
         .expect("transfer");
 
-        assert_eq!(*storage.data.lock().expect("lock"), b"new");
+        assert_eq!(
+            storage.contents(Path::new("file.bin")),
+            Some(b"new".to_vec())
+        );
     }
 
     #[tokio::test]

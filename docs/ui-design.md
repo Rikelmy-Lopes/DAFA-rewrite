@@ -13,7 +13,7 @@ Interface principles for the egui front end. Every screen in the app crate follo
 
 The UI has exactly three tabs: Downloads, Browser and Settings. The tab bar is persistent and one tab is active at a time. The active tab shows its screen and no other screen's content.
 
-- **Downloads** — the queue, each download's state and the actions available on it: pause, resume, retry, cancel and remove. Cancel keeps the partial destination and segment state for resume; remove deletes them. Remove is destructive and requires confirmation.
+- **Downloads** — the queue, each download's state and the actions available on it: pause, resume, retry, cancel and remove. Cancel keeps the partial `.part` and segment state for resume; remove deletes them. Remove is destructive and requires confirmation.
 - **Browser** — navigation controls, URL input and link capture for the download queue.
 - **Settings** — user preferences, with save as the only primary action.
 
@@ -41,7 +41,7 @@ Each download in the Downloads screen shows its elapsed time and current downloa
 
 The progress bar, percentage, downloaded amount, total size and speed refresh every one second while a transfer is active, using the latest coalesced snapshot. Values in one refresh stay consistent. The UI uses the latest coalesced core snapshot and does not redraw from every transport chunk. Paused, failed, cancelled and completed downloads show their final snapshot without a one-second refresh loop. Queued downloads show their last snapshot until they start.
 
-Downloaded amount is the transfer's completed byte count. Segmented downloads preallocate the destination to full size; unknown-total single-stream downloads grow as data arrives.
+Downloaded amount is the transfer's completed byte count. Segmented downloads preallocate the `.part` to full size; unknown-total single-stream downloads grow as data arrives.
 
 Format sizes and speeds with binary units: `B`, `KB`, `MB`, `GB`, `TB`, `PB`. `1 KB = 1024 B`, `1 MB = 1024 KB`, and so on. Bytes are integers with no decimal; KB and above use one decimal place, trimming a trailing `.0`. Examples: `512 B`, `1.5 KB`, `12 MB`, `1.5 GB/s`. Use the same formatter for total size, downloaded amount and speed; speed appends `/s`.
 

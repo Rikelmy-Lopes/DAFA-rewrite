@@ -1,12 +1,33 @@
 //! Filename derivation and collision suffixing.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use percent_encoding::percent_decode_str;
 use url::Url;
 
 /// Fallback filename when neither headers nor the URL provide one.
 pub const FALLBACK_FILENAME: &str = "download";
+
+/// Extension of a file that is still being written.
+pub const PART_EXTENSION: &str = "part";
+
+/// Appends the incomplete-download extension to a final filename.
+#[must_use]
+pub fn part_filename(filename: &str) -> String {
+    format!("{filename}.{PART_EXTENSION}")
+}
+
+/// Returns the active path of an incomplete download.
+#[must_use]
+pub fn part_path(path: &Path) -> PathBuf {
+    let name = path.file_name().map_or_else(
+        || std::ffi::OsString::from("download"),
+        std::ffi::OsStr::to_os_string,
+    );
+    let mut name = name;
+    name.push(format!(".{PART_EXTENSION}"));
+    path.with_file_name(name)
+}
 
 /// Extracts the filename from a `Content-Disposition` header value.
 #[must_use]
@@ -178,5 +199,17 @@ mod tests {
         let result = filename_from_content_disposition("attachment; filename=\"../evil.sh\"");
 
         assert_eq!(result.as_deref(), Some(".._evil.sh"));
+    }
+
+    #[test]
+    fn part_extension_is_appended_after_the_full_name() {
+        assert_eq!(part_filename("archive.tar.gz"), "archive.tar.gz.part");
+    }
+
+    #[test]
+    fn part_path_keeps_the_directory() {
+        let path = Path::new("downloads/archive.tar.gz");
+
+        assert_eq!(part_path(path), Path::new("downloads/archive.tar.gz.part"));
     }
 }

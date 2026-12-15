@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use time::OffsetDateTime;
 use url::Url;
 
+use crate::features::downloads::model::filename::part_path;
 use crate::features::downloads::model::progress::Progress;
 use crate::features::downloads::model::state::{DownloadState, TransitionError};
 use crate::ids::DownloadId;
@@ -78,6 +79,12 @@ impl Download {
         Ok(())
     }
 
+    /// Returns the path of the file while this download is incomplete.
+    #[must_use]
+    pub fn part_path(&self) -> PathBuf {
+        part_path(&self.destination)
+    }
+
     /// Returns the effective cap: the private limit when set, otherwise the
     /// global limit.
     ///
@@ -128,6 +135,13 @@ mod tests {
 
         assert_eq!(download.effective_bandwidth_limit(Some(1000)), Some(1000));
         assert_eq!(download.effective_bandwidth_limit(None), None);
+    }
+
+    #[test]
+    fn part_path_while_incomplete_keeps_the_final_name_as_prefix() {
+        let download = download(None);
+
+        assert_eq!(download.part_path(), PathBuf::from("file.bin.part"));
     }
 
     #[test]
