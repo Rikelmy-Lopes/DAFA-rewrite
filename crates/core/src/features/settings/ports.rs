@@ -62,3 +62,9 @@ pub trait SpeedLimitSink: Send + Sync {
     /// Replaces the aggregate limit in bytes per second; `0` means unlimited.
     fn set_limit(&self, bytes_per_second: u64);
 }
+
+/// Applies the maximum concurrent downloads limit to the running queue.
+pub trait ConcurrencyLimitSink: Send + Sync {
+    /// Replaces the running download limit; values below one are clamped to one.
+    fn set_limit(&self, max_concurrent: u32);
+}

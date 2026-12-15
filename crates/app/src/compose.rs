@@ -21,7 +21,7 @@ use dafa_core::features::downloads::state_store::DownloadStateStore;
 use dafa_core::features::settings::config_store::JsonConfigStore;
 use dafa_core::features::settings::logging::{start, LoggingController, LoggingError};
 use dafa_core::features::settings::model::ConfigError;
-use dafa_core::features::settings::ports::{ConfigStore, SpeedLimitSink};
+use dafa_core::features::settings::ports::{ConcurrencyLimitSink, ConfigStore, SpeedLimitSink};
 use dafa_core::features::settings::service::{
     register_handlers as register_settings_handlers, SettingsService,
 };
@@ -96,6 +96,18 @@ impl SpeedLimitSink for SpeedLimitAdapter {
     }
 }
 
+/// Bridges the settings concurrency limit to the downloads scheduler.
+#[derive(Debug, Clone)]
+struct ConcurrencyLimitAdapter {
+    downloads: Arc<DownloadsService>,
+}
+
+impl ConcurrencyLimitSink for ConcurrencyLimitAdapter {
+    fn set_limit(&self, max_concurrent: u32) {
+        self.downloads.set_max_concurrent(max_concurrent);
+    }
+}
+
 impl FileProbe for StdProbe {
     fn exists(&self, path: &Path) -> Result<bool, StorageError> {
         match std::fs::metadata(path) {
@@ -124,7 +136,10 @@ pub fn bootstrap() -> Result<Bootstrap, ComposeError> {
     let dispatcher = Dispatcher::new(Arc::clone(&events));
 
     let file_system = Arc::new(StdFileSystem);
-    let config_store = JsonConfigStore::new(Arc::clone(&file_system), paths.config_file());
+    let config_store = Arc::new(JsonConfigStore::new(
+        Arc::clone(&file_system),
+        paths.config_file(),
+    ));
     let initial_config = config_store.load()?.config;
     let logging = Arc::new(start(&paths.logs_dir(), initial_config.log_level)?);
     tracing::info!(
@@ -137,21 +152,6 @@ pub fn bootstrap() -> Result<Bootstrap, ComposeError> {
     let bandwidth = Arc::new(BandwidthGovernor::new(speed_limit(
         initial_config.max_download_speed,
     )));
-    let settings = Arc::new(SettingsService::new(
-        Arc::new(config_store),
-        Arc::clone(&logging) as Arc<dyn dafa_core::features::settings::ports::LogLevelSink>,
-        Arc::new(SpeedLimitAdapter {
-            bandwidth: Arc::clone(&bandwidth),
-        }),
-        Arc::clone(&events),
-    ));
-    let subscription = events.subscribe();
-    let settings_load = runtime.block_on(settings.load())?;
-    let snapshot = settings_load.snapshot.clone();
-    bandwidth.set_global_limit(speed_limit(snapshot.max_download_speed));
-    let mut startup_keys = settings_load.warnings;
-    register_settings_handlers(&dispatcher, Arc::clone(&settings));
-
     let state_store =
         DownloadStateStore::new(Arc::clone(&file_system), paths.download_state_file());
     let segment_store = SegmentStateStore::new(Arc::clone(&file_system), paths.segments_dir());
@@ -165,10 +165,28 @@ pub fn bootstrap() -> Result<Bootstrap, ComposeError> {
         clock: Arc::new(SystemClock),
         events: Arc::clone(&events),
         directory: paths.downloads_dir().to_path_buf(),
-        segment_count: snapshot.segment_count,
-        max_concurrent: snapshot.max_concurrent_downloads,
-        bandwidth,
+        segment_count: initial_config.segment_count,
+        max_concurrent: initial_config.max_concurrent_downloads,
+        bandwidth: Arc::clone(&bandwidth),
     }));
+    let settings = Arc::new(SettingsService::new(
+        Arc::clone(&config_store) as Arc<dyn ConfigStore>,
+        Arc::clone(&logging) as Arc<dyn dafa_core::features::settings::ports::LogLevelSink>,
+        Arc::new(SpeedLimitAdapter {
+            bandwidth: Arc::clone(&bandwidth),
+        }),
+        Arc::new(ConcurrencyLimitAdapter {
+            downloads: Arc::clone(&downloads),
+        }),
+        Arc::clone(&events),
+    ));
+    let subscription = events.subscribe();
+    let settings_load = runtime.block_on(settings.load())?;
+    let snapshot = settings_load.snapshot.clone();
+    bandwidth.set_global_limit(speed_limit(snapshot.max_download_speed));
+    let mut startup_keys = settings_load.warnings;
+    register_settings_handlers(&dispatcher, Arc::clone(&settings));
+
     let report = downloads.restore()?;
     if let Some(warning) = report.warning {
         startup_keys.push(warning);

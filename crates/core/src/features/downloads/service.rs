@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use time::OffsetDateTime;
@@ -142,7 +142,7 @@ struct TransferHint {
 
 struct Shared {
     queue: Mutex<Queue>,
-    scheduler: Scheduler,
+    max_concurrent: AtomicU32,
     state: Arc<dyn DownloadStatePersistence>,
     segments: Arc<dyn SegmentPersistence>,
     engine: TransferEngine,
@@ -218,7 +218,7 @@ impl DownloadsService {
         .with_pacing(Arc::clone(&ports.bandwidth) as Arc<dyn Pacing>);
         let shared = Shared {
             queue: Mutex::new(Queue::new()),
-            scheduler: Scheduler::new(ports.max_concurrent),
+            max_concurrent: AtomicU32::new(ports.max_concurrent.max(1)),
             state: ports.state,
             segments: ports.segments,
             engine,
@@ -275,6 +275,16 @@ impl DownloadsService {
             warning: restored.warning,
             restored: restored_count,
         })
+    }
+
+    /// Replaces the maximum concurrent downloads limit and re-evaluates the
+    /// queue immediately. Running downloads are never interrupted; a lower
+    /// limit only stops new downloads from starting until slots free up.
+    pub fn set_max_concurrent(&self, max_concurrent: u32) {
+        let limit = max_concurrent.max(1);
+        self.shared.max_concurrent.store(limit, Ordering::Relaxed);
+        tracing::info!(limit, "maximum concurrent downloads changed at runtime");
+        start_ready(&self.shared);
     }
 
     /// Returns every download in queue order.
@@ -884,6 +894,7 @@ impl Shared {
 
 fn start_ready(shared: &Arc<Shared>) {
     let now = shared.clock.now();
+    let scheduler = Scheduler::new(shared.max_concurrent.load(Ordering::Relaxed));
     let mut starts = Vec::new();
     {
         let Ok(mut queue) = shared.queue.lock() else {
@@ -891,7 +902,7 @@ fn start_ready(shared: &Arc<Shared>) {
             return;
         };
         loop {
-            match shared.scheduler.admit_next(&mut queue, now) {
+            match scheduler.admit_next(&mut queue, now) {
                 Ok(Some(id)) => starts.push(id),
                 Ok(None) => break,
                 Err(error) => {
@@ -1726,6 +1737,165 @@ mod tests {
         gate.add_permits(1);
         fixture.service.wait_for_idle().await;
 
+        assert!(fixture
+            .service
+            .downloads()
+            .iter()
+            .all(|view| view.state == DownloadState::Completed));
+    }
+
+    #[tokio::test]
+    async fn raising_concurrency_limit_starts_queued_downloads_immediately() {
+        let (signal, mut first_chunk) = mpsc::unbounded_channel();
+        let gate = Arc::new(Semaphore::new(0));
+        let fixture = fixture(
+            MemoryHttp::new(vec![b"hello".to_vec()]).gated(signal, Arc::clone(&gate)),
+            1,
+        );
+        fixture
+            .service
+            .apply(&enqueue("https://example.test/file.bin"))
+            .await
+            .expect("first");
+        first_chunk.recv().await.expect("first chunk");
+        fixture
+            .service
+            .apply(&enqueue("https://example.test/second.bin"))
+            .await
+            .expect("second");
+
+        let states: Vec<DownloadState> = fixture
+            .service
+            .downloads()
+            .iter()
+            .map(|view| view.state)
+            .collect();
+        assert_eq!(states, vec![DownloadState::Running, DownloadState::Queued]);
+
+        fixture.service.set_max_concurrent(2);
+
+        let states: Vec<DownloadState> = fixture
+            .service
+            .downloads()
+            .iter()
+            .map(|view| view.state)
+            .collect();
+        assert_eq!(states, vec![DownloadState::Running, DownloadState::Running]);
+
+        gate.add_permits(2);
+        fixture.service.wait_for_idle().await;
+        assert!(fixture
+            .service
+            .downloads()
+            .iter()
+            .all(|view| view.state == DownloadState::Completed));
+    }
+
+    #[tokio::test]
+    async fn lowering_concurrency_limit_keeps_running_downloads_and_queues_new_ones() {
+        let (signal, mut first_chunk) = mpsc::unbounded_channel();
+        let gate = Arc::new(Semaphore::new(0));
+        let fixture = fixture(
+            MemoryHttp::new(vec![b"hello".to_vec()]).gated(signal, Arc::clone(&gate)),
+            2,
+        );
+        fixture
+            .service
+            .apply(&enqueue("https://example.test/file.bin"))
+            .await
+            .expect("first");
+        first_chunk.recv().await.expect("first chunk");
+        fixture
+            .service
+            .apply(&enqueue("https://example.test/second.bin"))
+            .await
+            .expect("second");
+        fixture
+            .service
+            .apply(&enqueue("https://example.test/third.bin"))
+            .await
+            .expect("third");
+
+        let states: Vec<DownloadState> = fixture
+            .service
+            .downloads()
+            .iter()
+            .map(|view| view.state)
+            .collect();
+        assert_eq!(
+            states,
+            vec![
+                DownloadState::Running,
+                DownloadState::Running,
+                DownloadState::Queued
+            ]
+        );
+
+        fixture.service.set_max_concurrent(1);
+
+        let states: Vec<DownloadState> = fixture
+            .service
+            .downloads()
+            .iter()
+            .map(|view| view.state)
+            .collect();
+        assert_eq!(
+            states,
+            vec![
+                DownloadState::Running,
+                DownloadState::Running,
+                DownloadState::Queued
+            ]
+        );
+
+        gate.add_permits(3);
+        fixture.service.wait_for_idle().await;
+        assert!(fixture
+            .service
+            .downloads()
+            .iter()
+            .all(|view| view.state == DownloadState::Completed));
+    }
+
+    #[tokio::test]
+    async fn concurrent_limit_changes_never_start_a_download_twice() {
+        let (signal, mut first_chunk) = mpsc::unbounded_channel();
+        let gate = Arc::new(Semaphore::new(0));
+        let fixture = fixture(
+            MemoryHttp::new(vec![b"hello".to_vec()]).gated(signal, Arc::clone(&gate)),
+            1,
+        );
+        for name in ["file.bin", "second.bin", "third.bin"] {
+            fixture
+                .service
+                .apply(&enqueue(&format!("https://example.test/{name}")))
+                .await
+                .expect("enqueue");
+        }
+        first_chunk.recv().await.expect("first chunk");
+
+        let first = fixture.service.clone();
+        let second = fixture.service.clone();
+        tokio::spawn(async move { first.set_max_concurrent(2) })
+            .await
+            .expect("first change");
+        tokio::spawn(async move { second.set_max_concurrent(2) })
+            .await
+            .expect("second change");
+
+        let running: Vec<DownloadId> = fixture
+            .service
+            .downloads()
+            .iter()
+            .filter(|view| view.state == DownloadState::Running)
+            .map(|view| view.id)
+            .collect();
+        let unique: HashSet<DownloadId> = running.iter().copied().collect();
+        assert_eq!(running.len(), 2);
+        assert_eq!(unique.len(), running.len());
+
+        gate.add_permits(3);
+        fixture.service.wait_for_idle().await;
         assert!(fixture
             .service
             .downloads()

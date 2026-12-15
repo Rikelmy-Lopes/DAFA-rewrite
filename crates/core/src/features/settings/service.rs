@@ -11,7 +11,9 @@ use crate::features::settings::commands::{
 };
 use crate::features::settings::events::{ConfigWarning, SettingsChanged};
 use crate::features::settings::model::{Config, ConfigError, SettingsSnapshot};
-use crate::features::settings::ports::{ConfigLoad, ConfigStore, LogLevelSink, SpeedLimitSink};
+use crate::features::settings::ports::{
+    ConcurrencyLimitSink, ConfigLoad, ConfigStore, LogLevelSink, SpeedLimitSink,
+};
 use crate::logging::format_error_chain;
 
 /// Fields changed by a settings command.
@@ -19,6 +21,7 @@ use crate::logging::format_error_chain;
 struct ConfigChanges {
     log_level: bool,
     speed_limit: bool,
+    concurrency_limit: bool,
 }
 
 /// Result of loading settings for the UI.
@@ -35,6 +38,7 @@ pub struct SettingsService {
     store: Arc<dyn ConfigStore>,
     sink: Arc<dyn LogLevelSink>,
     speed: Arc<dyn SpeedLimitSink>,
+    concurrency: Arc<dyn ConcurrencyLimitSink>,
     events: Arc<EventBus>,
 }
 
@@ -53,12 +57,14 @@ impl SettingsService {
         store: Arc<dyn ConfigStore>,
         sink: Arc<dyn LogLevelSink>,
         speed: Arc<dyn SpeedLimitSink>,
+        concurrency: Arc<dyn ConcurrencyLimitSink>,
         events: Arc<EventBus>,
     ) -> Self {
         Self {
             store,
             sink,
             speed,
+            concurrency,
             events,
         }
     }
@@ -117,6 +123,13 @@ impl SettingsService {
                 "global download speed limit changed at runtime"
             );
         }
+        if changes.concurrency_limit {
+            self.concurrency.set_limit(config.max_concurrent_downloads);
+            tracing::info!(
+                limit = config.max_concurrent_downloads,
+                "maximum concurrent downloads changed at runtime"
+            );
+        }
         if changes.log_level {
             self.sink.set_level(config.log_level).map_err(|detail| {
                 tracing::error!(
@@ -173,7 +186,10 @@ fn apply_to_config(
             ));
         }
         config.max_concurrent_downloads = command.value;
-        Ok(ConfigChanges::default())
+        Ok(ConfigChanges {
+            concurrency_limit: true,
+            ..ConfigChanges::default()
+        })
     } else if let Some(command) = any.downcast_ref::<SetMaxDownloadSpeed>() {
         config.max_download_speed = command.value;
         Ok(ConfigChanges {
@@ -323,27 +339,43 @@ mod tests {
         }
     }
 
-    fn service() -> (
+    #[derive(Debug, Default)]
+    struct RecordingConcurrency {
+        limits: Mutex<Vec<u32>>,
+    }
+
+    impl ConcurrencyLimitSink for RecordingConcurrency {
+        fn set_limit(&self, max_concurrent: u32) {
+            self.limits.lock().expect("lock").push(max_concurrent);
+        }
+    }
+
+    type Fixture = (
         Arc<SettingsService>,
         Arc<MemoryStore>,
         Arc<RecordingSink>,
         Arc<RecordingSpeed>,
-    ) {
+        Arc<RecordingConcurrency>,
+    );
+
+    fn service() -> Fixture {
         let store = Arc::new(MemoryStore::default());
         let sink = Arc::new(RecordingSink::default());
         let speed = Arc::new(RecordingSpeed::default());
+        let concurrency = Arc::new(RecordingConcurrency::default());
         let service = Arc::new(SettingsService::new(
             Arc::clone(&store) as Arc<dyn ConfigStore>,
             Arc::clone(&sink) as Arc<dyn LogLevelSink>,
             Arc::clone(&speed) as Arc<dyn SpeedLimitSink>,
+            Arc::clone(&concurrency) as Arc<dyn ConcurrencyLimitSink>,
             Arc::new(EventBus::new(16)),
         ));
-        (service, store, sink, speed)
+        (service, store, sink, speed, concurrency)
     }
 
     #[tokio::test]
     async fn valid_theme_change_is_persisted_and_emitted() {
-        let (service, store, _sink, _speed) = service();
+        let (service, store, _sink, _speed, _concurrency) = service();
 
         let events = service
             .apply(&SetTheme { theme: Theme::Dark })
@@ -360,7 +392,7 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_segment_count_is_rejected_without_saving() {
-        let (service, store, _sink, _speed) = service();
+        let (service, store, _sink, _speed, _concurrency) = service();
 
         let result = service.apply(&SetSegmentCount { value: 0 }).await;
 
@@ -370,7 +402,7 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_concurrent_downloads_is_rejected() {
-        let (service, store, _sink, _speed) = service();
+        let (service, store, _sink, _speed, _concurrency) = service();
 
         let result = service.apply(&SetMaxConcurrentDownloads { value: 0 }).await;
 
@@ -380,7 +412,7 @@ mod tests {
 
     #[tokio::test]
     async fn empty_locale_is_rejected() {
-        let (service, _store, _sink, _speed) = service();
+        let (service, _store, _sink, _speed, _concurrency) = service();
 
         let result = service
             .apply(&SetLocale {
@@ -393,7 +425,7 @@ mod tests {
 
     #[tokio::test]
     async fn log_level_change_applies_to_the_sink() {
-        let (service, _store, sink, _speed) = service();
+        let (service, _store, sink, _speed, _concurrency) = service();
 
         service
             .apply(&SetLogLevel {
@@ -407,7 +439,7 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_command_returns_unknown_error() {
-        let (service, _store, _sink, _speed) = service();
+        let (service, _store, _sink, _speed, _concurrency) = service();
 
         let result = service.apply(&Unknown).await;
 
@@ -416,7 +448,7 @@ mod tests {
 
     #[tokio::test]
     async fn speed_limit_change_is_persisted_and_applied_immediately() {
-        let (service, store, _sink, speed) = service();
+        let (service, store, _sink, speed, _concurrency) = service();
 
         service
             .apply(&SetMaxDownloadSpeed { value: 1_048_576 })
@@ -437,7 +469,7 @@ mod tests {
 
     #[tokio::test]
     async fn unlimited_speed_limit_is_applied_as_zero() {
-        let (service, _store, _sink, speed) = service();
+        let (service, _store, _sink, speed, _concurrency) = service();
 
         service
             .apply(&SetMaxDownloadSpeed { value: 0 })
@@ -445,6 +477,27 @@ mod tests {
             .expect("apply succeeds");
 
         assert_eq!(*speed.limits.lock().expect("lock"), vec![0]);
+    }
+
+    #[tokio::test]
+    async fn concurrent_limit_change_is_persisted_and_applied_immediately() {
+        let (service, store, _sink, _speed, concurrency) = service();
+
+        service
+            .apply(&SetMaxConcurrentDownloads { value: 3 })
+            .await
+            .expect("apply succeeds");
+
+        assert_eq!(
+            store
+                .config
+                .lock()
+                .expect("lock")
+                .as_ref()
+                .map(|config| config.max_concurrent_downloads),
+            Some(3)
+        );
+        assert_eq!(*concurrency.limits.lock().expect("lock"), vec![3]);
     }
 
     #[tokio::test]
@@ -457,6 +510,7 @@ mod tests {
             Arc::clone(&store) as Arc<dyn ConfigStore>,
             Arc::new(RecordingSink::default()),
             Arc::new(RecordingSpeed::default()),
+            Arc::new(RecordingConcurrency::default()),
             Arc::new(warnings),
         );
 
