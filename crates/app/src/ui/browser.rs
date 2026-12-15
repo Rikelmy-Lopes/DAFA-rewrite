@@ -88,23 +88,27 @@ fn history_column(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) 
         .corner_radius(egui::CornerRadius::same(theme.shape.corner))
         .inner_margin(theme.spacing.sm)
         .show(ui, |ui| {
-            ui.set_width(theme.metrics.history_width);
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .max_height(ui.available_height())
-                .show(ui, |ui| {
-                    if entries.is_empty() {
-                        ui.label(RichText::new(empty).color(theme.palette.muted));
-                        return;
-                    }
-                    for entry in &entries {
-                        let visited = format_hour_minute(entry.visited_at, offset);
-                        if history_row(ui, entry, &visited, theme) {
-                            view_model.navigate_to(&entry.url);
-                        }
-                        ui.add_space(theme.spacing.xs);
-                    }
-                });
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_width(theme.metrics.history_width);
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .max_height(ui.available_height())
+                    .show(ui, |ui| {
+                        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                            if entries.is_empty() {
+                                ui.label(RichText::new(empty).color(theme.palette.muted));
+                                return;
+                            }
+                            for entry in &entries {
+                                let visited = format_hour_minute(entry.visited_at, offset);
+                                if history_row(ui, entry, &visited, theme) {
+                                    view_model.navigate_to(&entry.url);
+                                }
+                                ui.add_space(theme.spacing.xs);
+                            }
+                        });
+                    });
+            });
         });
     ui.add_space(theme.spacing.sm);
 }
@@ -117,14 +121,23 @@ fn history_row(ui: &mut egui::Ui, entry: &HistoryEntry, visited: &str, theme: &T
         .filter(|title| !title.is_empty())
         .unwrap_or(&site);
     ui.scope(|ui| {
+        ui.set_width(ui.available_width());
         ui.vertical(|ui| {
+            ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(visited)
-                        .size(theme.typography.small)
-                        .color(theme.palette.muted),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(visited)
+                            .size(theme.typography.small)
+                            .color(theme.palette.muted),
+                    )
+                    .selectable(false),
                 );
-                ui.add(egui::Label::new(RichText::new(title).strong()).truncate());
+                ui.add(
+                    egui::Label::new(RichText::new(title).strong())
+                        .truncate()
+                        .selectable(false),
+                );
             });
             ui.add(
                 egui::Label::new(
@@ -132,7 +145,8 @@ fn history_row(ui: &mut egui::Ui, entry: &HistoryEntry, visited: &str, theme: &T
                         .size(theme.typography.small)
                         .color(theme.palette.muted),
                 )
-                .truncate(),
+                .truncate()
+                .selectable(false),
             );
         });
     })
