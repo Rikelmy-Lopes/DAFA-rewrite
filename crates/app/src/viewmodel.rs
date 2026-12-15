@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use dafa_core::dispatch::{Command, CommandError, CommandId, Dispatcher, EventSubscription};
 use dafa_core::features::browser::history::{BrowserHistory, HistoryEntry};
+use dafa_core::features::browser::url::resolve_address;
 use dafa_core::features::downloads::commands::{
     CancelDownload, EnqueueDownload, EnqueueMode, PauseDownload, RemoveDownload, ResumeDownload,
     RetryDownload,
@@ -734,22 +735,20 @@ impl ViewModel {
 
     /// Navigates to a visited page and closes the history column.
     pub fn navigate_to(&mut self, url: &str) {
-        if url.is_empty() {
+        let Some(url) = resolve_address(url) else {
             return;
-        }
-        self.browser.input = url.to_owned();
-        self.browser
-            .commands
-            .push(BrowserCommand::Navigate(url.to_owned()));
+        };
+        self.browser.input = url.clone();
+        self.browser.commands.push(BrowserCommand::Navigate(url));
         self.history_open = false;
     }
 
     /// Queues navigation to the address field.
     pub fn navigate(&mut self) {
-        let url = self.browser.input.trim().to_owned();
-        if url.is_empty() {
+        let Some(url) = resolve_address(&self.browser.input) else {
             return;
-        }
+        };
+        self.browser.input = url.clone();
         self.browser.commands.push(BrowserCommand::Navigate(url));
     }
 

@@ -1,4 +1,4 @@
-//! Browser feature: capture links from the embedded webview.
+//! Browser feature: capture links and resolve address-bar input for the embedded webview.
 //!
 //! The feature is headless. `app` implements [`ports::BrowserBridge`] and
 //! pushes messages into [`service::BrowserService`].
@@ -9,3 +9,4 @@ pub mod history;
 pub mod model;
 pub mod ports;
 pub mod service;
+pub mod url;
