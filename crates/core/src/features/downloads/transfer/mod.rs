@@ -12,6 +12,27 @@ use crate::ids::DownloadId;
 use crate::ports::fs::StorageError;
 use crate::ports::net::HttpError;
 
+/// Live transfer progress reported by the engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProgressUpdate {
+    /// Download identifier.
+    pub id: DownloadId,
+    /// Bytes transferred so far.
+    pub downloaded: u64,
+    /// Total size, when known.
+    pub total: Option<u64>,
+    /// Active elapsed time.
+    pub elapsed: time::Duration,
+    /// Current speed in bytes per second.
+    pub speed: u64,
+}
+
+/// Receives live progress so the owner can keep its state current.
+pub trait ProgressListener: Send + Sync {
+    /// Records one coalesced progress snapshot.
+    fn on_progress(&self, update: ProgressUpdate);
+}
+
 /// Receives segment snapshots so the owner can persist resume state.
 pub trait SegmentCheckpoint: Send + Sync {
     /// Stores the current segment progress for a download.

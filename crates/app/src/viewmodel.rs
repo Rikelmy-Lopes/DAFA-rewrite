@@ -11,10 +11,9 @@ use dafa_core::features::browser::commands::CaptureLink;
 use dafa_core::features::downloads::commands::{
     CancelDownload, PauseDownload, RemoveDownload, ResumeDownload, RetryDownload,
 };
-use dafa_core::features::downloads::events::{
-    DownloadCompleted, DownloadFailed, DownloadProgress, QueueChanged,
-};
+use dafa_core::features::downloads::events::{DownloadCompleted, DownloadFailed, QueueChanged};
 use dafa_core::features::downloads::model::filename::{filename_from_url, FALLBACK_FILENAME};
+use dafa_core::features::downloads::model::state::DownloadState;
 use dafa_core::features::downloads::service::{DownloadView, DownloadsService};
 use dafa_core::features::settings::commands::{
     SetLogLevel, SetMaxConcurrentDownloads, SetSegmentCount, SetTheme, SetWebviewEnabled,
@@ -33,6 +32,43 @@ const TOAST_LIFETIME: Duration = Duration::from_secs(4);
 
 /// Interval between UI polls while idle.
 const POLL_INTERVAL: Duration = Duration::from_millis(150);
+
+/// Interval between progress refreshes while a download is running.
+const PROGRESS_REFRESH_INTERVAL: Duration = Duration::from_millis(1000);
+
+/// Throttles live progress reads so the interface polls at most once per interval.
+struct ProgressPoll {
+    interval: Duration,
+    last: Option<Instant>,
+}
+
+impl ProgressPoll {
+    fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            last: None,
+        }
+    }
+
+    /// Returns whether progress should be read now, and arms the next window.
+    fn should_refresh(&mut self, running: bool, now: Instant) -> bool {
+        if !running {
+            return false;
+        }
+        if let Some(last) = self.last {
+            if now.saturating_duration_since(last) < self.interval {
+                return false;
+            }
+        }
+        self.last = Some(now);
+        true
+    }
+
+    /// Forces the next refresh to be due immediately.
+    fn reset(&mut self) {
+        self.last = None;
+    }
+}
 
 /// Screens reachable from the top navigation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,6 +239,7 @@ pub struct ViewModel {
     events: EventSubscription,
     downloads_service: Arc<DownloadsService>,
     downloads: Vec<DownloadView>,
+    progress_poll: ProgressPoll,
     downloads_dir: PathBuf,
     current_config: SettingsSnapshot,
     draft_config: SettingsSnapshot,
@@ -253,6 +290,7 @@ impl ViewModel {
             events: deps.events,
             downloads_service: deps.downloads,
             downloads,
+            progress_poll: ProgressPoll::new(PROGRESS_REFRESH_INTERVAL),
             downloads_dir: deps.downloads_dir,
             current_config: deps.snapshot.clone(),
             draft_config: deps.snapshot,
@@ -295,6 +333,9 @@ impl ViewModel {
     /// Switches screens.
     pub fn set_screen(&mut self, screen: Screen) {
         self.screen = screen;
+        if screen == Screen::Downloads {
+            self.progress_poll.reset();
+        }
     }
 
     /// Returns the download queue in display order.
@@ -560,6 +601,7 @@ impl ViewModel {
         self.poll_browser_messages();
         self.poll_events();
         self.poll_outcomes();
+        self.poll_progress();
         self.expire_toast();
         self.context.request_repaint_after(POLL_INTERVAL);
     }
@@ -607,11 +649,20 @@ impl ViewModel {
             } else if any.downcast_ref::<DownloadCompleted>().is_some() {
                 self.show_toast("downloads.state.completed", ToastKind::Success);
                 self.refresh_downloads();
-            } else if any.downcast_ref::<DownloadProgress>().is_some()
-                || any.downcast_ref::<QueueChanged>().is_some()
-            {
+            } else if any.downcast_ref::<QueueChanged>().is_some() {
                 self.refresh_downloads();
             }
+        }
+    }
+
+    fn poll_progress(&mut self) {
+        let running = self.screen == Screen::Downloads
+            && self
+                .downloads
+                .iter()
+                .any(|download| download.state == DownloadState::Running);
+        if self.progress_poll.should_refresh(running, Instant::now()) {
+            self.refresh_downloads();
         }
     }
 
@@ -756,6 +807,26 @@ mod tests {
         let error = CommandError::rejected("errors.browser.invalid_url", "detail");
 
         assert_eq!(command_error_key(&error), "errors.browser.invalid_url");
+    }
+
+    #[test]
+    fn progress_poll_refreshes_once_per_second_while_running() {
+        let start = Instant::now();
+        let mut poll = ProgressPoll::new(PROGRESS_REFRESH_INTERVAL);
+
+        assert!(poll.should_refresh(true, start));
+        assert!(!poll.should_refresh(true, start + Duration::from_millis(999)));
+        assert!(poll.should_refresh(true, start + Duration::from_millis(1000)));
+    }
+
+    #[test]
+    fn progress_poll_stops_when_no_download_is_running() {
+        let start = Instant::now();
+        let mut poll = ProgressPoll::new(PROGRESS_REFRESH_INTERVAL);
+
+        assert!(!poll.should_refresh(false, start));
+        assert!(poll.should_refresh(true, start + Duration::from_millis(1000)));
+        assert!(!poll.should_refresh(false, start + Duration::from_millis(2000)));
     }
 
     #[test]

@@ -15,7 +15,7 @@ use crate::features::downloads::error::DownloadError;
 use crate::features::downloads::events::DownloadProgress;
 use crate::features::downloads::model::segment::{split, Segment};
 use crate::features::downloads::transfer::{
-    segmented, single_stream, SegmentCheckpoint, TransferError,
+    segmented, single_stream, ProgressListener, ProgressUpdate, SegmentCheckpoint, TransferError,
 };
 use crate::ids::DownloadId;
 use crate::ports::fs::StoragePort;
@@ -154,9 +154,23 @@ impl TransferEngine {
         request: &TransferRequest,
         cancel: Arc<AtomicBool>,
     ) -> Result<TransferOutcome, TransferError> {
+        self.transfer_with_progress(request, cancel, None).await
+    }
+
+    /// Transfers the download and reports live progress to the listener.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransferError`] when the transfer fails or is cancelled.
+    pub async fn transfer_with_progress(
+        &self,
+        request: &TransferRequest,
+        cancel: Arc<AtomicBool>,
+        listener: Option<&dyn ProgressListener>,
+    ) -> Result<TransferOutcome, TransferError> {
         let mut attempt = 1;
         loop {
-            match self.attempt(request, &cancel).await {
+            match self.attempt(request, &cancel, listener).await {
                 Ok(outcome) => return Ok(outcome),
                 Err(error) => {
                     if !error.retryable()
@@ -178,6 +192,7 @@ impl TransferEngine {
         &self,
         request: &TransferRequest,
         cancel: &Arc<AtomicBool>,
+        listener: Option<&dyn ProgressListener>,
     ) -> Result<TransferOutcome, TransferError> {
         let segments = if request.saved_segments.is_empty() {
             split(request.total, request.segment_count)
@@ -188,16 +203,18 @@ impl TransferEngine {
             request.supports_ranges && request.total.is_some() && segments.len() > 1;
         if segmented_mode {
             return self
-                .attempt_segmented(request, segments, Arc::clone(cancel))
+                .attempt_segmented(request, segments, Arc::clone(cancel), listener)
                 .await;
         }
-        self.attempt_single(request, cancel.as_ref()).await
+        self.attempt_single(request, cancel.as_ref(), listener)
+            .await
     }
 
     async fn attempt_single(
         &self,
         request: &TransferRequest,
         cancel: &AtomicBool,
+        listener: Option<&dyn ProgressListener>,
     ) -> Result<TransferOutcome, TransferError> {
         let started_at = self.clock.now();
         let mut downloaded = request.resume_from;
@@ -210,12 +227,12 @@ impl TransferEngine {
             &mut |length| {
                 downloaded = downloaded.saturating_add(length);
                 if coalescer.push(self.clock.now(), ()).is_some() {
-                    self.publish_progress(request, downloaded, started_at);
+                    self.publish_progress(request, downloaded, started_at, listener);
                 }
             },
         )
         .await?;
-        self.publish_progress(request, outcome, started_at);
+        self.publish_progress(request, outcome, started_at, listener);
         Ok(TransferOutcome {
             downloaded: outcome,
             total: request.total,
@@ -227,6 +244,7 @@ impl TransferEngine {
         request: &TransferRequest,
         segments: Vec<Segment>,
         cancel: Arc<AtomicBool>,
+        listener: Option<&dyn ProgressListener>,
     ) -> Result<TransferOutcome, TransferError> {
         let total = request.total.ok_or_else(|| {
             TransferError::Http(crate::ports::net::HttpError::Body(
@@ -255,14 +273,14 @@ impl TransferEngine {
             while let Some(length) = receiver.recv().await {
                 downloaded = downloaded.saturating_add(length);
                 if coalescer.push(self.clock.now(), ()).is_some() {
-                    self.publish_progress(request, downloaded, started_at);
+                    self.publish_progress(request, downloaded, started_at, listener);
                 }
             }
         };
         let (result, ()) = tokio::join!(run, pump);
         let _ = result?;
         self.storage.sync(&request.destination)?;
-        self.publish_progress(request, total, started_at);
+        self.publish_progress(request, total, started_at, listener);
         Ok(TransferOutcome {
             downloaded: total,
             total: Some(total),
@@ -274,10 +292,21 @@ impl TransferEngine {
         request: &TransferRequest,
         downloaded: u64,
         started_at: OffsetDateTime,
+        listener: Option<&dyn ProgressListener>,
     ) {
         let elapsed = self.clock.now() - started_at;
         let seconds = elapsed.whole_seconds().max(1);
         let speed = downloaded / u64::try_from(seconds).unwrap_or(1);
+        let update = ProgressUpdate {
+            id: request.id,
+            downloaded,
+            total: request.total,
+            elapsed,
+            speed,
+        };
+        if let Some(listener) = listener {
+            listener.on_progress(update);
+        }
         self.events.publish(Arc::new(DownloadProgress {
             id: request.id,
             downloaded,

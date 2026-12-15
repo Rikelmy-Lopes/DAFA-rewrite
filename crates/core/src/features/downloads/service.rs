@@ -36,7 +36,8 @@ use crate::features::downloads::ports::{DownloadStatePersistence, FileProbe, Seg
 use crate::features::downloads::scheduler::Scheduler;
 use crate::features::downloads::segment_store::{resume_plan, SegmentLoad};
 use crate::features::downloads::transfer::{
-    SegmentCheckpoint, TransferEngine, TransferError, TransferOutcome, TransferRequest,
+    ProgressListener, ProgressUpdate, SegmentCheckpoint, TransferEngine, TransferError,
+    TransferOutcome, TransferRequest,
 };
 use crate::ids::{DownloadId, IdSource};
 use crate::ports::fs::StoragePort;
@@ -164,6 +165,17 @@ impl SegmentCheckpoint for StoreCheckpoint {
         if let Err(error) = self.segments.save(id, segments) {
             tracing::warn!(%id, %error, "segment checkpoint failed");
         }
+    }
+}
+
+/// Mirrors engine progress into the in-memory queue so queries stay current.
+struct QueueProgress {
+    shared: Arc<Shared>,
+}
+
+impl ProgressListener for QueueProgress {
+    fn on_progress(&self, update: ProgressUpdate) {
+        self.shared.record_progress(update);
     }
 }
 
@@ -531,6 +543,27 @@ impl Shared {
         self.events.publish(event);
     }
 
+    fn record_progress(&self, update: ProgressUpdate) {
+        let Ok(mut queue) = self.queue.lock() else {
+            return;
+        };
+        let Some(download) = queue.get_mut(update.id) else {
+            return;
+        };
+        if download
+            .progress
+            .record(
+                update.downloaded,
+                update.total,
+                update.elapsed,
+                update.speed,
+            )
+            .is_ok()
+        {
+            download.updated_at = self.clock.now();
+        }
+    }
+
     fn publish_queue_changed(&self) {
         let counts = self
             .queue
@@ -729,7 +762,13 @@ async fn run_transfer(shared: Arc<Shared>, id: DownloadId) {
         shared.forget_cancel(id);
         return;
     };
-    let result = shared.engine.transfer(&request, cancel).await;
+    let progress = QueueProgress {
+        shared: Arc::clone(&shared),
+    };
+    let result = shared
+        .engine
+        .transfer_with_progress(&request, cancel, Some(&progress))
+        .await;
     shared.finish(id, result);
 }
 
@@ -1198,6 +1237,40 @@ mod tests {
         assert!(names.contains(&"DownloadStarted".to_owned()));
         assert!(names.contains(&"DownloadCompleted".to_owned()));
         assert!(names.contains(&"QueueChanged".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn running_download_reports_live_progress() {
+        let (signal, mut first_chunk) = mpsc::unbounded_channel();
+        let gate = Arc::new(Semaphore::new(0));
+        let fixture = fixture(
+            MemoryHttp::new(vec![b"hello".to_vec()]).gated(signal, Arc::clone(&gate)),
+            1,
+        );
+        let mut events = fixture.events.subscribe();
+        fixture
+            .service
+            .apply(&enqueue("https://example.test/file.bin"))
+            .await
+            .expect("enqueue");
+        first_chunk.recv().await.expect("first chunk");
+
+        let progress = loop {
+            let event = events.recv().await.expect("event");
+            if let Some(progress) = event
+                .as_any()
+                .downcast_ref::<crate::features::downloads::events::DownloadProgress>(
+            ) {
+                break progress.clone();
+            }
+        };
+        let view = fixture.service.downloads()[0].clone();
+        assert_eq!(progress.downloaded, 5);
+        assert_eq!(view.state, DownloadState::Running);
+        assert_eq!(view.downloaded, 5);
+
+        gate.add_permits(1);
+        fixture.service.wait_for_idle().await;
     }
 
     #[tokio::test]
