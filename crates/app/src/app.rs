@@ -10,8 +10,8 @@ use tokio::runtime::Runtime;
 use crate::compose::Bootstrap;
 use crate::theme::{self, Theme};
 use crate::ui;
-use crate::ui::download_dialog::DownloadLabels;
-use crate::ui::manual_url_dialog::ManualUrlLabels;
+use crate::ui::dialogs::download::DownloadLabels;
+use crate::ui::dialogs::manual_url::ManualUrlLabels;
 use crate::viewmodel::{Screen, ToastKind, ViewModel};
 use crate::webview::BrowserWebView;
 
@@ -121,9 +121,15 @@ impl eframe::App for DafaApp {
             title: self.view_model.t("download.dialog.title"),
             url: self.view_model.t("download.dialog.url"),
             file_name: self.view_model.t("download.dialog.file_name"),
+            extension: self.view_model.t("download.dialog.extension"),
+            size: self.view_model.t("download.dialog.size"),
             location: self.view_model.t("download.dialog.location"),
-            note: self.view_model.t("download.dialog.note"),
-            confirm: self.view_model.t("download.dialog.confirm"),
+            copy: self.view_model.t("download.dialog.copy"),
+            change_folder: self.view_model.t("download.dialog.change_folder"),
+            add: self.view_model.t("download.dialog.add"),
+            start: self.view_model.t("download.dialog.start"),
+            loading: self.view_model.t("download.dialog.loading"),
+            size_unknown: self.view_model.t("download.dialog.size_unknown"),
             cancel: self.view_model.t("dialog.cancel"),
         };
         let manual_labels = ManualUrlLabels {

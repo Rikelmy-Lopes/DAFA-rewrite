@@ -2,10 +2,12 @@
 
 use eframe::egui;
 
+use dafa_core::features::downloads::commands::EnqueueMode;
+
 use crate::app::viewport::dialog_viewport;
 use crate::theme::Theme;
-use crate::ui::download_dialog::{self, DownloadDecision, DownloadLabels};
-use crate::ui::manual_url_dialog::{self, ManualUrlDecision, ManualUrlLabels};
+use crate::ui::dialogs::download::{self, DownloadDecision, DownloadLabels};
+use crate::ui::dialogs::manual_url::{self, ManualUrlDecision, ManualUrlLabels};
 use crate::viewmodel::ViewModel;
 
 /// Shows every open dialog in its own native window, above the webview.
@@ -40,8 +42,7 @@ fn show_manual_dialog(
         |ui, _class| {
             close_requested = ui.input(|input| input.viewport().close_requested());
             egui::Frame::central_panel(ui.style()).show(ui, |ui| {
-                decision =
-                    manual_url_dialog::show(ui, view_model.manual_url_mut(), labels, theme, focus);
+                decision = manual_url::show(ui, view_model.manual_url_mut(), labels, theme, focus);
             });
         },
     );
@@ -60,10 +61,10 @@ fn show_download_dialog(
     theme: &Theme,
     labels: &DownloadLabels,
 ) {
-    let Some(pending) = view_model.pending_download().cloned() else {
+    let Some(mut pending) = view_model.pending_download().cloned() else {
         return;
     };
-    let location = view_model.downloads_dir().display().to_string();
+    let focus = view_model.take_download_focus();
     let mut decision = DownloadDecision::None;
     let mut close_requested = false;
     context.show_viewport_immediate(
@@ -73,20 +74,16 @@ fn show_download_dialog(
         |ui, _class| {
             close_requested = ui.input(|input| input.viewport().close_requested());
             egui::Frame::central_panel(ui.style()).show(ui, |ui| {
-                decision = download_dialog::show(
-                    ui,
-                    &pending.url,
-                    &pending.preview_name,
-                    &location,
-                    labels,
-                    theme,
-                );
+                decision = download::show(ui, &mut pending, labels, theme, focus);
             });
         },
     );
+    view_model.update_pending_download(pending);
 
     match decision {
-        DownloadDecision::Confirm => view_model.confirm_pending_download(),
+        DownloadDecision::Add => view_model.confirm_pending_download(EnqueueMode::Hold),
+        DownloadDecision::Start => view_model.confirm_pending_download(EnqueueMode::Start),
+        DownloadDecision::ChangeFolder => view_model.choose_folder(),
         DownloadDecision::Cancel => view_model.cancel_pending_download(),
         DownloadDecision::None if close_requested => view_model.cancel_pending_download(),
         DownloadDecision::None => {}

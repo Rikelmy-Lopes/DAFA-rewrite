@@ -6,7 +6,7 @@
 //! in a background task.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -19,8 +19,8 @@ use crate::dispatch::{
 };
 use crate::features::downloads::bandwidth::BandwidthGovernor;
 use crate::features::downloads::commands::{
-    CancelDownload, EnqueueDownload, PauseDownload, RemoveDownload, ResumeDownload, RetryDownload,
-    SetDownloadBandwidthLimit,
+    CancelDownload, EnqueueDownload, EnqueueMode, PauseDownload, RemoveDownload, ResumeDownload,
+    RetryDownload, SetDownloadBandwidthLimit,
 };
 use crate::features::downloads::error::DownloadError;
 use crate::features::downloads::events::{
@@ -122,6 +122,15 @@ impl From<&Download> for DownloadView {
             updated_at: download.updated_at,
         }
     }
+}
+
+/// Metadata resolved for a link before it is queued.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadPreview {
+    /// Final filename inside the destination directory.
+    pub filename: String,
+    /// Total size reported by the server.
+    pub total_size: Option<u64>,
 }
 
 /// Outcome of restoring the queue at startup.
@@ -400,53 +409,83 @@ impl DownloadsService {
         }
     }
 
-    async fn enqueue(&self, command: &EnqueueDownload) -> Result<(), CommandError> {
-        let url = Url::parse(command.url.trim()).map_err(|error| {
-            tracing::warn!(
-                error = %format_error_chain(&error),
-                "download was rejected because the link is malformed"
-            );
-            CommandError::rejected("errors.download.invalid_value", error.to_string())
-        })?;
-        if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-            tracing::warn!(
-                url = %redact_url(&url),
-                "download was rejected because the link is not an absolute http or https URL"
-            );
-            return Err(CommandError::rejected(
-                "errors.download.invalid_value",
-                "only absolute http and https links can be downloaded",
-            ));
-        }
+    /// Resolves the filename and size a link would use without queueing it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed [`CommandError`] when the URL is invalid or the server
+    /// metadata cannot be read.
+    pub async fn preview(
+        &self,
+        url: &str,
+        directory: &Path,
+    ) -> Result<DownloadPreview, CommandError> {
+        let url = parse_source(url)?;
         let target = resolve_target(
             self.shared.http.as_ref(),
             &url,
-            &self.shared.directory,
+            directory,
             self.shared.probe.as_ref(),
         )
         .await
         .map_err(|error| {
             tracing::warn!(
                 url = %redact_url(&url),
-                directory = %self.shared.directory.display(),
+                directory = %directory.display(),
+                error = %format_error_chain(&error),
+                "download preview could not be resolved"
+            );
+            CommandError::rejected(error.message_key(), error.to_string())
+        })?;
+        Ok(DownloadPreview {
+            filename: target.filename,
+            total_size: target.total_size,
+        })
+    }
+
+    async fn enqueue(&self, command: &EnqueueDownload) -> Result<(), CommandError> {
+        let url = parse_source(&command.url)?;
+        let directory = command
+            .directory
+            .clone()
+            .unwrap_or_else(|| self.shared.directory.clone());
+        let target = resolve_target(
+            self.shared.http.as_ref(),
+            &url,
+            &directory,
+            self.shared.probe.as_ref(),
+        )
+        .await
+        .map_err(|error| {
+            tracing::warn!(
+                url = %redact_url(&url),
+                directory = %directory.display(),
                 error = %format_error_chain(&error),
                 "download was rejected because its destination could not be resolved"
             );
             CommandError::rejected(error.message_key(), error.to_string())
         })?;
         let id = self.shared.ids.next_id();
-        let destination = self.shared.directory.join(&target.filename);
+        let filename = command.filename.clone().unwrap_or(target.filename);
+        let destination = directory.join(&filename);
         let mut download = Download::new(
             id,
             url,
             destination,
-            target.filename,
+            filename,
             self.shared.segment_count,
             self.shared.clock.now(),
         );
         download.progress = Progress::new(target.total_size);
         if let Err(error) = download.transition_to(DownloadState::Queued, self.shared.clock.now()) {
             return Err(command_error(DownloadError::InvalidTransition(error)));
+        }
+        if command.mode == EnqueueMode::Hold {
+            if let Err(error) =
+                download.transition_to(DownloadState::Paused, self.shared.clock.now())
+            {
+                return Err(command_error(DownloadError::InvalidTransition(error)));
+            }
         }
         if let Ok(mut hints) = self.shared.hints.lock() {
             hints.insert(
@@ -462,6 +501,7 @@ impl DownloadsService {
             url = %redact_url(&download.source_url),
             filename = %download.filename,
             destination = %download.destination.display(),
+            paused = command.mode == EnqueueMode::Hold,
             "download queued"
         );
         {
@@ -473,7 +513,9 @@ impl DownloadsService {
         }
         self.shared.publish(Arc::new(DownloadQueued { id }));
         self.shared.publish_queue_changed();
-        start_ready(&self.shared);
+        if command.mode == EnqueueMode::Start {
+            start_ready(&self.shared);
+        }
         Ok(())
     }
 
@@ -1022,6 +1064,27 @@ fn counts_of(queue: &Queue) -> (usize, usize) {
     )
 }
 
+fn parse_source(raw: &str) -> Result<Url, CommandError> {
+    let url = Url::parse(raw.trim()).map_err(|error| {
+        tracing::warn!(
+            error = %format_error_chain(&error),
+            "download was rejected because the link is malformed"
+        );
+        CommandError::rejected("errors.download.invalid_value", error.to_string())
+    })?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        tracing::warn!(
+            url = %redact_url(&url),
+            "download was rejected because the link is not an absolute http or https URL"
+        );
+        return Err(CommandError::rejected(
+            "errors.download.invalid_value",
+            "only absolute http and https links can be downloaded",
+        ));
+    }
+    Ok(url)
+}
+
 fn transfer_error_key(error: &TransferError) -> &'static str {
     match error {
         TransferError::Storage(_) => "errors.download.storage",
@@ -1365,6 +1428,7 @@ mod tests {
         segments: Arc<MemorySegments>,
         storage: Arc<MemoryStorage>,
         http: Arc<MemoryHttp>,
+        probe: Arc<MemoryProbe>,
         events: Arc<EventBus>,
     }
 
@@ -1373,6 +1437,7 @@ mod tests {
         let state = Arc::new(MemoryState::default());
         let segments = Arc::new(MemorySegments::default());
         let storage = Arc::new(MemoryStorage::default());
+        let probe = Arc::new(MemoryProbe::default());
         let events = Arc::new(EventBus::new(256));
         let http_port: Arc<dyn HttpPort> = Arc::clone(&http) as Arc<dyn HttpPort>;
         let service = DownloadsService::new(DownloadsPorts {
@@ -1380,7 +1445,7 @@ mod tests {
             segments: Arc::clone(&segments) as Arc<dyn SegmentPersistence>,
             http: http_port,
             storage: Arc::clone(&storage) as Arc<dyn StoragePort>,
-            probe: Arc::new(MemoryProbe::default()),
+            probe: Arc::clone(&probe) as Arc<dyn FileProbe>,
             ids: Arc::new(SequentialIds::default()),
             clock: Arc::new(FixedClock(
                 OffsetDateTime::from_unix_timestamp(1_000).expect("time"),
@@ -1397,6 +1462,7 @@ mod tests {
             segments,
             storage,
             http,
+            probe,
             events,
         }
     }
@@ -1414,9 +1480,7 @@ mod tests {
     }
 
     fn enqueue(url: &str) -> EnqueueDownload {
-        EnqueueDownload {
-            url: url.to_owned(),
-        }
+        EnqueueDownload::new(url)
     }
 
     #[tokio::test]
@@ -1451,6 +1515,71 @@ mod tests {
         assert!(names.contains(&"DownloadStarted".to_owned()));
         assert!(names.contains(&"DownloadCompleted".to_owned()));
         assert!(names.contains(&"QueueChanged".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn preview_reports_the_resolved_filename_and_size_without_queueing() {
+        let fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 1);
+        fixture
+            .probe
+            .existing
+            .lock()
+            .expect("lock")
+            .insert(PathBuf::from("chosen").join("file.bin"));
+
+        let preview = fixture
+            .service
+            .preview("https://example.test/file.bin", Path::new("chosen"))
+            .await
+            .expect("preview");
+
+        assert_eq!(preview.filename, "file-1.bin");
+        assert_eq!(preview.total_size, Some(5));
+        assert!(fixture.service.downloads().is_empty());
+    }
+
+    #[tokio::test]
+    async fn hold_mode_queues_the_entry_paused_without_starting() {
+        let fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 1);
+        let mut events = fixture.events.subscribe();
+        let mut command = enqueue("https://example.test/file.bin");
+        command.mode = EnqueueMode::Hold;
+
+        fixture.service.apply(&command).await.expect("enqueue");
+        fixture.service.wait_for_idle().await;
+
+        let downloads = fixture.service.downloads();
+        assert_eq!(downloads[0].state, DownloadState::Paused);
+        assert_eq!(fixture.storage.contents(&destination()), None);
+        let names = drain(&mut events);
+        assert!(!names.contains(&"DownloadStarted".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn explicit_directory_and_filename_override_the_resolved_target() {
+        let fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 1);
+        let expected = PathBuf::from("chosen").join("renamed.bin");
+        let mut command = enqueue("https://example.test/file.bin");
+        command.directory = Some(PathBuf::from("chosen"));
+        command.filename = Some("renamed.bin".to_owned());
+
+        fixture.service.apply(&command).await.expect("enqueue");
+        fixture.service.wait_for_idle().await;
+
+        assert_eq!(fixture.service.downloads()[0].destination, expected);
+        assert_eq!(fixture.storage.contents(&expected), Some(b"hello".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn preview_rejects_malformed_links() {
+        let fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 1);
+
+        let result = fixture
+            .service
+            .preview("not a url", Path::new("downloads"))
+            .await;
+
+        assert!(matches!(result, Err(CommandError::Rejected { .. })));
     }
 
     #[tokio::test]

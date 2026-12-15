@@ -19,11 +19,9 @@ use crate::features::downloads::service::DownloadsService;
 impl DownloadSink for DownloadsService {
     fn enqueue<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<(), DownloadError>> {
         Box::pin(async move {
-            self.apply(&EnqueueDownload {
-                url: url.to_owned(),
-            })
-            .await
-            .map_err(|error| DownloadError::InvalidValue(error.to_string()))
+            self.apply(&EnqueueDownload::new(url))
+                .await
+                .map_err(|error| DownloadError::InvalidValue(error.to_string()))
         })
     }
 }

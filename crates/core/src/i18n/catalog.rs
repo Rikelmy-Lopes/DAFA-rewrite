@@ -155,6 +155,29 @@ mod tests {
     }
 
     #[test]
+    fn download_dialog_keys_resolve() {
+        let catalog = Catalog::english().expect("embedded catalog loads");
+
+        for key in [
+            "download.dialog.title",
+            "download.dialog.url",
+            "download.dialog.file_name",
+            "download.dialog.extension",
+            "download.dialog.size",
+            "download.dialog.location",
+            "download.dialog.copy",
+            "download.dialog.change_folder",
+            "download.dialog.add",
+            "download.dialog.start",
+            "download.dialog.loading",
+            "download.dialog.size_unknown",
+            "download.dialog.added",
+        ] {
+            assert!(catalog.t(key).is_ok(), "missing key: {key}");
+        }
+    }
+
+    #[test]
     fn malformed_catalog_returns_a_typed_error() {
         let result = Catalog::from_json("not json");
 

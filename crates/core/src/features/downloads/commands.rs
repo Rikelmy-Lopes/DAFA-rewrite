@@ -1,20 +1,48 @@
 //! Commands owned by the downloads feature.
 
 use std::any::Any;
+use std::path::PathBuf;
 
 use crate::dispatch::{Command, CommandId};
 use crate::ids::DownloadId;
+
+/// What the queue does with a newly added download.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EnqueueMode {
+    /// Keep the entry paused until the user resumes it.
+    Hold,
+    /// Let the scheduler start it when a concurrency slot is free.
+    #[default]
+    Start,
+}
 
 /// Adds a download to the queue.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnqueueDownload {
     /// Source URL.
     pub url: String,
+    /// Destination directory; the service default applies when absent.
+    pub directory: Option<PathBuf>,
+    /// Final filename; resolved from the response when absent.
+    pub filename: Option<String>,
+    /// Whether the scheduler may start the transfer.
+    pub mode: EnqueueMode,
 }
 
 impl EnqueueDownload {
     /// Stable command identifier.
     pub const ID: CommandId = CommandId::new("downloads.enqueue");
+
+    /// Builds a command that resolves its destination and starts normally.
+    #[must_use]
+    pub fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            directory: None,
+            filename: None,
+            mode: EnqueueMode::Start,
+        }
+    }
 }
 
 impl Command for EnqueueDownload {

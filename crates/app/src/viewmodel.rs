@@ -1,20 +1,20 @@
 //! Screen state, command dispatch and event polling for the interface.
 
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dafa_core::dispatch::{Command, CommandError, CommandId, Dispatcher, EventSubscription};
-use dafa_core::features::browser::commands::CaptureLink;
 use dafa_core::features::downloads::commands::{
-    CancelDownload, PauseDownload, RemoveDownload, ResumeDownload, RetryDownload,
+    CancelDownload, EnqueueDownload, EnqueueMode, PauseDownload, RemoveDownload, ResumeDownload,
+    RetryDownload,
 };
 use dafa_core::features::downloads::events::{DownloadCompleted, DownloadFailed, QueueChanged};
 use dafa_core::features::downloads::model::filename::{filename_from_url, FALLBACK_FILENAME};
 use dafa_core::features::downloads::model::state::DownloadState;
-use dafa_core::features::downloads::service::{DownloadView, DownloadsService};
+use dafa_core::features::downloads::service::{DownloadPreview, DownloadView, DownloadsService};
 use dafa_core::features::settings::commands::{
     SetLogLevel, SetMaxConcurrentDownloads, SetMaxDownloadSpeed, SetSegmentCount, SetTheme,
     SetWebviewEnabled,
@@ -133,10 +133,72 @@ pub enum ToastKind {
 pub struct PendingDownload {
     /// Source URL.
     pub url: String,
-    /// Page title supplied by the webview, when available.
-    pub title: Option<String>,
-    /// Filename the URL suggests, shown before the source is inspected.
-    pub preview_name: String,
+    /// Destination directory chosen by the user.
+    pub directory: PathBuf,
+    /// Editable file name without the extension.
+    pub file_name: String,
+    /// Editable extension without the leading dot.
+    pub extension: String,
+    /// Total size reported by the server.
+    pub size_bytes: Option<u64>,
+    resolving: bool,
+    focus: bool,
+    /// Identifies the preview request that owns the current state.
+    token: u64,
+}
+
+impl PendingDownload {
+    fn from_url(url: String, directory: PathBuf, token: u64) -> Self {
+        let (file_name, extension) = split_extension(&preview_name(&url));
+        Self {
+            url,
+            directory,
+            file_name,
+            extension,
+            size_bytes: None,
+            resolving: true,
+            focus: true,
+            token,
+        }
+    }
+
+    /// Returns whether the source metadata is still being resolved.
+    #[must_use]
+    pub fn is_resolving(&self) -> bool {
+        self.resolving
+    }
+
+    /// Replaces the editable file name.
+    pub fn set_file_name(&mut self, name: &str) {
+        self.file_name = name.to_owned();
+    }
+
+    /// Replaces the editable extension, dropping any leading dot.
+    pub fn set_extension(&mut self, extension: &str) {
+        self.extension = extension.trim().trim_start_matches('.').to_owned();
+    }
+
+    /// Returns the full filename the download would use.
+    #[must_use]
+    pub fn filename(&self) -> String {
+        if self.extension.is_empty() {
+            self.file_name.clone()
+        } else {
+            format!("{}.{}", self.file_name, self.extension)
+        }
+    }
+
+    fn apply_preview(&mut self, preview: &DownloadPreview) {
+        let (file_name, extension) = split_extension(&preview.filename);
+        self.file_name = file_name;
+        self.extension = extension;
+        self.size_bytes = preview.total_size;
+        self.resolving = false;
+    }
+
+    fn fail_preview(&mut self) {
+        self.resolving = false;
+    }
 }
 
 /// One action available on a download row.
@@ -180,6 +242,13 @@ impl DownloadAction {
             | Self::OpenFolder(_) => None,
         }
     }
+}
+
+/// Result of one background preview request.
+#[derive(Debug)]
+struct PreviewOutcome {
+    token: u64,
+    result: Result<DownloadPreview, CommandError>,
 }
 
 /// Manual URL dialog state.
@@ -250,6 +319,12 @@ pub struct ViewModel {
     browser_messages: Receiver<BrowserMessage>,
     browser_sender: Sender<BrowserMessage>,
     pending: VecDeque<PendingDownload>,
+    preview_sender: Sender<PreviewOutcome>,
+    preview_outcomes: Receiver<PreviewOutcome>,
+    preview_tokens: u64,
+    folder_sender: Sender<(u64, Option<PathBuf>)>,
+    folder_choices: Receiver<(u64, Option<PathBuf>)>,
+    folder_picker_open: bool,
     manual_url: ManualUrl,
     menu: Option<DownloadId>,
     confirmation: Option<DownloadAction>,
@@ -267,6 +342,8 @@ impl ViewModel {
         downloads.reverse();
         let (outcome_sender, outcomes) = mpsc::channel();
         let (browser_sender, browser_messages) = mpsc::channel();
+        let (preview_sender, preview_outcomes) = mpsc::channel();
+        let (folder_sender, folder_choices) = mpsc::channel();
         let (command_sender, mut command_receiver) =
             tokio::sync::mpsc::unbounded_channel::<(Box<dyn Command>, Option<&'static str>)>();
         let worker_dispatcher = deps.dispatcher.clone();
@@ -303,6 +380,12 @@ impl ViewModel {
             browser_messages,
             browser_sender,
             pending: VecDeque::new(),
+            preview_sender,
+            preview_outcomes,
+            preview_tokens: 0,
+            folder_sender,
+            folder_choices,
+            folder_picker_open: false,
             manual_url: ManualUrl::default(),
             menu: None,
             confirmation: None,
@@ -490,7 +573,7 @@ impl ViewModel {
             return;
         }
         self.manual_url.open = false;
-        self.push_pending(url, None);
+        self.push_pending(url);
     }
 
     /// Closes the manual URL dialog without queueing.
@@ -504,23 +587,74 @@ impl ViewModel {
         self.pending.front()
     }
 
-    /// Queues the pending link through the browser feature.
-    pub fn confirm_pending_download(&mut self) {
-        let Some(pending) = self.pending.pop_front() else {
+    /// Queues the pending link with the chosen destination.
+    pub fn confirm_pending_download(&mut self, mode: EnqueueMode) {
+        let Some(pending) = self.pending.front() else {
             return;
         };
-        self.dispatch(
-            Box::new(CaptureLink {
-                url: pending.url,
-                title: pending.title,
-            }),
-            Some("browser.capture.success"),
-        );
+        if pending.is_resolving() {
+            return;
+        }
+        let filename = pending.filename();
+        if filename.trim().is_empty() {
+            return;
+        }
+        let command = EnqueueDownload {
+            url: pending.url.clone(),
+            directory: Some(pending.directory.clone()),
+            filename: Some(filename),
+            mode,
+        };
+        self.pending.pop_front();
+        let success_key = match mode {
+            EnqueueMode::Hold => "download.dialog.added",
+            EnqueueMode::Start => "browser.capture.success",
+        };
+        self.dispatch(Box::new(command), Some(success_key));
     }
 
     /// Discards the pending link.
     pub fn cancel_pending_download(&mut self) {
         self.pending.pop_front();
+    }
+
+    /// Returns and clears the one-shot focus request for the file name.
+    pub fn take_download_focus(&mut self) -> bool {
+        match self.pending.front_mut() {
+            Some(pending) if !pending.is_resolving() => std::mem::take(&mut pending.focus),
+            _ => false,
+        }
+    }
+
+    /// Writes dialog edits back to the pending download.
+    pub fn update_pending_download(&mut self, pending: PendingDownload) {
+        if let Some(current) = self.pending.front_mut() {
+            if current.token == pending.token {
+                *current = pending;
+            }
+        }
+    }
+
+    /// Opens the native folder picker for the pending destination.
+    pub fn choose_folder(&mut self) {
+        if self.folder_picker_open {
+            return;
+        }
+        let Some(pending) = self.pending.front() else {
+            return;
+        };
+        let start = pending.directory.clone();
+        let token = pending.token;
+        let sender = self.folder_sender.clone();
+        self.folder_picker_open = true;
+        self.runtime.spawn(async move {
+            let choice = rfd::AsyncFileDialog::new()
+                .set_directory(start)
+                .pick_folder()
+                .await
+                .map(|handle| handle.path().to_path_buf());
+            let _ = sender.send((token, choice));
+        });
     }
 
     /// Returns the address field mutably.
@@ -587,7 +721,7 @@ impl ViewModel {
         if url.is_empty() {
             return;
         }
-        self.push_pending(url, None);
+        self.push_pending(url);
     }
 
     /// Returns and clears pending webview commands.
@@ -611,6 +745,8 @@ impl ViewModel {
         self.poll_browser_messages();
         self.poll_events();
         self.poll_outcomes();
+        self.poll_previews();
+        self.poll_folder_choices();
         self.poll_progress();
         self.expire_toast();
         self.context.request_repaint_after(POLL_INTERVAL);
@@ -626,12 +762,6 @@ impl ViewModel {
         self.downloads_service.flush()
     }
 
-    /// Returns the directory that receives finished files.
-    #[must_use]
-    pub fn downloads_dir(&self) -> &Path {
-        &self.downloads_dir
-    }
-
     fn poll_browser_messages(&mut self) {
         while let Ok(message) = self.browser_messages.try_recv() {
             match message {
@@ -641,7 +771,7 @@ impl ViewModel {
                     self.browser.input.clone_from(&url);
                     self.browser.current_url = url;
                 }
-                BrowserMessage::DownloadRequested(url) => self.push_pending(url, None),
+                BrowserMessage::DownloadRequested(url) => self.push_pending(url),
             }
         }
     }
@@ -697,6 +827,63 @@ impl ViewModel {
         }
     }
 
+    fn poll_previews(&mut self) {
+        let mut failures: Vec<String> = Vec::new();
+        while let Ok(outcome) = self.preview_outcomes.try_recv() {
+            let Some(pending) = self
+                .pending
+                .iter_mut()
+                .find(|pending| pending.token == outcome.token)
+            else {
+                continue;
+            };
+            match outcome.result {
+                Ok(preview) => pending.apply_preview(&preview),
+                Err(error) => {
+                    tracing::warn!(
+                        error = %format_error_chain(&error),
+                        "download preview failed"
+                    );
+                    failures.push(command_error_key(&error).to_owned());
+                    pending.fail_preview();
+                }
+            }
+        }
+        for key in failures {
+            self.show_toast(&key, ToastKind::Error);
+        }
+    }
+
+    fn poll_folder_choices(&mut self) {
+        while let Ok((token, choice)) = self.folder_choices.try_recv() {
+            self.folder_picker_open = false;
+            let Some(directory) = choice else {
+                continue;
+            };
+            let belongs_to_pending = self
+                .pending
+                .front()
+                .is_some_and(|pending| pending.token == token);
+            if !belongs_to_pending {
+                continue;
+            }
+            let unchanged = match self.pending.front() {
+                Some(pending) => pending.directory == directory,
+                None => true,
+            };
+            if unchanged {
+                continue;
+            }
+            let token = self.next_preview_token();
+            if let Some(pending) = self.pending.front_mut() {
+                pending.directory = directory;
+                pending.resolving = true;
+                pending.token = token;
+            }
+            self.request_preview(token);
+        }
+    }
+
     fn apply_snapshot(&mut self, snapshot: SettingsSnapshot) {
         self.current_config = snapshot.clone();
         self.draft_config = snapshot;
@@ -747,15 +934,35 @@ impl ViewModel {
         }
     }
 
-    fn push_pending(&mut self, url: String, title: Option<String>) {
+    fn push_pending(&mut self, url: String) {
         if self.pending.iter().any(|pending| pending.url == url) {
             return;
         }
-        let preview_name = preview_name(&url);
-        self.pending.push_back(PendingDownload {
+        let token = self.next_preview_token();
+        self.pending.push_back(PendingDownload::from_url(
             url,
-            title,
-            preview_name,
+            self.downloads_dir.clone(),
+            token,
+        ));
+        self.request_preview(token);
+    }
+
+    fn next_preview_token(&mut self) -> u64 {
+        self.preview_tokens = self.preview_tokens.wrapping_add(1);
+        self.preview_tokens
+    }
+
+    fn request_preview(&self, token: u64) {
+        let Some(pending) = self.pending.iter().find(|pending| pending.token == token) else {
+            return;
+        };
+        let url = pending.url.clone();
+        let directory = pending.directory.clone();
+        let service = Arc::clone(&self.downloads_service);
+        let sender = self.preview_sender.clone();
+        self.runtime.spawn(async move {
+            let result = service.preview(&url, &directory).await;
+            let _ = sender.send(PreviewOutcome { token, result });
         });
     }
 
@@ -786,6 +993,16 @@ fn preview_name(url: &str) -> String {
         .unwrap_or_else(|| FALLBACK_FILENAME.to_owned())
 }
 
+/// Splits a filename into its stem and extension.
+fn split_extension(name: &str) -> (String, String) {
+    match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() && !extension.is_empty() => {
+            (stem.to_owned(), extension.to_owned())
+        }
+        _ => (name.to_owned(), String::new()),
+    }
+}
+
 /// Maps a command failure to its catalog key.
 fn command_error_key(error: &CommandError) -> &str {
     match error {
@@ -813,6 +1030,62 @@ mod tests {
     fn preview_falls_back_when_the_url_has_no_file_name() {
         assert_eq!(preview_name("not a url"), FALLBACK_FILENAME);
         assert_eq!(preview_name("https://example.test/"), FALLBACK_FILENAME);
+    }
+
+    #[test]
+    fn extension_is_split_from_the_stem() {
+        assert_eq!(
+            split_extension("archive.rar"),
+            ("archive".to_owned(), "rar".to_owned())
+        );
+        assert_eq!(
+            split_extension("archive.tar.gz"),
+            ("archive.tar".to_owned(), "gz".to_owned())
+        );
+    }
+
+    #[test]
+    fn names_without_an_extension_stay_whole() {
+        assert_eq!(
+            split_extension("archive"),
+            ("archive".to_owned(), String::new())
+        );
+        assert_eq!(
+            split_extension(".hidden"),
+            (".hidden".to_owned(), String::new())
+        );
+        assert_eq!(
+            split_extension("archive."),
+            ("archive.".to_owned(), String::new())
+        );
+    }
+
+    #[test]
+    fn edited_name_and_extension_form_the_filename() {
+        let mut pending = PendingDownload::from_url(
+            "https://example.test/file.bin".to_owned(),
+            PathBuf::from("downloads"),
+            1,
+        );
+
+        pending.set_file_name("renamed");
+        pending.set_extension(".rar");
+
+        assert_eq!(pending.filename(), "renamed.rar");
+    }
+
+    #[test]
+    fn empty_extension_leaves_the_name_unchanged() {
+        let mut pending = PendingDownload::from_url(
+            "https://example.test/file".to_owned(),
+            PathBuf::from("downloads"),
+            1,
+        );
+
+        pending.set_file_name("renamed");
+        pending.set_extension("");
+
+        assert_eq!(pending.filename(), "renamed");
     }
 
     #[test]

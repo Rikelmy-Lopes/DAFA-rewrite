@@ -20,16 +20,24 @@ pub fn format_size(bytes: u64) -> String {
         value /= UNIT_STEP;
         unit += 1;
     }
-    let mut rounded = (value * 10.0).round() / 10.0;
+    let mut rounded = round_hundredths(value);
     if rounded >= UNIT_STEP && unit < UNITS.len() - 1 {
-        rounded /= UNIT_STEP;
+        rounded = round_hundredths(rounded / UNIT_STEP);
         unit += 1;
     }
-    if (rounded - rounded.round()).abs() < 0.05 {
-        format!("{:.0} {}", rounded, UNITS[unit])
-    } else {
-        format!("{:.1} {}", rounded, UNITS[unit])
-    }
+    format!("{} {}", trim_decimals(rounded), UNITS[unit])
+}
+
+/// Rounds a value to two decimal places.
+fn round_hundredths(value: f64) -> f64 {
+    (value * 100.0).round() / 100.0
+}
+
+/// Renders a value with at most two decimals and no trailing zeros.
+fn trim_decimals(value: f64) -> String {
+    let text = format!("{value:.2}");
+    let text = text.trim_end_matches('0');
+    text.trim_end_matches('.').to_owned()
 }
 
 /// Formats a transfer rate, or a placeholder when no data flows.
@@ -92,20 +100,31 @@ mod tests {
     }
 
     #[test]
-    fn sizes_use_binary_units_with_one_decimal() {
-        assert_eq!(format_size(1_500), "1.5 KB");
-        assert_eq!(format_size(12_000_000), "11.4 MB");
+    fn sizes_use_binary_units_with_two_decimals() {
+        assert_eq!(format_size(1_500), "1.46 KB");
+        assert_eq!(format_size(12_000_000), "11.44 MB");
+    }
+
+    #[test]
+    fn large_sizes_keep_two_decimals() {
+        assert_eq!(format_size(5_790_000_000), "5.39 GB");
+    }
+
+    #[test]
+    fn whole_sizes_drop_the_decimal_part() {
+        assert_eq!(format_size(1_048_576), "1 MB");
+        assert_eq!(format_size(2_048), "2 KB");
     }
 
     #[test]
     fn rounding_at_the_unit_boundary_promotes_the_value() {
-        assert_eq!(format_size(1_048_525), "1 MB");
+        assert_eq!(format_size(1_048_575), "1 MB");
     }
 
     #[test]
     fn speed_appends_per_second_or_shows_placeholder() {
         assert_eq!(format_speed(0), "--");
-        assert_eq!(format_speed(1_500), "1.5 KB/s");
+        assert_eq!(format_speed(1_500), "1.46 KB/s");
     }
 
     #[test]

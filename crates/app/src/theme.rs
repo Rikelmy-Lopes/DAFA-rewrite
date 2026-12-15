@@ -67,6 +67,10 @@ pub struct Columns {
 pub struct Dialogs {
     pub manual_url: Vec2,
     pub download: Vec2,
+    /// Width of the file-extension field.
+    pub download_extension_width: f32,
+    /// Smallest width of the file-name field.
+    pub download_name_min_width: f32,
 }
 
 /// Geometry of the custom-painted toolbar glyphs.
@@ -161,7 +165,9 @@ impl Theme {
                 },
                 dialogs: Dialogs {
                     manual_url: Vec2::new(520.0, 220.0),
-                    download: Vec2::new(560.0, 320.0),
+                    download: Vec2::new(560.0, 340.0),
+                    download_extension_width: 88.0,
+                    download_name_min_width: 160.0,
                 },
                 glyphs: Glyphs {
                     reach: spacing.sm,

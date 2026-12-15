@@ -62,7 +62,7 @@ The Settings screen holds user preferences. Its only primary action is save.
 
 - **Any URL loads.** The embedded webview navigates to any URL the user enters. No allowlist blocks navigation.
 - **One link at a time.** The browser captures the current page URL, or a URL started as a download by the page, and shows a confirmation dialog before anything is queued. Page scanning is out of scope for now.
-- **Confirmation shows the source.** The dialog shows the captured URL, the filename the URL suggests and the destination folder. The final filename is resolved by core when the download is queued.
+- **Confirmation shows resolved details.** The dialog shows the captured URL with a copy action, the resolved filename split from its extension, the file size, and the destination folder. Core resolves the filename and size from a `HEAD` request before the dialog opens, so the automatic numeric suffix is visible. The folder is read-only and changes only through the folder picker. Add keeps the entry paused; Start queues it and lets the scheduler start it when a concurrency slot is free.
 
 ## Visual language
 
