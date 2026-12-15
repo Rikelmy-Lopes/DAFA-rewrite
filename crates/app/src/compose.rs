@@ -22,7 +22,9 @@ use dafa_core::features::downloads::state_store::DownloadStateStore;
 use dafa_core::features::settings::config_store::JsonConfigStore;
 use dafa_core::features::settings::logging::{start, LoggingController, LoggingError};
 use dafa_core::features::settings::model::ConfigError;
-use dafa_core::features::settings::ports::{ConcurrencyLimitSink, ConfigStore, SpeedLimitSink};
+use dafa_core::features::settings::ports::{
+    ConcurrencyLimitSink, ConfigStore, SegmentCountSink, SpeedLimitSink,
+};
 use dafa_core::features::settings::service::{
     register_handlers as register_settings_handlers, SettingsService,
 };
@@ -109,6 +111,18 @@ impl ConcurrencyLimitSink for ConcurrencyLimitAdapter {
     }
 }
 
+/// Bridges the settings segment count to the downloads service.
+#[derive(Debug, Clone)]
+struct SegmentCountAdapter {
+    downloads: Arc<DownloadsService>,
+}
+
+impl SegmentCountSink for SegmentCountAdapter {
+    fn set_limit(&self, segment_count: u32) {
+        self.downloads.set_segment_count(segment_count);
+    }
+}
+
 impl FileProbe for StdProbe {
     fn exists(&self, path: &Path) -> Result<bool, StorageError> {
         match std::fs::metadata(path) {
@@ -177,6 +191,9 @@ pub fn bootstrap() -> Result<Bootstrap, ComposeError> {
             bandwidth: Arc::clone(&bandwidth),
         }),
         Arc::new(ConcurrencyLimitAdapter {
+            downloads: Arc::clone(&downloads),
+        }),
+        Arc::new(SegmentCountAdapter {
             downloads: Arc::clone(&downloads),
         }),
         Arc::clone(&events),

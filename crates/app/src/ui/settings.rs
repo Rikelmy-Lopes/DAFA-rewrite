@@ -132,7 +132,7 @@ pub fn show(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) {
     });
 
     ui.add_space(theme.spacing.md);
-    ui.label(RichText::new(view_model.t("settings.restart_hint")).color(theme.palette.muted));
+    ui.label(RichText::new(view_model.t("settings.runtime_hint")).color(theme.palette.muted));
 }
 
 fn log_level_label<'a>(level: LogLevel, options: &[(LogLevel, &'a String); 5]) -> &'a str {

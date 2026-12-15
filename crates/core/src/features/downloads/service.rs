@@ -176,7 +176,7 @@ struct Shared {
     clock: Arc<dyn Clock>,
     events: Arc<EventBus>,
     directory: PathBuf,
-    segment_count: u32,
+    segment_count: AtomicU32,
     bandwidth: Arc<BandwidthGovernor>,
     cancels: Mutex<HashMap<DownloadId, Arc<AtomicBool>>>,
     hints: Mutex<HashMap<DownloadId, TransferHint>>,
@@ -252,7 +252,7 @@ impl DownloadsService {
             clock: ports.clock,
             events: ports.events,
             directory: ports.directory,
-            segment_count: ports.segment_count.max(1),
+            segment_count: AtomicU32::new(ports.segment_count.max(1)),
             bandwidth: ports.bandwidth,
             cancels: Mutex::new(HashMap::new()),
             hints: Mutex::new(HashMap::new()),
@@ -308,6 +308,17 @@ impl DownloadsService {
         self.shared.max_concurrent.store(limit, Ordering::Relaxed);
         tracing::info!(limit, "maximum concurrent downloads changed at runtime");
         start_ready(&self.shared);
+    }
+
+    /// Replaces the segment count for downloads enqueued after this call.
+    /// Existing downloads keep the count assigned when they were enqueued.
+    pub fn set_segment_count(&self, segment_count: u32) {
+        let count = segment_count.max(1);
+        self.shared.segment_count.store(count, Ordering::Relaxed);
+        tracing::info!(
+            segment_count = count,
+            "segment count changed at runtime for new downloads"
+        );
     }
 
     /// Returns every download in queue order.
@@ -492,7 +503,7 @@ impl DownloadsService {
             url,
             destination,
             filename,
-            self.shared.segment_count,
+            self.shared.segment_count.load(Ordering::Relaxed),
             self.shared.clock.now(),
         );
         download.progress = Progress::new(target.total_size);
@@ -2308,6 +2319,66 @@ mod tests {
             "states: {:?}",
             fixture.service.downloads()
         );
+    }
+
+    #[tokio::test]
+    async fn segment_count_change_applies_only_to_new_downloads() {
+        let (signal, mut first_chunk) = mpsc::unbounded_channel();
+        let gate = Arc::new(Semaphore::new(0));
+        let fixture = fixture_with_segment_count(
+            MemoryHttp::new(vec![b"hello".to_vec()]).gated(signal, Arc::clone(&gate)),
+            1,
+            2,
+        );
+        fixture
+            .service
+            .apply(&enqueue("https://example.test/first.bin"))
+            .await
+            .expect("first");
+        first_chunk.recv().await.expect("first chunk");
+        let mut queued = enqueue("https://example.test/second.bin");
+        queued.mode = EnqueueMode::Hold;
+        fixture.service.apply(&queued).await.expect("second");
+
+        fixture.service.set_segment_count(5);
+        fixture
+            .service
+            .apply(&enqueue("https://example.test/third.bin"))
+            .await
+            .expect("third");
+        fixture
+            .service
+            .apply(&enqueue("https://example.test/fourth.bin"))
+            .await
+            .expect("fourth");
+
+        let downloads = fixture.service.downloads();
+        assert_eq!(
+            downloads.iter().map(|view| view.state).collect::<Vec<_>>(),
+            vec![
+                DownloadState::Running,
+                DownloadState::Paused,
+                DownloadState::Queued,
+                DownloadState::Queued
+            ]
+        );
+        for (index, view) in downloads.iter().enumerate() {
+            let expected = if index < 2 { 2 } else { 5 };
+            let stored = fixture
+                .state
+                .queue
+                .lock()
+                .expect("lock")
+                .as_ref()
+                .expect("queue")
+                .get(view.id)
+                .expect("download")
+                .segment_count;
+            assert_eq!(stored, expected, "download {}", view.filename);
+        }
+
+        gate.add_permits(4);
+        fixture.service.wait_for_idle().await;
     }
 
     #[tokio::test]

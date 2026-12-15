@@ -68,3 +68,9 @@ pub trait ConcurrencyLimitSink: Send + Sync {
     /// Replaces the running download limit; values below one are clamped to one.
     fn set_limit(&self, max_concurrent: u32);
 }
+
+/// Applies the segment count to downloads created after the change.
+pub trait SegmentCountSink: Send + Sync {
+    /// Replaces the segment count for new downloads; values below one are clamped to one.
+    fn set_limit(&self, segment_count: u32);
+}

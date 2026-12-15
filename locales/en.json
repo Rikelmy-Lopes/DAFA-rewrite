@@ -93,7 +93,7 @@
   "settings.webview": "Show embedded browser",
   "settings.save": "Save",
   "settings.saved": "Settings saved.",
-  "settings.restart_hint": "Concurrent downloads and segment count apply after a restart. The download speed limit applies immediately.",
+  "settings.runtime_hint": "Changes apply immediately. The segment count applies to new downloads; existing downloads keep their count.",
   "download.dialog.title": "New download",
   "download.dialog.url": "URL",
   "download.dialog.file_name": "File name",

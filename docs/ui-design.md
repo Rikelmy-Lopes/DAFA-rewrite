@@ -55,7 +55,7 @@ The Settings screen holds user preferences. Its only primary action is save.
 
 - **Log level:** choose `error`, `warn`, `info`, `debug` or `trace`. The choice saves to config and applies to the logger immediately.
 - **Theme and browser:** choose the theme and whether the embedded browser is shown.
-- **Concurrency and segments:** edit the running-download limit and the segment count. Both apply after a restart.
+- **Concurrency and segments:** edit the running-download limit and the segment count. The concurrency limit applies immediately. The segment count applies to new downloads; existing downloads keep the count assigned when they were enqueued.
 - **Download speed:** drag the speed range control between `Unlimited` and `100 MB/s`, with fixed steps from `128 KB/s` to `100 MB/s`. The selected value is shown in the control, saves to config and applies to running downloads immediately.
 
 ## Embedded browser

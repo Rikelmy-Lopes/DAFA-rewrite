@@ -12,7 +12,7 @@ use crate::features::settings::commands::{
 use crate::features::settings::events::{ConfigWarning, SettingsChanged};
 use crate::features::settings::model::{Config, ConfigError, SettingsSnapshot};
 use crate::features::settings::ports::{
-    ConcurrencyLimitSink, ConfigLoad, ConfigStore, LogLevelSink, SpeedLimitSink,
+    ConcurrencyLimitSink, ConfigLoad, ConfigStore, LogLevelSink, SegmentCountSink, SpeedLimitSink,
 };
 use crate::logging::format_error_chain;
 
@@ -22,6 +22,7 @@ struct ConfigChanges {
     log_level: bool,
     speed_limit: bool,
     concurrency_limit: bool,
+    segment_count: bool,
 }
 
 /// Result of loading settings for the UI.
@@ -39,6 +40,7 @@ pub struct SettingsService {
     sink: Arc<dyn LogLevelSink>,
     speed: Arc<dyn SpeedLimitSink>,
     concurrency: Arc<dyn ConcurrencyLimitSink>,
+    segments: Arc<dyn SegmentCountSink>,
     events: Arc<EventBus>,
 }
 
@@ -58,6 +60,7 @@ impl SettingsService {
         sink: Arc<dyn LogLevelSink>,
         speed: Arc<dyn SpeedLimitSink>,
         concurrency: Arc<dyn ConcurrencyLimitSink>,
+        segments: Arc<dyn SegmentCountSink>,
         events: Arc<EventBus>,
     ) -> Self {
         Self {
@@ -65,6 +68,7 @@ impl SettingsService {
             sink,
             speed,
             concurrency,
+            segments,
             events,
         }
     }
@@ -128,6 +132,13 @@ impl SettingsService {
             tracing::info!(
                 limit = config.max_concurrent_downloads,
                 "maximum concurrent downloads changed at runtime"
+            );
+        }
+        if changes.segment_count {
+            self.segments.set_limit(config.segment_count);
+            tracing::info!(
+                segment_count = config.segment_count,
+                "segment count changed at runtime for new downloads"
             );
         }
         if changes.log_level {
@@ -201,7 +212,10 @@ fn apply_to_config(
             return Err(rejected("segment_count", "errors.config.invalid_value"));
         }
         config.segment_count = command.value;
-        Ok(ConfigChanges::default())
+        Ok(ConfigChanges {
+            segment_count: true,
+            ..ConfigChanges::default()
+        })
     } else if let Some(command) = any.downcast_ref::<SetWebviewEnabled>() {
         config.webview_enabled = command.value;
         Ok(ConfigChanges::default())
@@ -350,12 +364,24 @@ mod tests {
         }
     }
 
+    #[derive(Debug, Default)]
+    struct RecordingSegments {
+        limits: Mutex<Vec<u32>>,
+    }
+
+    impl SegmentCountSink for RecordingSegments {
+        fn set_limit(&self, segment_count: u32) {
+            self.limits.lock().expect("lock").push(segment_count);
+        }
+    }
+
     type Fixture = (
         Arc<SettingsService>,
         Arc<MemoryStore>,
         Arc<RecordingSink>,
         Arc<RecordingSpeed>,
         Arc<RecordingConcurrency>,
+        Arc<RecordingSegments>,
     );
 
     fn service() -> Fixture {
@@ -363,19 +389,21 @@ mod tests {
         let sink = Arc::new(RecordingSink::default());
         let speed = Arc::new(RecordingSpeed::default());
         let concurrency = Arc::new(RecordingConcurrency::default());
+        let segments = Arc::new(RecordingSegments::default());
         let service = Arc::new(SettingsService::new(
             Arc::clone(&store) as Arc<dyn ConfigStore>,
             Arc::clone(&sink) as Arc<dyn LogLevelSink>,
             Arc::clone(&speed) as Arc<dyn SpeedLimitSink>,
             Arc::clone(&concurrency) as Arc<dyn ConcurrencyLimitSink>,
+            Arc::clone(&segments) as Arc<dyn SegmentCountSink>,
             Arc::new(EventBus::new(16)),
         ));
-        (service, store, sink, speed, concurrency)
+        (service, store, sink, speed, concurrency, segments)
     }
 
     #[tokio::test]
     async fn valid_theme_change_is_persisted_and_emitted() {
-        let (service, store, _sink, _speed, _concurrency) = service();
+        let (service, store, _sink, _speed, _concurrency, _segments) = service();
 
         let events = service
             .apply(&SetTheme { theme: Theme::Dark })
@@ -392,9 +420,10 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_segment_count_is_rejected_without_saving() {
-        let (service, store, _sink, _speed, _concurrency) = service();
+        let (service, store, _sink, _speed, _concurrency, segments) = service();
 
         let result = service.apply(&SetSegmentCount { value: 0 }).await;
+        assert!(segments.limits.lock().expect("lock").is_empty());
 
         assert!(matches!(result, Err(CommandError::Rejected { .. })));
         assert_eq!(*store.saves.lock().expect("lock"), 0);
@@ -402,7 +431,7 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_concurrent_downloads_is_rejected() {
-        let (service, store, _sink, _speed, _concurrency) = service();
+        let (service, store, _sink, _speed, _concurrency, _segments) = service();
 
         let result = service.apply(&SetMaxConcurrentDownloads { value: 0 }).await;
 
@@ -412,7 +441,7 @@ mod tests {
 
     #[tokio::test]
     async fn empty_locale_is_rejected() {
-        let (service, _store, _sink, _speed, _concurrency) = service();
+        let (service, _store, _sink, _speed, _concurrency, _segments) = service();
 
         let result = service
             .apply(&SetLocale {
@@ -425,7 +454,7 @@ mod tests {
 
     #[tokio::test]
     async fn log_level_change_applies_to_the_sink() {
-        let (service, _store, sink, _speed, _concurrency) = service();
+        let (service, _store, sink, _speed, _concurrency, _segments) = service();
 
         service
             .apply(&SetLogLevel {
@@ -439,7 +468,7 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_command_returns_unknown_error() {
-        let (service, _store, _sink, _speed, _concurrency) = service();
+        let (service, _store, _sink, _speed, _concurrency, _segments) = service();
 
         let result = service.apply(&Unknown).await;
 
@@ -448,7 +477,7 @@ mod tests {
 
     #[tokio::test]
     async fn speed_limit_change_is_persisted_and_applied_immediately() {
-        let (service, store, _sink, speed, _concurrency) = service();
+        let (service, store, _sink, speed, _concurrency, _segments) = service();
 
         service
             .apply(&SetMaxDownloadSpeed { value: 1_048_576 })
@@ -469,7 +498,7 @@ mod tests {
 
     #[tokio::test]
     async fn unlimited_speed_limit_is_applied_as_zero() {
-        let (service, _store, _sink, speed, _concurrency) = service();
+        let (service, _store, _sink, speed, _concurrency, _segments) = service();
 
         service
             .apply(&SetMaxDownloadSpeed { value: 0 })
@@ -481,7 +510,7 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_limit_change_is_persisted_and_applied_immediately() {
-        let (service, store, _sink, _speed, concurrency) = service();
+        let (service, store, _sink, _speed, concurrency, _segments) = service();
 
         service
             .apply(&SetMaxConcurrentDownloads { value: 3 })
@@ -501,6 +530,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn segment_count_change_is_persisted_and_applied_immediately() {
+        let (service, store, _sink, _speed, _concurrency, segments) = service();
+
+        service
+            .apply(&SetSegmentCount { value: 6 })
+            .await
+            .expect("apply succeeds");
+
+        assert_eq!(
+            store
+                .config
+                .lock()
+                .expect("lock")
+                .as_ref()
+                .map(|config| config.segment_count),
+            Some(6)
+        );
+        assert_eq!(*segments.limits.lock().expect("lock"), vec![6]);
+    }
+
+    #[tokio::test]
     async fn load_publishes_config_warnings() {
         let warnings = EventBus::new(8);
         let mut subscription = warnings.subscribe();
@@ -511,6 +561,7 @@ mod tests {
             Arc::new(RecordingSink::default()),
             Arc::new(RecordingSpeed::default()),
             Arc::new(RecordingConcurrency::default()),
+            Arc::new(RecordingSegments::default()),
             Arc::new(warnings),
         );
 
