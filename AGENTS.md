@@ -104,3 +104,10 @@ These are selected dependency-rule ideas from Clean Architecture. The project do
 - Do not put business rules in widgets or in `main.rs`.
 - Do not introduce global mutable state or `lazy_static` singletons.
 - Do not mix formatting changes with behavioural changes.
+
+## Token & Context Rules
+- Never read entire files by default; inspect targeted line ranges (`offset`/`limit`) or search with `grep`/`glob` first.
+- Ignore build artifacts, lockfiles, dependencies, and generated assets (`target/`, `dist/`, `.git/`, `Cargo.lock`).
+- Do not read or explore unrelated modules unless explicitly required for the current task.
+- Keep shell command outputs concise; pipe or filter verbose logs (`head`, `tail`, `grep`) instead of dumping full output.
+- Do not summarize large files in responses unless asked; apply changes directly or report only the relevant lines.
