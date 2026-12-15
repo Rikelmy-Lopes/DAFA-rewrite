@@ -12,6 +12,7 @@ use crate::features::settings::commands::{
 use crate::features::settings::events::{ConfigWarning, SettingsChanged};
 use crate::features::settings::model::{Config, ConfigError, SettingsSnapshot};
 use crate::features::settings::ports::{ConfigLoad, ConfigStore, LogLevelSink};
+use crate::logging::format_error_chain;
 
 /// Result of loading settings for the UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,9 +101,18 @@ impl SettingsService {
             .await
             .map_err(config_write_error)?;
         if log_level_changed {
-            self.sink
-                .set_level(config.log_level)
-                .map_err(|detail| CommandError::handler("errors.logging.init", detail))?;
+            self.sink.set_level(config.log_level).map_err(|detail| {
+                tracing::error!(
+                    level = config.log_level.as_str(),
+                    error = %detail,
+                    "log level could not be applied"
+                );
+                CommandError::handler("errors.logging.init", detail)
+            })?;
+            tracing::info!(
+                level = config.log_level.as_str(),
+                "log level changed at runtime"
+            );
         }
         events.push(Arc::new(SettingsChanged {
             snapshot: config.snapshot(),
@@ -115,13 +125,13 @@ impl SettingsService {
 async fn load_config(store: Arc<dyn ConfigStore>) -> Result<ConfigLoad, ConfigError> {
     tokio::task::spawn_blocking(move || store.load())
         .await
-        .map_err(|error| ConfigError::Read(error.to_string()))?
+        .map_err(|error| ConfigError::Read(format_error_chain(&error)))?
 }
 
 async fn save_config(store: Arc<dyn ConfigStore>, config: Config) -> Result<(), ConfigError> {
     tokio::task::spawn_blocking(move || store.save(&config))
         .await
-        .map_err(|error| ConfigError::Write(error.to_string()))?
+        .map_err(|error| ConfigError::Write(format_error_chain(&error)))?
 }
 
 fn apply_to_config(config: &mut Config, command: &dyn Command) -> Result<bool, CommandError> {

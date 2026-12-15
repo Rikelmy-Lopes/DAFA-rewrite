@@ -5,6 +5,7 @@ use reqwest::header::{ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTEN
 use reqwest::StatusCode;
 use url::Url;
 
+use crate::logging::{format_error_chain, redact_url};
 use crate::ports::net::{
     ByteRange, HeadResponse, HttpError, HttpFuture, HttpPort, HttpResponse, ResponseBody,
 };
@@ -24,7 +25,7 @@ impl ReqwestHttp {
     pub fn new() -> Result<Self, HttpError> {
         let client = reqwest::Client::builder()
             .build()
-            .map_err(|error| HttpError::Transport(error.to_string()))?;
+            .map_err(|error| HttpError::Transport(format_error_chain(&error)))?;
         Ok(Self { client })
     }
 }
@@ -37,7 +38,13 @@ impl HttpPort for ReqwestHttp {
                 .head(url.as_str())
                 .send()
                 .await
-                .map_err(|error| HttpError::Transport(error.to_string()))?;
+                .map_err(|error| {
+                    HttpError::Transport(format!(
+                        "HEAD {}: {}",
+                        redact_url(url),
+                        format_error_chain(&error)
+                    ))
+                })?;
             let status = response.status();
             if !status.is_success() {
                 return Err(HttpError::Status(status.as_u16()));
@@ -75,10 +82,13 @@ impl HttpPort for ReqwestHttp {
                     format!("bytes={}-{}", range.start, range.end.saturating_sub(1)),
                 );
             }
-            let response = request
-                .send()
-                .await
-                .map_err(|error| HttpError::Transport(error.to_string()))?;
+            let response = request.send().await.map_err(|error| {
+                HttpError::Transport(format!(
+                    "GET {}: {}",
+                    redact_url(url),
+                    format_error_chain(&error)
+                ))
+            })?;
             let status = response.status().as_u16();
             let total_size = response
                 .headers()
@@ -109,10 +119,10 @@ impl std::fmt::Debug for ReqwestBody {
 impl ResponseBody for ReqwestBody {
     fn next_chunk(&mut self) -> HttpFuture<'_, Result<Option<Bytes>, HttpError>> {
         Box::pin(async move {
-            self.response
-                .chunk()
-                .await
-                .map_err(|error| HttpError::Body(error.to_string()))
+            let endpoint = redact_url(self.response.url());
+            self.response.chunk().await.map_err(|error| {
+                HttpError::Body(format!("{endpoint}: {}", format_error_chain(&error)))
+            })
         })
     }
 }

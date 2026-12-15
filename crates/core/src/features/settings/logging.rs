@@ -1,11 +1,13 @@
 //! Logger construction, runtime level changes and file retention.
 
+use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 
 use thiserror::Error;
-use tracing_appender::non_blocking::WorkerGuard;
+use tracing_appender::non_blocking::{NonBlocking, WorkerGuard};
 use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::reload;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -17,6 +19,32 @@ use crate::ports::fs::FileSystem;
 
 /// Maximum number of daily log files kept by default.
 pub const DEFAULT_LOG_RETENTION: usize = 14;
+
+/// Third-party modules whose verbose output is not actionable for the application.
+///
+/// These crates render the interface, the GPU pipeline and the embedded browser.
+/// Their `debug` and `trace` records describe internal engine steps, not DAFA
+/// behaviour, so they are held at warning level or stricter.
+pub const QUIET_DEPENDENCY_MODULES: &[&str] = &[
+    "naga",
+    "wgpu",
+    "wgpu_core",
+    "wgpu_hal",
+    "eframe",
+    "egui",
+    "egui_winit",
+    "egui_wgpu",
+    "egui_glow",
+    "egui_system_font_provider",
+    "winit",
+    "wry",
+    "tao",
+    "polling",
+    "accesskit",
+];
+
+/// Highest verbosity allowed for a third-party module.
+const DEPENDENCY_MAX_LEVEL: LogLevel = LogLevel::Warn;
 
 /// Failure while starting or pruning logging.
 #[derive(Debug, Error)]
@@ -32,11 +60,70 @@ pub enum LoggingError {
     AlreadyInitialized(String),
 }
 
+/// Destination selected for the logger by the build mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogDestination {
+    /// Write to the terminal only.
+    Terminal,
+    /// Write to daily files under the logs directory.
+    File,
+}
+
+/// Returns the log destination for a build mode.
+///
+/// Debug builds keep logs on the terminal and never create log files. Release
+/// builds write to the persistent log directory.
+#[must_use]
+pub const fn destination_for_build(debug_build: bool) -> LogDestination {
+    if debug_build {
+        LogDestination::Terminal
+    } else {
+        LogDestination::File
+    }
+}
+
+/// Returns the level applied to [`QUIET_DEPENDENCY_MODULES`].
+///
+/// A third-party module is never more verbose than its cap, and a stricter
+/// configured level stays strict. Application modules keep the configured
+/// level.
+#[must_use]
+pub const fn dependency_level(level: LogLevel) -> LogLevel {
+    match level {
+        LogLevel::Error => LogLevel::Error,
+        LogLevel::Warn | LogLevel::Info | LogLevel::Debug | LogLevel::Trace => DEPENDENCY_MAX_LEVEL,
+    }
+}
+
+/// Builds the filter directives for a configured level.
+///
+/// The first directive sets the level for every module; the remaining
+/// directives lower only the noisy dependency modules, so their warnings and
+/// errors still reach the log.
+#[must_use]
+pub fn filter_directives(level: LogLevel) -> String {
+    let dependency = dependency_level(level).as_str();
+    let mut directives = String::from(level.as_str());
+    for module in QUIET_DEPENDENCY_MODULES {
+        directives.push(',');
+        directives.push_str(module);
+        directives.push('=');
+        directives.push_str(dependency);
+    }
+    directives
+}
+
+/// Builds the filter shared by terminal and file logging.
+fn build_filter(level: LogLevel) -> Result<EnvFilter, LoggingError> {
+    EnvFilter::try_new(filter_directives(level))
+        .map_err(|error| LoggingError::Filter(error.to_string()))
+}
+
 /// Running logger handle. Keep it alive for the whole process.
 pub struct LoggingController {
     level: RwLock<LogLevel>,
     reload: Option<reload::Handle<EnvFilter, tracing_subscriber::Registry>>,
-    _guard: WorkerGuard,
+    _guard: Option<WorkerGuard>,
 }
 
 impl std::fmt::Debug for LoggingController {
@@ -50,34 +137,71 @@ impl std::fmt::Debug for LoggingController {
 
 impl LogLevelSink for LoggingController {
     fn set_level(&self, level: LogLevel) -> Result<(), String> {
-        if let Ok(mut current) = self.level.write() {
-            *current = level;
+        if let Some(handle) = &self.reload {
+            let filter = build_filter(level).map_err(|error| error.to_string())?;
+            handle
+                .modify(|current| {
+                    *current = filter;
+                })
+                .map_err(|error| error.to_string())?;
         }
-        let Some(handle) = &self.reload else {
-            return Ok(());
-        };
-        handle
-            .modify(|filter| {
-                *filter = EnvFilter::new(level.as_str());
-            })
-            .map_err(|error| error.to_string())
+        match self.level.write() {
+            Ok(mut current) => *current = level,
+            Err(_) => tracing::warn!("log level lock is poisoned"),
+        }
+        Ok(())
     }
 }
 
-/// Starts the global logger with daily rotation and bounded retention.
+/// Starts the global logger for the current build mode.
+///
+/// Debug builds write structured logs to the terminal only and never touch the
+/// logs directory. Release builds write daily files under `logs_dir`; when the
+/// directory or file writer cannot be prepared, the logger falls back to the
+/// terminal so the application keeps running.
 ///
 /// # Errors
 ///
-/// Returns [`LoggingError`] when the log directory cannot be created, the
-/// filter is invalid or a global subscriber already exists.
+/// Returns [`LoggingError`] when the global subscriber cannot be installed.
 pub fn start(logs_dir: &Path, level: LogLevel) -> Result<LoggingController, LoggingError> {
-    std::fs::create_dir_all(logs_dir).map_err(|error| LoggingError::Storage(error.to_string()))?;
+    match destination_for_build(cfg!(debug_assertions)) {
+        LogDestination::Terminal => install(io::stderr, true, level, None),
+        LogDestination::File => match file_writer(logs_dir) {
+            Some((writer, guard)) => install(writer, false, level, Some(guard)),
+            None => install(io::stderr, true, level, None),
+        },
+    }
+}
+
+fn file_writer(logs_dir: &Path) -> Option<(NonBlocking, WorkerGuard)> {
+    if let Err(error) = std::fs::create_dir_all(logs_dir) {
+        eprintln!(
+            "DAFA logging: cannot create log directory {}: {error}",
+            logs_dir.display()
+        );
+        return None;
+    }
     let appender = tracing_appender::rolling::daily(logs_dir, "dafa.log");
-    let (writer, guard) = tracing_appender::non_blocking(appender);
-    let (filter, handle) = reload::Layer::new(EnvFilter::new(level.as_str()));
+    Some(tracing_appender::non_blocking(appender))
+}
+
+fn install<W>(
+    writer: W,
+    ansi: bool,
+    level: LogLevel,
+    guard: Option<WorkerGuard>,
+) -> Result<LoggingController, LoggingError>
+where
+    W: for<'writer> MakeWriter<'writer> + Send + Sync + 'static,
+{
+    let (filter, handle) = reload::Layer::new(build_filter(level)?);
     let subscriber = tracing_subscriber::registry().with(filter).with(
         tracing_subscriber::fmt::layer()
-            .with_ansi(false)
+            .with_ansi(ansi)
+            .with_target(true)
+            .with_level(true)
+            .with_file(true)
+            .with_line_number(true)
             .with_writer(writer),
     );
     subscriber
@@ -96,7 +220,7 @@ pub fn detached(level: LogLevel) -> LoggingController {
     LoggingController {
         level: RwLock::new(level),
         reload: None,
-        _guard: tracing_appender::non_blocking(std::io::sink()).1,
+        _guard: None,
     }
 }
 
@@ -269,6 +393,141 @@ mod tests {
             .expect("level changes");
 
         assert_eq!(*controller.level.read().expect("lock"), LogLevel::Trace);
+    }
+
+    #[test]
+    fn debug_builds_log_to_the_terminal_only() {
+        assert_eq!(destination_for_build(true), LogDestination::Terminal);
+    }
+
+    #[test]
+    fn release_builds_log_to_persistent_files() {
+        assert_eq!(destination_for_build(false), LogDestination::File);
+    }
+
+    #[test]
+    fn verbose_dependency_modules_are_capped_at_warning_level() {
+        assert_eq!(dependency_level(LogLevel::Trace), LogLevel::Warn);
+        assert_eq!(dependency_level(LogLevel::Debug), LogLevel::Warn);
+        assert_eq!(dependency_level(LogLevel::Info), LogLevel::Warn);
+    }
+
+    #[test]
+    fn a_stricter_configured_level_stays_strict_for_dependencies() {
+        assert_eq!(dependency_level(LogLevel::Error), LogLevel::Error);
+        assert_eq!(dependency_level(LogLevel::Warn), LogLevel::Warn);
+    }
+
+    #[test]
+    fn application_modules_keep_the_configured_level() {
+        let directives = filter_directives(LogLevel::Trace);
+
+        assert!(directives.starts_with("trace,"), "directives: {directives}");
+        assert!(!directives.contains("dafa"), "directives: {directives}");
+    }
+
+    #[test]
+    fn naga_and_render_modules_are_filtered_by_prefix() {
+        let directives = filter_directives(LogLevel::Debug);
+
+        assert!(directives.contains("naga=warn"), "directives: {directives}");
+        assert!(
+            directives.contains("wgpu_core=warn"),
+            "directives: {directives}"
+        );
+    }
+
+    #[test]
+    fn every_level_builds_a_valid_filter() {
+        for level in [
+            LogLevel::Error,
+            LogLevel::Warn,
+            LogLevel::Info,
+            LogLevel::Debug,
+            LogLevel::Trace,
+        ] {
+            build_filter(level).expect("directives are valid");
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CaptureWriter {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("lock").extend_from_slice(buffer);
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn captured_output(level: LogLevel, emit: impl FnOnce()) -> String {
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let writer = {
+            let sink = Arc::clone(&sink);
+            move || CaptureWriter(Arc::clone(&sink))
+        };
+        let subscriber = tracing_subscriber::registry()
+            .with(build_filter(level).expect("filter"))
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .without_time()
+                    .with_writer(writer),
+            );
+        tracing::subscriber::with_default(subscriber, emit);
+        let bytes = sink.lock().expect("lock").clone();
+        String::from_utf8(bytes).expect("utf8")
+    }
+
+    #[test]
+    fn dependency_debug_records_are_suppressed_and_app_records_are_kept() {
+        let output = captured_output(LogLevel::Trace, || {
+            tracing::debug!(target: "naga::front::wgsl::lower", "naga internal detail");
+            tracing::debug!(target: "naga::proc::overloads", "naga overloads detail");
+            tracing::debug!(target: "naga::valid::expression", "naga validation detail");
+            tracing::debug!(target: "wgpu_hal::vulkan::instance", "wgpu internal detail");
+            tracing::debug!(target: "eframe::native::run", "eframe internal detail");
+            tracing::debug!(
+                target: "egui_system_font_provider",
+                "font enumeration detail"
+            );
+            tracing::debug!(target: "dafa_core::features::downloads", "app detail");
+        });
+
+        assert!(!output.contains("naga internal detail"), "output: {output}");
+        assert!(
+            !output.contains("naga overloads detail"),
+            "output: {output}"
+        );
+        assert!(
+            !output.contains("naga validation detail"),
+            "output: {output}"
+        );
+        assert!(!output.contains("wgpu internal detail"), "output: {output}");
+        assert!(
+            !output.contains("eframe internal detail"),
+            "output: {output}"
+        );
+        assert!(
+            !output.contains("font enumeration detail"),
+            "output: {output}"
+        );
+        assert!(output.contains("app detail"), "output: {output}");
+    }
+
+    #[test]
+    fn dependency_warnings_survive_the_filter() {
+        let output = captured_output(LogLevel::Trace, || {
+            tracing::warn!(target: "wgpu_hal::vulkan::instance", "a real driver problem");
+            tracing::error!(target: "naga::front", "a real shader problem");
+        });
+
+        assert!(output.contains("a real driver problem"), "output: {output}");
+        assert!(output.contains("a real shader problem"), "output: {output}");
     }
 
     #[test]

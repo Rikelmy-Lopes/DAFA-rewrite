@@ -6,7 +6,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dafa_core::dispatch::{Command, CommandError, Dispatcher, EventSubscription};
+use dafa_core::dispatch::{Command, CommandError, CommandId, Dispatcher, EventSubscription};
 use dafa_core::features::browser::commands::CaptureLink;
 use dafa_core::features::downloads::commands::{
     CancelDownload, PauseDownload, RemoveDownload, ResumeDownload, RetryDownload,
@@ -22,6 +22,7 @@ use dafa_core::features::settings::events::{ConfigWarning, SettingsChanged};
 use dafa_core::features::settings::model::SettingsSnapshot;
 use dafa_core::i18n::Catalog;
 use dafa_core::ids::DownloadId;
+use dafa_core::logging::format_error_chain;
 use eframe::egui;
 use url::Url;
 
@@ -200,6 +201,7 @@ struct BrowserState {
 
 /// Result of one dispatched command.
 struct CommandOutcome {
+    command: CommandId,
     result: Result<(), CommandError>,
     success_key: Option<&'static str>,
 }
@@ -272,8 +274,10 @@ impl ViewModel {
             // One worker keeps every command in order, so settings commands that
             // read, modify and save the same file never overwrite each other.
             while let Some((command, success_key)) = command_receiver.recv().await {
+                let command_id = command.id();
                 let result = worker_dispatcher.dispatch(command.as_ref()).await;
                 let outcome = CommandOutcome {
+                    command: command_id,
                     result,
                     success_key,
                 };
@@ -675,7 +679,11 @@ impl ViewModel {
                     }
                 }
                 Err(error) => {
-                    tracing::error!(%error, "command failed");
+                    tracing::error!(
+                        command = %outcome.command,
+                        error = %format_error_chain(&error),
+                        "command failed"
+                    );
                     let key = command_error_key(&error).to_owned();
                     self.show_toast(&key, ToastKind::Error);
                 }
@@ -716,14 +724,20 @@ impl ViewModel {
             open::open_path(&download.destination)
         };
         if let Err(error) = result {
-            tracing::warn!(%error, %id, "download could not be opened");
+            tracing::warn!(
+                id = %id,
+                path = %download.destination.display(),
+                error = %format_error_chain(&error),
+                "download could not be opened"
+            );
             self.show_toast("error.open", ToastKind::Error);
         }
     }
 
     fn dispatch(&self, command: Box<dyn Command>, success_key: Option<&'static str>) {
+        let id = command.id();
         if self.command_sender.send((command, success_key)).is_err() {
-            tracing::warn!("command queue receiver is closed");
+            tracing::warn!(command = %id, "command queue receiver is closed");
         }
     }
 

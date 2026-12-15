@@ -122,18 +122,36 @@ impl<F: FileSystem> DownloadStateStore<F> {
             .read_to_string(&self.path)
             .map_err(|error| DownloadError::Storage(error.to_string()))?;
         let Some(text) = text else {
+            tracing::debug!(
+                path = %self.path.display(),
+                "download state file is missing; starting an empty queue"
+            );
             return Ok(RestoredDownloads {
                 queue: Queue::new(),
                 warning: Some("downloads.warning.missing_state"),
             });
         };
-        let Ok(file) = serde_json::from_str::<StateFile>(&text) else {
-            return Ok(RestoredDownloads {
-                queue: Queue::new(),
-                warning: Some("downloads.warning.corrupt_state"),
-            });
+        let file = match serde_json::from_str::<StateFile>(&text) {
+            Ok(file) => file,
+            Err(error) => {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    error = %crate::logging::format_error_chain(&error),
+                    "download state file is corrupt; starting an empty queue"
+                );
+                return Ok(RestoredDownloads {
+                    queue: Queue::new(),
+                    warning: Some("downloads.warning.corrupt_state"),
+                });
+            }
         };
         if file.version != STATE_VERSION {
+            tracing::warn!(
+                path = %self.path.display(),
+                version = file.version,
+                expected = STATE_VERSION,
+                "download state version is unsupported; starting an empty queue"
+            );
             return Ok(RestoredDownloads {
                 queue: Queue::new(),
                 warning: Some("downloads.warning.corrupt_state"),
@@ -141,8 +159,15 @@ impl<F: FileSystem> DownloadStateStore<F> {
         }
         let mut queue = Queue::new();
         for record in file.downloads {
+            let id = record.id;
             if let Some(download) = record.into_download() {
                 queue.add(download);
+            } else {
+                tracing::warn!(
+                    id = %id,
+                    path = %self.path.display(),
+                    "download record is invalid and was skipped"
+                );
             }
         }
         Ok(RestoredDownloads {
@@ -166,8 +191,9 @@ impl<F: FileSystem> DownloadStateStore<F> {
                 .map(DownloadRecord::from_download)
                 .collect(),
         };
-        let encoded = serde_json::to_vec_pretty(&file)
-            .map_err(|error| DownloadError::Storage(error.to_string()))?;
+        let encoded = serde_json::to_vec_pretty(&file).map_err(|error| {
+            DownloadError::Storage(format!("serialize {}: {error}", self.path.display()))
+        })?;
         self.file_system
             .write_atomic(&self.path, &encoded)
             .map_err(|error| DownloadError::Storage(error.to_string()))

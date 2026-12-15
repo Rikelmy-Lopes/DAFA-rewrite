@@ -1,5 +1,6 @@
 //! Destination filename resolution through a `HEAD` request.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
 use url::Url;
@@ -9,6 +10,8 @@ use crate::features::downloads::model::filename::{
     filename_from_url, unique_filename, FALLBACK_FILENAME,
 };
 use crate::features::downloads::ports::FileProbe;
+use crate::logging::{format_error_chain, redact_url};
+use crate::ports::fs::StorageError;
 use crate::ports::net::HttpPort;
 
 /// Metadata and filename resolved before a transfer.
@@ -27,25 +30,50 @@ pub struct ResolvedTarget {
 ///
 /// # Errors
 ///
-/// Returns [`DownloadError::Transfer`] when the `HEAD` request fails or the
-/// directory cannot be probed.
+/// Returns [`DownloadError::Transfer`] when the `HEAD` request fails and
+/// [`DownloadError::Storage`] when the destination cannot be inspected.
 pub async fn resolve_target(
     http: &dyn HttpPort,
     url: &Url,
     directory: &Path,
     probe: &dyn FileProbe,
 ) -> Result<ResolvedTarget, DownloadError> {
-    let head = http
-        .head(url)
-        .await
-        .map_err(|error| DownloadError::Transfer(error.to_string()))?;
+    let head = http.head(url).await.map_err(|error| {
+        DownloadError::Transfer(format!(
+            "HEAD {}: {}",
+            redact_url(url),
+            format_error_chain(&error)
+        ))
+    })?;
     let directory: PathBuf = directory.to_path_buf();
-    let exists = |name: &str| probe.exists(&directory.join(name)).unwrap_or(false);
+    let probe_error: RefCell<Option<StorageError>> = RefCell::new(None);
+    let exists = |name: &str| {
+        let path = directory.join(name);
+        match probe.exists(&path) {
+            Ok(exists) => exists,
+            Err(error) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %format_error_chain(&error),
+                    "destination existence could not be checked"
+                );
+                probe_error.borrow_mut().get_or_insert(error);
+                false
+            }
+        }
+    };
     let base = head
         .filename
         .or_else(|| filename_from_url(url))
         .unwrap_or_else(|| FALLBACK_FILENAME.to_owned());
     let filename = unique_filename(&base, &exists);
+    if let Some(error) = probe_error.into_inner() {
+        return Err(DownloadError::Storage(format!(
+            "inspect destination directory {}: {}",
+            directory.display(),
+            format_error_chain(&error)
+        )));
+    }
     Ok(ResolvedTarget {
         filename,
         total_size: head.total_size,
@@ -137,6 +165,38 @@ mod tests {
         .expect("resolve");
 
         assert_eq!(target.filename, "my file.bin");
+    }
+
+    #[derive(Debug)]
+    struct FailingProbe;
+
+    impl FileProbe for FailingProbe {
+        fn exists(&self, _path: &Path) -> Result<bool, StorageError> {
+            Err(StorageError::Io("metadata denied".to_owned()))
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_failure_is_a_typed_error_that_names_the_directory() {
+        let http = HeadOnly {
+            response: Ok(HeadResponse {
+                total_size: Some(10),
+                filename: Some("report.pdf".to_owned()),
+                supports_ranges: false,
+            }),
+            seen: Mutex::new(Vec::new()),
+        };
+        let url = Url::parse("https://example.test/report.pdf").expect("url");
+
+        let result = resolve_target(&http, &url, Path::new("downloads"), &FailingProbe).await;
+
+        match result {
+            Err(DownloadError::Storage(detail)) => {
+                assert!(detail.contains("downloads"), "detail: {detail}");
+                assert!(detail.contains("metadata denied"), "detail: {detail}");
+            }
+            other => panic!("expected a storage error, got {other:?}"),
+        }
     }
 
     #[tokio::test]

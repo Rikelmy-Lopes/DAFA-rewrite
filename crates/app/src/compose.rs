@@ -26,6 +26,7 @@ use dafa_core::features::settings::service::{
 };
 use dafa_core::i18n::{Catalog, I18nError};
 use dafa_core::ids::UuidIdSource;
+use dafa_core::logging::format_error_chain;
 use dafa_core::paths::{AppPaths, PathError};
 use dafa_core::ports::fs::{StdFileSystem, StdStorage, StorageError};
 use dafa_core::ports::net::HttpError;
@@ -81,7 +82,11 @@ impl FileProbe for StdProbe {
         match std::fs::metadata(path) {
             Ok(_) => Ok(true),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(StorageError::Io(error.to_string())),
+            Err(error) => Err(StorageError::Io(format!(
+                "metadata {}: {}",
+                path.display(),
+                format_error_chain(&error)
+            ))),
         }
     }
 }
@@ -94,6 +99,7 @@ impl FileProbe for StdProbe {
 /// adapter cannot be prepared.
 pub fn bootstrap() -> Result<Bootstrap, ComposeError> {
     let paths = AppPaths::system()?;
+    tracing::debug!(root = %paths.app_data_root().display(), "resolved application paths");
     let catalog = Arc::new(Catalog::english()?);
     let events = Arc::new(EventBus::new(DEFAULT_EVENT_CAPACITY));
     let dispatcher = Dispatcher::new(Arc::clone(&events));
@@ -102,6 +108,11 @@ pub fn bootstrap() -> Result<Bootstrap, ComposeError> {
     let config_store = JsonConfigStore::new(Arc::clone(&file_system), paths.config_file());
     let initial_config = config_store.load()?.config;
     let logging = Arc::new(start(&paths.logs_dir(), initial_config.log_level)?);
+    tracing::info!(
+        level = initial_config.log_level.as_str(),
+        logs = %paths.logs_dir().display(),
+        "logging initialized"
+    );
     let runtime = Builder::new_multi_thread().enable_all().build()?;
 
     let settings = Arc::new(SettingsService::new(

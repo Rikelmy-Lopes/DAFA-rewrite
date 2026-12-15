@@ -19,6 +19,7 @@ use crate::features::downloads::transfer::{
     segmented, single_stream, ProgressListener, ProgressUpdate, SegmentCheckpoint, TransferError,
 };
 use crate::ids::DownloadId;
+use crate::logging::{format_error_chain, redact_url};
 use crate::ports::fs::StoragePort;
 use crate::ports::net::HttpPort;
 
@@ -181,7 +182,15 @@ impl TransferEngine {
                         return Err(error);
                     }
                     let delay = self.retry.backoff_for(attempt);
-                    tracing::warn!(?error, attempt, ?delay, "retrying transfer");
+                    tracing::warn!(
+                        id = %request.id,
+                        url = %redact_url(&request.url),
+                        destination = %request.destination.display(),
+                        attempt,
+                        delay = ?delay,
+                        error = %format_error_chain(&error),
+                        "retrying transfer after a retryable failure"
+                    );
                     tokio::time::sleep(delay).await;
                     attempt += 1;
                 }

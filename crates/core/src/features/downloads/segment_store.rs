@@ -118,15 +118,36 @@ impl<F: FileSystem> SegmentStateStore<F> {
         let Some(text) = text else {
             return Ok(SegmentLoad::Missing);
         };
-        let Ok(file) = serde_json::from_str::<SegmentFile>(&text) else {
-            return Ok(SegmentLoad::Corrupt);
+        let file = match serde_json::from_str::<SegmentFile>(&text) {
+            Ok(file) => file,
+            Err(error) => {
+                tracing::warn!(
+                    id = %id,
+                    path = %path.display(),
+                    error = %crate::logging::format_error_chain(&error),
+                    "segment state is corrupt; restarting the download"
+                );
+                return Ok(SegmentLoad::Corrupt);
+            }
         };
         if file.version != SEGMENT_STATE_VERSION {
+            tracing::warn!(
+                id = %id,
+                path = %path.display(),
+                version = file.version,
+                expected = SEGMENT_STATE_VERSION,
+                "segment state version is unsupported; restarting the download"
+            );
             return Ok(SegmentLoad::Corrupt);
         }
         let mut segments = Vec::new();
         for record in file.segments {
             let Some(segment) = record.into_segment() else {
+                tracing::warn!(
+                    id = %id,
+                    path = %path.display(),
+                    "segment record is invalid; restarting the download"
+                );
                 return Ok(SegmentLoad::Corrupt);
             };
             segments.push(segment);
@@ -145,10 +166,12 @@ impl<F: FileSystem> SegmentStateStore<F> {
             version: SEGMENT_STATE_VERSION,
             segments: segments.iter().map(SegmentRecord::from).collect(),
         };
-        let encoded = serde_json::to_vec_pretty(&file)
-            .map_err(|error| DownloadError::Storage(error.to_string()))?;
+        let path = self.path_for(id);
+        let encoded = serde_json::to_vec_pretty(&file).map_err(|error| {
+            DownloadError::Storage(format!("serialize {}: {error}", path.display()))
+        })?;
         self.file_system
-            .write_atomic(&self.path_for(id), &encoded)
+            .write_atomic(&path, &encoded)
             .map_err(|error| DownloadError::Storage(error.to_string()))
     }
 

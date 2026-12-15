@@ -112,7 +112,12 @@ impl BrowserWebView {
 
     /// Returns keyboard focus to the egui parent window.
     pub fn focus_parent(&self) {
-        let _ = self.view.focus_parent();
+        if let Err(error) = self.view.focus_parent() {
+            tracing::warn!(
+                error = %error,
+                "keyboard focus could not be returned from the webview"
+            );
+        }
     }
 
     /// Loads an address.

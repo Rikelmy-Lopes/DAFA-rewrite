@@ -209,9 +209,15 @@ A segmented download writes one JSON state file per download. The file holds eve
 
 ## Logging
 
-Logs go under the logs directory. The logger writes daily, applies a per-file size cap and retains a bounded number of files; the oldest are deleted. Entries include timestamp, level, event or context, a stable download ID where one exists, and a message. Record download start, progress checkpoints, pause, resume, completion, failure and cancellation, plus config and webview lifecycle problems.
+Release builds write daily files under the logs directory and create the directory when it is missing. Debug builds write only to the terminal and create no application log files. If the log directory or file writer cannot be prepared, the release logger falls back to the terminal and the application keeps working. Log files use daily rotation and retain a bounded number of files; the oldest are deleted.
 
-Never log secrets, credentials or a full URL with a query string. Log a redacted URL or the download ID instead. If a log file cannot be written, the application keeps working. Log messages are for developers and are not translated.
+The configured `log_level` starts the logger and applies immediately when changed in Settings. A reload layer updates the running subscriber; the logger is never reinitialized and no second subscriber is installed. The same filter applies to the release file and the debug terminal.
+
+The filter sets the configured level for application modules and caps noisy third-party modules, such as `naga`, `wgpu_core`, `winit` and `wry`, at warning level or stricter. Their warnings and errors still appear; their `debug` and `trace` internals do not flood the log.
+
+Entries include timestamp, level, module target, file and line, action context and a message. Errors include their full source chain, the download ID where one exists, the destination path for filesystem failures, and the redacted endpoint for network failures. Record download queue, start, progress checkpoints, pause, resume, completion, failure and cancellation, plus config and webview lifecycle problems.
+
+Never log secrets, credentials or a full URL with a query string. Log a redacted URL or the download ID instead. Log messages are for developers and are not translated.
 
 ## i18n
 

@@ -78,7 +78,7 @@ pub enum CommandError {
     #[error("unknown command: {0}")]
     Unknown(CommandId),
     /// The command was rejected before any state change.
-    #[error("command rejected: {message_key}")]
+    #[error("command rejected ({message_key}): {detail}")]
     Rejected {
         /// Catalog key that describes the rejection.
         message_key: String,
@@ -86,7 +86,7 @@ pub enum CommandError {
         detail: String,
     },
     /// The handler failed after it was invoked.
-    #[error("command handler failed: {message_key}")]
+    #[error("command handler failed ({message_key}): {detail}")]
     Handler {
         /// Catalog key that describes the failure.
         message_key: String,
@@ -151,6 +151,7 @@ impl Dispatcher {
         let id = command.id();
         let handler = {
             let Ok(handlers) = self.handlers.lock() else {
+                tracing::error!(command = %id, "dispatcher handler registry lock poisoned");
                 return Err(CommandError::handler(
                     "errors.dispatch.handler",
                     "handler registry lock poisoned",
@@ -159,6 +160,7 @@ impl Dispatcher {
             handlers.get(&id).cloned()
         };
         let Some(handler) = handler else {
+            tracing::warn!(command = %id, "no handler is registered for the command");
             return Err(CommandError::Unknown(id));
         };
         let events = handler.handle(command).await?;
@@ -286,6 +288,16 @@ mod tests {
 
         assert!(matches!(result, Err(CommandError::Handler { .. })));
         assert!(subscription.try_recv().is_none());
+    }
+
+    #[test]
+    fn command_error_display_keeps_the_developer_detail() {
+        let error = CommandError::handler("errors.config.write", "disk full");
+
+        assert_eq!(
+            error.to_string(),
+            "command handler failed (errors.config.write): disk full"
+        );
     }
 
     #[test]

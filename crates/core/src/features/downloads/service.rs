@@ -40,7 +40,8 @@ use crate::features::downloads::transfer::{
     TransferOutcome, TransferRequest,
 };
 use crate::ids::{DownloadId, IdSource};
-use crate::ports::fs::StoragePort;
+use crate::logging::{format_error_chain, redact_url};
+use crate::ports::fs::{StorageError, StoragePort};
 use crate::ports::net::HttpPort;
 
 /// Ports and settings that the downloads service needs.
@@ -163,7 +164,11 @@ struct StoreCheckpoint {
 impl SegmentCheckpoint for StoreCheckpoint {
     fn checkpoint(&self, id: DownloadId, segments: &[Segment]) {
         if let Err(error) = self.segments.save(id, segments) {
-            tracing::warn!(%id, %error, "segment checkpoint failed");
+            tracing::warn!(
+                id = %id,
+                error = %format_error_chain(&error),
+                "segment checkpoint failed"
+            );
         }
     }
 }
@@ -237,6 +242,11 @@ impl DownloadsService {
     pub fn restore(&self) -> Result<RestoreReport, DownloadError> {
         let restored = self.shared.state.load()?;
         let restored_count = restored.queue.len();
+        tracing::info!(
+            restored = restored_count,
+            warning = restored.warning.unwrap_or("none"),
+            "download queue restored"
+        );
         let counts = {
             let Ok(mut queue) = self.shared.queue.lock() else {
                 return Err(DownloadError::Storage("queue lock poisoned".to_owned()));
@@ -244,7 +254,10 @@ impl DownloadsService {
             *queue = restored.queue;
             let counts = counts_of(&queue);
             if let Err(error) = self.shared.state.save(&queue) {
-                tracing::warn!(%error, "restored queue could not be written back");
+                tracing::warn!(
+                    error = %format_error_chain(&error),
+                    "restored queue could not be written back"
+                );
             }
             counts
         };
@@ -338,7 +351,10 @@ impl DownloadsService {
         }
         self.wait_for_idle().await;
         if let Err(error) = self.flush() {
-            tracing::error!(%error, "download state could not be flushed on shutdown");
+            tracing::error!(
+                error = %format_error_chain(&error),
+                "download state could not be flushed on shutdown"
+            );
         }
     }
 
@@ -358,16 +374,29 @@ impl DownloadsService {
                 tokio::task::yield_now().await;
             }
             for handle in handles {
-                let _ = handle.await;
+                if let Err(error) = handle.await {
+                    tracing::warn!(
+                        error = %format_error_chain(&error),
+                        "a download task ended unexpectedly"
+                    );
+                }
             }
         }
     }
 
     async fn enqueue(&self, command: &EnqueueDownload) -> Result<(), CommandError> {
         let url = Url::parse(command.url.trim()).map_err(|error| {
+            tracing::warn!(
+                error = %format_error_chain(&error),
+                "download was rejected because the link is malformed"
+            );
             CommandError::rejected("errors.download.invalid_value", error.to_string())
         })?;
         if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+            tracing::warn!(
+                url = %redact_url(&url),
+                "download was rejected because the link is not an absolute http or https URL"
+            );
             return Err(CommandError::rejected(
                 "errors.download.invalid_value",
                 "only absolute http and https links can be downloaded",
@@ -380,7 +409,15 @@ impl DownloadsService {
             self.shared.probe.as_ref(),
         )
         .await
-        .map_err(|error| CommandError::rejected(error.message_key(), error.to_string()))?;
+        .map_err(|error| {
+            tracing::warn!(
+                url = %redact_url(&url),
+                directory = %self.shared.directory.display(),
+                error = %format_error_chain(&error),
+                "download was rejected because its destination could not be resolved"
+            );
+            CommandError::rejected(error.message_key(), error.to_string())
+        })?;
         let id = self.shared.ids.next_id();
         let destination = self.shared.directory.join(&target.filename);
         let mut download = Download::new(
@@ -404,6 +441,13 @@ impl DownloadsService {
                 },
             );
         }
+        tracing::info!(
+            id = %id,
+            url = %redact_url(&download.source_url),
+            filename = %download.filename,
+            destination = %download.destination.display(),
+            "download queued"
+        );
         {
             let Ok(mut queue) = self.shared.queue.lock() else {
                 return Err(DownloadError::Storage("queue lock poisoned".to_owned()).into());
@@ -423,13 +467,16 @@ impl DownloadsService {
                 shared.request_cancel(id);
             }
             shared.publish(Arc::new(DownloadPaused { id }));
-        })
+        })?;
+        tracing::info!(id = %id, "download paused");
+        Ok(())
     }
 
     fn resume(&self, id: DownloadId) -> Result<(), DownloadError> {
         self.transition(id, DownloadState::Queued, |shared, _download, _previous| {
             shared.publish(Arc::new(DownloadResumed { id }));
         })?;
+        tracing::info!(id = %id, "download resumed");
         start_ready(&self.shared);
         Ok(())
     }
@@ -444,7 +491,9 @@ impl DownloadsService {
                     shared.publish(Arc::new(DownloadCancelled { id }));
                 }
             },
-        )
+        )?;
+        tracing::info!(id = %id, cancelled_by_user = publish, "download cancelled");
+        Ok(())
     }
 
     fn retry(&self, id: DownloadId) -> Result<(), DownloadError> {
@@ -452,11 +501,16 @@ impl DownloadsService {
             download.progress = Progress::new(download.progress.total());
             download.last_error = None;
             if let Err(error) = shared.segments.delete(id) {
-                tracing::warn!(%id, %error, "segment state could not be cleared on retry");
+                tracing::warn!(
+                    id = %id,
+                    error = %format_error_chain(&error),
+                    "segment state could not be cleared on retry"
+                );
             }
             shared.forget_cancel(id);
             shared.publish(Arc::new(DownloadQueued { id }));
         })?;
+        tracing::info!(id = %id, "download queued for retry");
         start_ready(&self.shared);
         Ok(())
     }
@@ -477,15 +531,25 @@ impl DownloadsService {
             return Err(DownloadError::NotFound(id));
         };
         if let Err(error) = self.shared.storage.delete(&download.destination) {
-            tracing::warn!(%id, %error, "partial download could not be deleted");
+            tracing::warn!(
+                id = %id,
+                path = %download.destination.display(),
+                error = %format_error_chain(&error),
+                "partial download could not be deleted"
+            );
         }
         if let Err(error) = self.shared.segments.delete(id) {
-            tracing::warn!(%id, %error, "segment state could not be deleted");
+            tracing::warn!(
+                id = %id,
+                error = %format_error_chain(&error),
+                "segment state could not be deleted"
+            );
         }
         self.shared.forget_cancel(id);
         if let Ok(mut hints) = self.shared.hints.lock() {
             hints.remove(&id);
         }
+        tracing::info!(id = %id, "download removed");
         self.shared.publish(Arc::new(DownloadRemoved { id }));
         self.shared.publish_queue_changed();
         start_ready(&self.shared);
@@ -527,7 +591,12 @@ impl DownloadsService {
             download.transition_to(next, now)?;
             after(&self.shared, download, previous);
             if let Err(error) = self.shared.save_queue(&queue) {
-                tracing::warn!(%id, %error, "download state could not be saved");
+                tracing::warn!(
+                    id = %id,
+                    state = ?next,
+                    error = %format_error_chain(&error),
+                    "download state could not be saved"
+                );
             }
             true
         };
@@ -545,31 +614,39 @@ impl Shared {
 
     fn record_progress(&self, update: ProgressUpdate) {
         let Ok(mut queue) = self.queue.lock() else {
+            tracing::warn!(
+                id = %update.id,
+                "progress update dropped because the queue lock is poisoned"
+            );
             return;
         };
         let Some(download) = queue.get_mut(update.id) else {
+            tracing::debug!(id = %update.id, "progress update for an unknown download");
             return;
         };
-        if download
-            .progress
-            .record(
-                update.downloaded,
-                update.total,
-                update.elapsed,
-                update.speed,
-            )
-            .is_ok()
-        {
-            download.updated_at = self.clock.now();
+        match download.progress.record(
+            update.downloaded,
+            update.total,
+            update.elapsed,
+            update.speed,
+        ) {
+            Ok(()) => download.updated_at = self.clock.now(),
+            Err(error) => tracing::warn!(
+                id = %update.id,
+                error = %format_error_chain(&error),
+                "progress could not be recorded"
+            ),
         }
     }
 
     fn publish_queue_changed(&self) {
-        let counts = self
-            .queue
-            .lock()
-            .map(|queue| counts_of(&queue))
-            .unwrap_or((0, 0));
+        let counts = match self.queue.lock() {
+            Ok(queue) => counts_of(&queue),
+            Err(_) => {
+                tracing::warn!("queue counts are unavailable because the queue lock is poisoned");
+                (0, 0)
+            }
+        };
         self.publish(Arc::new(QueueChanged {
             queued: counts.0,
             running: counts.1,
@@ -581,10 +658,13 @@ impl Shared {
     }
 
     fn running_count(&self) -> usize {
-        self.queue
-            .lock()
-            .map(|queue| queue.count_in_state(DownloadState::Running))
-            .unwrap_or(0)
+        match self.queue.lock() {
+            Ok(queue) => queue.count_in_state(DownloadState::Running),
+            Err(_) => {
+                tracing::warn!("running count is unavailable because the queue lock is poisoned");
+                0
+            }
+        }
     }
 
     fn request_cancel(&self, id: DownloadId) {
@@ -602,13 +682,49 @@ impl Shared {
     }
 
     fn prepare(&self, id: DownloadId) -> Option<(TransferRequest, Arc<AtomicBool>)> {
-        let queue = self.queue.lock().ok()?;
-        let download = queue.get(id)?;
+        let queue = match self.queue.lock() {
+            Ok(queue) => queue,
+            Err(_) => {
+                tracing::warn!(id = %id, "download could not start: queue lock is poisoned");
+                return None;
+            }
+        };
+        let Some(download) = queue.get(id) else {
+            tracing::warn!(id = %id, "download could not start: it is no longer queued");
+            return None;
+        };
         let saved = match self.segments.load(id) {
             Ok(SegmentLoad::Loaded(segments)) => segments,
-            _ => Vec::new(),
+            Ok(SegmentLoad::Missing) => Vec::new(),
+            Ok(SegmentLoad::Corrupt) => {
+                tracing::warn!(
+                    id = %id,
+                    "segment state is corrupt; the download restarts from zero"
+                );
+                Vec::new()
+            }
+            Err(error) => {
+                tracing::warn!(
+                    id = %id,
+                    error = %format_error_chain(&error),
+                    "segment state could not be read; the download restarts from zero"
+                );
+                Vec::new()
+            }
         };
-        let file_len = self.storage.len(&download.destination).unwrap_or(0);
+        let file_len = match self.storage.len(&download.destination) {
+            Ok(length) => length,
+            Err(StorageError::NotFound(_)) => 0,
+            Err(error) => {
+                tracing::warn!(
+                    id = %id,
+                    path = %download.destination.display(),
+                    error = %format_error_chain(&error),
+                    "destination length could not be read; the download restarts from zero"
+                );
+                0
+            }
+        };
         let plan = resume_plan(&saved, file_len);
         let saved_segments = if plan.restart_all {
             Vec::new()
@@ -645,21 +761,32 @@ impl Shared {
         let mut delete_segments = false;
         {
             let Ok(mut queue) = self.queue.lock() else {
+                tracing::warn!(
+                    id = %id,
+                    "final download result could not be recorded because the queue lock is poisoned"
+                );
                 self.forget_cancel(id);
                 return;
             };
+            if queue.get_mut(id).is_none() {
+                tracing::warn!(id = %id, "final result arrived for a removed download");
+            }
             if let Some(download) = queue.get_mut(id) {
                 match result {
                     Ok(outcome) => {
                         let total = outcome.total.or_else(|| download.progress.total());
                         let elapsed = download.progress.elapsed();
                         let speed = download.progress.speed();
-                        if download
-                            .progress
-                            .record(outcome.downloaded, total, elapsed, speed)
-                            .is_err()
+                        if let Err(error) =
+                            download
+                                .progress
+                                .record(outcome.downloaded, total, elapsed, speed)
                         {
-                            tracing::warn!(%id, "final progress could not be recorded");
+                            tracing::warn!(
+                                id = %id,
+                                error = %format_error_chain(&error),
+                                "final progress could not be recorded"
+                            );
                         }
                         if download.state == DownloadState::Running
                             && download
@@ -667,10 +794,18 @@ impl Shared {
                                 .is_ok()
                         {
                             delete_segments = true;
+                            tracing::info!(
+                                id = %id,
+                                destination = %download.destination.display(),
+                                downloaded = outcome.downloaded,
+                                total = ?total,
+                                "download completed"
+                            );
                             events.push(Arc::new(DownloadCompleted { id }));
                         }
                     }
                     Err(TransferError::Cancelled) => {
+                        tracing::info!(id = %id, "download transfer stopped by cancellation");
                         if download.state == DownloadState::Running {
                             let key = "errors.download.cancelled";
                             download.last_error = Some(key.to_owned());
@@ -689,6 +824,13 @@ impl Shared {
                     }
                     Err(error) => {
                         let key = transfer_error_key(&error);
+                        tracing::error!(
+                            id = %id,
+                            url = %redact_url(&download.source_url),
+                            destination = %download.destination.display(),
+                            error = %format_error_chain(&error),
+                            "download failed"
+                        );
                         download.last_error = Some(key.to_owned());
                         if download.state == DownloadState::Running
                             && download.transition_to(DownloadState::Failed, now).is_ok()
@@ -702,13 +844,21 @@ impl Shared {
                 }
             }
             if let Err(error) = self.save_queue(&queue) {
-                tracing::warn!(%id, %error, "download state could not be saved");
+                tracing::warn!(
+                    id = %id,
+                    error = %format_error_chain(&error),
+                    "download state could not be saved"
+                );
             }
         }
         self.forget_cancel(id);
         if delete_segments {
             if let Err(error) = self.segments.delete(id) {
-                tracing::warn!(%id, %error, "segment state could not be deleted on completion");
+                tracing::warn!(
+                    id = %id,
+                    error = %format_error_chain(&error),
+                    "segment state could not be deleted on completion"
+                );
             }
         }
         for event in events {
@@ -724,14 +874,28 @@ fn start_ready(shared: &Arc<Shared>) {
     let mut starts = Vec::new();
     {
         let Ok(mut queue) = shared.queue.lock() else {
+            tracing::warn!("queued downloads could not start because the queue lock is poisoned");
             return;
         };
-        while let Ok(Some(id)) = shared.scheduler.admit_next(&mut queue, now) {
-            starts.push(id);
+        loop {
+            match shared.scheduler.admit_next(&mut queue, now) {
+                Ok(Some(id)) => starts.push(id),
+                Ok(None) => break,
+                Err(error) => {
+                    tracing::error!(
+                        error = %format_error_chain(&error),
+                        "a queued download could not be admitted"
+                    );
+                    break;
+                }
+            }
         }
         if !starts.is_empty() {
             if let Err(error) = shared.save_queue(&queue) {
-                tracing::warn!(%error, "download state could not be saved");
+                tracing::warn!(
+                    error = %format_error_chain(&error),
+                    "download state could not be saved after admission"
+                );
             }
         }
     }
@@ -752,12 +916,14 @@ fn spawn_run(shared: &Arc<Shared>, id: DownloadId) {
     let handle = tokio::spawn(async move {
         run_transfer(inner, id).await;
     });
-    if let Ok(mut tasks) = shared.tasks.lock() {
-        tasks.push(handle);
+    match shared.tasks.lock() {
+        Ok(mut tasks) => tasks.push(handle),
+        Err(_) => tracing::warn!(id = %id, "download task handle could not be recorded"),
     }
 }
 
 async fn run_transfer(shared: Arc<Shared>, id: DownloadId) {
+    tracing::info!(id = %id, "download transfer started");
     let Some((request, cancel)) = shared.prepare(id) else {
         shared.forget_cancel(id);
         return;
@@ -777,7 +943,22 @@ fn checkpoint_bytes(shared: &Shared, download: &Download) -> u64 {
         Ok(SegmentLoad::Loaded(segments)) => {
             Some(segments.iter().map(|segment| segment.offset).sum())
         }
-        _ => None,
+        Ok(SegmentLoad::Missing) => None,
+        Ok(SegmentLoad::Corrupt) => {
+            tracing::warn!(
+                id = %download.id,
+                "segment checkpoint is corrupt; using the destination length"
+            );
+            None
+        }
+        Err(error) => {
+            tracing::warn!(
+                id = %download.id,
+                error = %format_error_chain(&error),
+                "segment checkpoint could not be read; using the destination length"
+            );
+            None
+        }
     };
     let hint = shared
         .hints
@@ -793,7 +974,15 @@ fn checkpoint_bytes(shared: &Shared, download: &Download) -> u64 {
             shared
                 .storage
                 .len(&download.destination)
-                .unwrap_or_else(|_| download.progress.downloaded())
+                .unwrap_or_else(|error| {
+                    tracing::warn!(
+                        id = %download.id,
+                        path = %download.destination.display(),
+                        error = %format_error_chain(&error),
+                        "destination length could not be read; using the recorded progress"
+                    );
+                    download.progress.downloaded()
+                })
         }
     });
     download

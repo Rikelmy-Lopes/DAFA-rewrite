@@ -71,7 +71,7 @@ impl FileSystem for StdFileSystem {
         match fs::read_to_string(path) {
             Ok(contents) => Ok(Some(contents)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(FsError::Io(error.to_string())),
+            Err(error) => Err(io_error("read", path, &error)),
         }
     }
 
@@ -79,44 +79,56 @@ impl FileSystem for StdFileSystem {
         let parent = path
             .parent()
             .ok_or_else(|| FsError::Io(format!("path has no parent: {}", path.display())))?;
-        fs::create_dir_all(parent).map_err(|error| FsError::Io(error.to_string()))?;
+        fs::create_dir_all(parent).map_err(|error| io_error("create_dir_all", parent, &error))?;
         let temporary = temporary_path(path);
         {
-            let mut file =
-                fs::File::create(&temporary).map_err(|error| FsError::Io(error.to_string()))?;
+            let mut file = fs::File::create(&temporary)
+                .map_err(|error| io_error("create", &temporary, &error))?;
             file.write_all(contents)
-                .map_err(|error| FsError::Io(error.to_string()))?;
+                .map_err(|error| io_error("write", &temporary, &error))?;
             file.sync_all()
-                .map_err(|error| FsError::Io(error.to_string()))?;
+                .map_err(|error| io_error("sync", &temporary, &error))?;
         }
-        fs::rename(&temporary, path).map_err(|error| FsError::Io(error.to_string()))
+        fs::rename(&temporary, path).map_err(|error| io_error("rename", &temporary, &error))
     }
 
     fn remove_file(&self, path: &Path) -> Result<(), FsError> {
         match fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(FsError::Io(error.to_string())),
+            Err(error) => Err(io_error("remove_file", path, &error)),
         }
     }
 
     fn create_dir_all(&self, path: &Path) -> Result<(), FsError> {
-        fs::create_dir_all(path).map_err(|error| FsError::Io(error.to_string()))
+        fs::create_dir_all(path).map_err(|error| io_error("create_dir_all", path, &error))
     }
 
     fn exists(&self, path: &Path) -> Result<bool, FsError> {
-        Ok(path.exists())
+        match fs::metadata(path) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(io_error("metadata", path, &error)),
+        }
     }
 
     fn list_dir(&self, path: &Path) -> Result<Vec<String>, FsError> {
-        let entries = fs::read_dir(path).map_err(|error| FsError::Io(error.to_string()))?;
+        let entries = fs::read_dir(path).map_err(|error| io_error("list_dir", path, &error))?;
         let mut names = Vec::new();
         for entry in entries {
-            let entry = entry.map_err(|error| FsError::Io(error.to_string()))?;
+            let entry = entry.map_err(|error| io_error("list_dir entry", path, &error))?;
             names.push(entry.file_name().to_string_lossy().into_owned());
         }
         Ok(names)
     }
+}
+
+fn io_error(operation: &str, path: &Path, error: &std::io::Error) -> FsError {
+    FsError::Io(format!("{operation} {}: {error}", path.display()))
+}
+
+fn storage_error(operation: &str, path: &Path, error: &std::io::Error) -> StorageError {
+    StorageError::Io(format!("{operation} {}: {error}", path.display()))
 }
 
 /// Returns the sibling temporary path used by atomic writes.
@@ -229,17 +241,17 @@ impl StoragePort for StdStorage {
             .write(true)
             .truncate(false)
             .open(path)
-            .map_err(|error| StorageError::Io(error.to_string()))?;
+            .map_err(|error| storage_error("open", path, &error))?;
         file.set_len(size)
-            .map_err(|error| StorageError::Io(error.to_string()))
+            .map_err(|error| storage_error("set_len", path, &error))
     }
 
     fn write_at(&self, path: &Path, offset: u64, data: &[u8]) -> Result<(), StorageError> {
         let file = fs::OpenOptions::new()
             .write(true)
             .open(path)
-            .map_err(|error| StorageError::Io(error.to_string()))?;
-        write_all_at(&file, data, offset).map_err(|error| StorageError::Io(error.to_string()))
+            .map_err(|error| storage_error("open", path, &error))?;
+        write_all_at(&file, data, offset).map_err(|error| storage_error("write_at", path, &error))
     }
 
     fn append(&self, path: &Path, data: &[u8]) -> Result<(), StorageError> {
@@ -247,34 +259,34 @@ impl StoragePort for StdStorage {
             .create(true)
             .append(true)
             .open(path)
-            .map_err(|error| StorageError::Io(error.to_string()))?;
+            .map_err(|error| storage_error("open", path, &error))?;
         file.write_all(data)
-            .map_err(|error| StorageError::Io(error.to_string()))
+            .map_err(|error| storage_error("append", path, &error))
     }
 
     fn sync(&self, path: &Path) -> Result<(), StorageError> {
         let file = fs::OpenOptions::new()
             .write(true)
             .open(path)
-            .map_err(|error| StorageError::Io(error.to_string()))?;
+            .map_err(|error| storage_error("open", path, &error))?;
         file.sync_all()
-            .map_err(|error| StorageError::Io(error.to_string()))
+            .map_err(|error| storage_error("sync", path, &error))
     }
 
     fn truncate(&self, path: &Path, size: u64) -> Result<(), StorageError> {
         let file = fs::OpenOptions::new()
             .write(true)
             .open(path)
-            .map_err(|error| StorageError::Io(error.to_string()))?;
+            .map_err(|error| storage_error("open", path, &error))?;
         file.set_len(size)
-            .map_err(|error| StorageError::Io(error.to_string()))
+            .map_err(|error| storage_error("truncate", path, &error))
     }
 
     fn delete(&self, path: &Path) -> Result<(), StorageError> {
         match fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(StorageError::Io(error.to_string())),
+            Err(error) => Err(storage_error("delete", path, &error)),
         }
     }
 
@@ -285,7 +297,7 @@ impl StoragePort for StdStorage {
                 if error.kind() == std::io::ErrorKind::NotFound {
                     StorageError::NotFound(path.display().to_string())
                 } else {
-                    StorageError::Io(error.to_string())
+                    storage_error("metadata", path, &error)
                 }
             })
     }
@@ -320,6 +332,32 @@ mod tests {
         let result = StdFileSystem.read_to_string(&path).expect("read succeeds");
 
         assert_eq!(result, None);
+    }
+
+    #[test]
+    fn listing_failure_names_the_operation_and_path() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("missing");
+        let message = StdFileSystem
+            .list_dir(&path)
+            .expect_err("listing a missing directory fails")
+            .to_string();
+
+        assert!(message.contains("list_dir"));
+        assert!(message.contains(&path.display().to_string()));
+    }
+
+    #[test]
+    fn storage_failure_names_the_operation_and_path() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("absent.bin");
+        let message = StdStorage
+            .write_at(&path, 0, b"data")
+            .expect_err("writing a missing file fails")
+            .to_string();
+
+        assert!(message.contains("open"));
+        assert!(message.contains(&path.display().to_string()));
     }
 
     #[test]

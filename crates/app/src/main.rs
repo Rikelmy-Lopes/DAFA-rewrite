@@ -11,9 +11,14 @@ mod webview;
 
 use std::error::Error;
 
+use dafa_core::logging::format_error_chain;
+
 fn main() {
     if let Err(error) = run() {
-        eprintln!("DAFA failed to start: {error}");
+        eprintln!(
+            "DAFA failed to start: {}",
+            format_error_chain(error.as_ref())
+        );
         std::process::exit(1);
     }
 }

@@ -25,8 +25,9 @@ impl<F: FileSystem> JsonConfigStore<F> {
     }
 
     fn save_defaults(&self, config: &Config) -> Result<(), ConfigError> {
-        let encoded = serde_json::to_vec_pretty(config)
-            .map_err(|error| ConfigError::Write(error.to_string()))?;
+        let encoded = serde_json::to_vec_pretty(config).map_err(|error| {
+            ConfigError::Write(format!("serialize {}: {error}", self.path.display()))
+        })?;
         self.file_system
             .write_atomic(&self.path, &encoded)
             .map_err(|error| ConfigError::Write(error.to_string()))
@@ -49,7 +50,11 @@ impl<F: FileSystem> ConfigStore for JsonConfigStore<F> {
         };
         let load = parse_config(&text);
         for warning in &load.warnings {
-            tracing::warn!(key = %warning.message_key(), "configuration problem");
+            tracing::warn!(
+                path = %self.path.display(),
+                key = %warning.message_key(),
+                "configuration problem; the affected values use defaults"
+            );
         }
         Ok(load)
     }
@@ -63,11 +68,16 @@ impl<F: FileSystem> ConfigStore for JsonConfigStore<F> {
 /// Parses configuration JSON with per-field defaults.
 #[must_use]
 pub fn parse_config(text: &str) -> ConfigLoad {
-    let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(text) else {
-        return ConfigLoad {
-            config: Config::default(),
-            warnings: vec![ConfigWarningKind::Malformed],
-        };
+    let mut map = match serde_json::from_str::<Value>(text) {
+        Ok(Value::Object(map)) => map,
+        Ok(_) => return malformed_config(),
+        Err(error) => {
+            tracing::warn!(
+                error = %crate::logging::format_error_chain(&error),
+                "configuration file is not valid JSON"
+            );
+            return malformed_config();
+        }
     };
     let version = map
         .get("version")
@@ -115,6 +125,13 @@ pub fn parse_config(text: &str) -> ConfigLoad {
     };
     let config = enforce_positive_fields(config, &defaults, &mut warnings);
     ConfigLoad { config, warnings }
+}
+
+fn malformed_config() -> ConfigLoad {
+    ConfigLoad {
+        config: Config::default(),
+        warnings: vec![ConfigWarningKind::Malformed],
+    }
 }
 
 fn take<T: DeserializeOwned + Clone>(

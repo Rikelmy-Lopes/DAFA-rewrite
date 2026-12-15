@@ -3,8 +3,7 @@
 use std::sync::Arc;
 
 use dafa_core::features::settings::logging::LoggingController;
-use dafa_core::features::settings::model::LogLevel;
-use dafa_core::features::settings::ports::LogLevelSink;
+use dafa_core::logging::format_error_chain;
 use eframe::egui::{self, RichText};
 use tokio::runtime::Runtime;
 
@@ -25,8 +24,7 @@ pub struct DafaApp {
     view_model: ViewModel,
     webview: Option<BrowserWebView>,
     _runtime: Runtime,
-    logging: Arc<LoggingController>,
-    log_level: LogLevel,
+    _logging: Arc<LoggingController>,
 }
 
 impl DafaApp {
@@ -38,14 +36,12 @@ impl DafaApp {
             runtime,
             logging,
         } = bootstrap;
-        let log_level = view_model.snapshot.log_level;
         let view_model = ViewModel::new(context.egui_ctx.clone(), view_model);
         Self {
             view_model,
             webview: None,
             _runtime: runtime,
-            logging,
-            log_level,
+            _logging: logging,
         }
     }
 
@@ -80,13 +76,6 @@ impl DafaApp {
         });
     }
 
-    fn sync_log_level(&mut self) {
-        let level = self.view_model.current_config().log_level;
-        if level != self.log_level && self.logging.set_level(level).is_ok() {
-            self.log_level = level;
-        }
-    }
-
     fn sync_webview(
         &mut self,
         context: &egui::Context,
@@ -117,13 +106,15 @@ impl eframe::App for DafaApp {
     /// Stops active work and persists state before the window closes.
     fn on_exit(&mut self) {
         if let Err(error) = self.view_model.shutdown() {
-            tracing::error!(%error, "download queue could not be persisted at shutdown");
+            tracing::error!(
+                error = %format_error_chain(&error),
+                "download queue could not be persisted at shutdown"
+            );
         }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.view_model.poll();
-        self.sync_log_level();
         let theme = theme::apply(ui.ctx(), self.view_model.current_config().theme);
 
         let labels = DownloadLabels {
