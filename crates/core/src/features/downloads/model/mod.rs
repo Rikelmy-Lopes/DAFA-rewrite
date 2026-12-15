@@ -10,6 +10,8 @@ pub mod progress;
 pub mod queue;
 /// Segment model and splitting.
 pub mod segment;
+/// Sliding-window transfer speed measurement.
+pub mod speed;
 /// Download state machine.
 pub mod state;
 
@@ -21,4 +23,5 @@ pub use filename::{
 pub use progress::{Progress, ProgressError};
 pub use queue::Queue;
 pub use segment::{split, Segment, SegmentStatus, MIN_SEGMENT_SIZE};
+pub use speed::{SpeedMeter, DEFAULT_SPEED_WINDOW};
 pub use state::{DownloadState, TransitionError};
