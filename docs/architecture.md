@@ -75,11 +75,12 @@ Command execution runs on a tokio task. The dispatcher validates the command, ca
 | `Segment` | Index, byte range and progress for a segmented transfer, used only when the server supports ranges and reports the total file size |
 | `Queue` | Ordering, concurrency limits and membership operations |
 
-The queue owns ordering and concurrency. A download owns its state and progress. `Added` is transient: it exists only between command acceptance and scheduler admission. Scheduler admission moves a new download to `Queued`; acquiring a slot moves it to `Running`. Resuming a `Paused` download also moves it to `Queued`; the scheduler starts it when a slot is free or opens. `Queued` means it waits for a concurrency slot. A link captured from the webview becomes a download request; it is not a separate long-lived feature entity.
+The queue owns ordering and concurrency. A download owns its state and progress. Adding a download keeps it in `Added` until the user starts it. Starting a new download moves it to `Queued`; acquiring a slot moves it to `Running`. Resuming a `Paused` download also moves it to `Queued`; the scheduler starts it when a slot is free or opens. `Queued` means it waits for a concurrency slot. A link captured from the webview becomes a download request; it is not a separate long-lived feature entity.
 
 ```text
 Added -> Queued -> Running -> Completed
 Added -> Cancelled
+Added -> Queued (user start)
 Queued/Running -> Paused
 Paused -> Queued (resume)
 Queued -> Running (slot available)
@@ -88,7 +89,7 @@ Failed -> Queued (user retry) or Cancelled
 Added/Queued/Running/Paused/Failed -> Cancelled
 ```
 
-`Added` is not persisted and is not a stable UI state. After a process restart, `Queued` and `Running` become `Paused`; terminal states stay terminal. The scheduler is not persisted and does not start downloads on startup.
+`Added` is not persisted. After a process restart, `Queued` and `Running` become `Paused`; terminal states stay terminal. The scheduler is not persisted and does not start downloads on startup.
 
 `Completed` and `Cancelled` are terminal. Remove is a queue operation, not a state. Cancel keeps the partial `.part` and segment state for resume. Remove deletes the `.part` and segment state; removing a completed download deletes the final file. Progress is monotonic within a run and bounded by the total size.
 
@@ -198,7 +199,7 @@ Downloads survive restarts through JSON state files, written atomically (tempora
 
 `downloads.json` stores the queue and every download: id, source URL, destination, resolved filename, optional per-download bandwidth limit, state, progress, elapsed time, segment count, range-support flag, error and timestamps. It is written on state changes and periodically, and flushed on shutdown. The app loads it before the scheduler starts.
 
-- `Added` is transient and is not persisted; a saved entry is `Queued` or later.
+- `Added` is not persisted; a saved entry is `Queued` or later.
 - `Queued` restores as `Paused`; the scheduler does not start it.
 - `Running` restores as `Paused`; it resumes from its saved offset after the user resumes it.
 - `Paused` restores as `Paused`; it resumes from its saved offset after the user resumes it.

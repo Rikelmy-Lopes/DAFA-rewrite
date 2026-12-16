@@ -7,7 +7,7 @@ use thiserror::Error;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DownloadState {
-    /// Accepted, not yet admitted to the queue. Never persisted.
+    /// Accepted by the user, not yet started. Never persisted.
     Added,
     /// Waiting for a concurrency slot.
     Queued,

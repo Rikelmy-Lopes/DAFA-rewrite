@@ -592,12 +592,9 @@ impl DownloadsService {
         );
         download.progress = Progress::new(target.total_size);
         download.supports_ranges = target.supports_ranges;
-        if let Err(error) = download.transition_to(DownloadState::Queued, self.shared.clock.now()) {
-            return Err(command_error(DownloadError::InvalidTransition(error)));
-        }
-        if command.mode == EnqueueMode::Hold {
+        if command.mode == EnqueueMode::Start {
             if let Err(error) =
-                download.transition_to(DownloadState::Paused, self.shared.clock.now())
+                download.transition_to(DownloadState::Queued, self.shared.clock.now())
             {
                 return Err(command_error(DownloadError::InvalidTransition(error)));
             }
@@ -607,8 +604,8 @@ impl DownloadsService {
             url = %redact_url(&download.source_url),
             filename = %download.filename,
             destination = %download.destination.display(),
-            paused = command.mode == EnqueueMode::Hold,
-            "download queued"
+            state = ?download.state,
+            "download enqueued"
         );
         {
             let Ok(mut queue) = self.shared.queue.lock() else {
@@ -1781,7 +1778,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hold_mode_queues_the_entry_paused_without_starting() {
+    async fn hold_mode_adds_the_entry_in_added_without_starting() {
         let fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 1);
         let mut events = fixture.events.subscribe();
         let mut command = enqueue("https://example.test/file.bin");
@@ -1791,12 +1788,39 @@ mod tests {
         fixture.service.wait_for_idle().await;
 
         let downloads = fixture.service.downloads();
-        assert_eq!(downloads[0].state, DownloadState::Paused);
+        assert_eq!(downloads[0].state, DownloadState::Added);
         assert_eq!(downloads[0].file_path(), part_destination());
         assert_eq!(fixture.storage.contents(&destination()), None);
         assert!(fixture.storage.contents(&part_destination()).is_none());
         let names = drain(&mut events);
         assert!(!names.contains(&"DownloadStarted".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn resume_starts_an_added_download() {
+        let fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 1);
+        let mut command = enqueue("https://example.test/file.bin");
+        command.mode = EnqueueMode::Hold;
+        fixture.service.apply(&command).await.expect("enqueue");
+        let id = fixture.service.downloads()[0].id;
+        assert_eq!(
+            fixture.service.download(id).map(|view| view.state),
+            Some(DownloadState::Added)
+        );
+
+        fixture
+            .service
+            .apply(&ResumeDownload { id })
+            .await
+            .expect("resume");
+        fixture.service.wait_for_idle().await;
+
+        let view = fixture.service.download(id).expect("download");
+        assert_eq!(view.state, DownloadState::Completed);
+        assert_eq!(
+            fixture.storage.contents(&destination()),
+            Some(b"hello".to_vec())
+        );
     }
 
     #[tokio::test]
@@ -2649,7 +2673,7 @@ mod tests {
             downloads.iter().map(|view| view.state).collect::<Vec<_>>(),
             vec![
                 DownloadState::Running,
-                DownloadState::Paused,
+                DownloadState::Added,
                 DownloadState::Queued,
                 DownloadState::Queued
             ]

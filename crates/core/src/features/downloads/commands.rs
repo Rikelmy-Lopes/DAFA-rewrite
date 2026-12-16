@@ -9,7 +9,7 @@ use crate::ids::DownloadId;
 /// What the queue does with a newly added download.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum EnqueueMode {
-    /// Keep the entry paused until the user resumes it.
+    /// Keep the entry in the `Added` state until the user starts it.
     Hold,
     /// Let the scheduler start it when a concurrency slot is free.
     #[default]
@@ -77,7 +77,7 @@ impl Command for PauseDownload {
     }
 }
 
-/// Resumes a paused download.
+/// Starts an added download or resumes a paused one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResumeDownload {
     /// Download identifier.

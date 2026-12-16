@@ -198,7 +198,24 @@ fn menu_items(
     id: DownloadId,
 ) -> Vec<(RowIcon, &'static str, DownloadAction)> {
     match state {
-        DownloadState::Added | DownloadState::Queued => vec![
+        DownloadState::Added => vec![
+            (
+                RowIcon::Play,
+                "downloads.menu.start",
+                DownloadAction::Resume(id),
+            ),
+            (
+                RowIcon::Cancel,
+                "downloads.menu.cancel",
+                DownloadAction::Cancel(id),
+            ),
+            (
+                RowIcon::Remove,
+                "downloads.menu.remove",
+                DownloadAction::Remove(id),
+            ),
+        ],
+        DownloadState::Queued => vec![
             (
                 RowIcon::Pause,
                 "downloads.menu.pause_queue",
@@ -421,6 +438,19 @@ mod tests {
 
         assert_eq!(name_width(0.0, &columns), columns.name_min);
         assert_eq!(name_width(10_000.0, &columns), columns.name_max);
+    }
+
+    #[test]
+    fn added_row_offers_start_not_pause() {
+        let id = DownloadId::from_uuid(uuid::Uuid::from_u128(4));
+        let items = menu_items(DownloadState::Added, id);
+
+        assert!(items.iter().any(
+            |(_, _, action)| matches!(action, DownloadAction::Resume(resume) if *resume == id)
+        ));
+        assert!(!items
+            .iter()
+            .any(|(_, _, action)| matches!(action, DownloadAction::Pause(_))));
     }
 
     #[test]

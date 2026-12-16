@@ -24,7 +24,7 @@ Each screen owns one purpose. Tabs are top-level navigation; no screen embeds an
 Every download in the Downloads screen shows a progress bar with a percentage.
 
 - The percentage is completed bytes divided by total size, shown as a whole number beside the bar. A completed download shows `100%`; its total size is the destination file size on disk.
-- A newly queued download shows `0%` until it starts. A resumed download keeps its last progress and percentage while queued. `Added` is transient and is not a stable UI state. Paused, failed and cancelled downloads keep their last progress and percentage. Remove deletes the download and its partial data. Remove is an action, not a displayed state.
+- A newly queued download shows `0%` until it starts. A resumed download keeps its last progress and percentage while queued. An added download shows `0%` and stays in the `Added` state until started. Paused, failed and cancelled downloads keep their last progress and percentage. Remove deletes the download and its partial data. Remove is an action, not a displayed state.
 - While running, when the server does not report a total size, the bar is indeterminate and the percentage shows `?`.
 - The bar updates from coalesced progress events, not every transport chunk.
 - Progress is monotonic within a run. Retry resumes from the last checkpoint and keeps the recorded progress.
@@ -33,7 +33,7 @@ Every download in the Downloads screen shows a progress bar with a percentage.
 
 Each download in the Downloads screen shows its elapsed time and current download speed beside the progress bar.
 
-- Elapsed time is the time since the download started, excluding time while paused. It stops while the download is paused and resumes from the same value. A newly queued download shows `--` until it starts; a resumed download keeps its elapsed time while queued. `Added` is transient. It does not reset on retry, which resumes from the last checkpoint.
+- Elapsed time is the time since the download started, excluding time while paused. It stops while the download is paused and resumes from the same value. A newly queued download shows `--` until it starts; a resumed download keeps its elapsed time while queued. An added download shows `--` until it starts. It does not reset on retry, which resumes from the last checkpoint.
 - Speed is the current transfer rate, shown with the same size formatter as the downloaded amount, followed by `/s`. It shows `--` while no data is transferred, such as when queued, paused or between chunks.
 - Values update from the same coalesced progress events as the bar. They are GUI views of core data; build them when the GUI is created, not before.
 
@@ -63,7 +63,7 @@ The Settings screen holds user preferences. Its only primary action is save.
 - **Any URL loads.** The embedded webview navigates to any URL the user enters. No allowlist blocks navigation.
 - **History column.** The History toggle shows the visited pages vertically beside the webview, newest first. Each row shows the visit hour (`HH:MM`), the title and the domain. Selecting an entry navigates to it and closes the column. Core records web URLs only, ignores consecutive repeats, moves revisits to the front and keeps the newest 500 entries in `history.json`. The webview profile under the app-data directory keeps cookies, cache and session navigation across restarts.
 - **One link at a time.** The browser captures the current page URL, or a URL started as a download by the page, and shows a confirmation dialog before anything is queued. Page scanning is out of scope for now.
-- **Confirmation shows resolved details.** The dialog shows the captured URL with a copy action, the resolved filename split from its extension, the file size, and the destination folder. Core resolves the filename and size from a `HEAD` request before the dialog opens, so the automatic numeric suffix is visible. The folder is read-only and changes only through the folder picker. Add keeps the entry paused; Start queues it and lets the scheduler start it when a concurrency slot is free.
+- **Confirmation shows resolved details.** The dialog shows the captured URL with a copy action, the resolved filename split from its extension, the file size, and the destination folder. Core resolves the filename and size from a `HEAD` request before the dialog opens, so the automatic numeric suffix is visible. The folder is read-only and changes only through the folder picker. Add keeps the entry in the `Added` state; Start queues it and lets the scheduler start it when a concurrency slot is free.
 
 ## Visual language
 

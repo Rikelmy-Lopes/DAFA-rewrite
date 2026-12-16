@@ -64,6 +64,7 @@
   "downloads.error": "Error",
   "downloads.elapsed": "Elapsed",
   "downloads.progress.unknown": "Unknown size",
+  "downloads.menu.start": "Start",
   "downloads.menu.pause": "Pause",
   "downloads.menu.pause_queue": "Pause",
   "downloads.menu.resume": "Resume",

@@ -189,6 +189,13 @@ mod tests {
     }
 
     #[test]
+    fn download_menu_start_key_resolves() {
+        let catalog = Catalog::english().expect("embedded catalog loads");
+
+        assert!(catalog.t("downloads.menu.start").is_ok());
+    }
+
+    #[test]
     fn malformed_catalog_returns_a_typed_error() {
         let result = Catalog::from_json("not json");
 
