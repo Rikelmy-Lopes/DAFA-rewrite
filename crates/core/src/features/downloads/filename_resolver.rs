@@ -1,6 +1,7 @@
 //! Destination filename resolution through a `HEAD` request.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use url::Url;
@@ -37,6 +38,7 @@ pub async fn resolve_target(
     url: &Url,
     directory: &Path,
     probe: &dyn FileProbe,
+    occupied: &HashSet<PathBuf>,
 ) -> Result<ResolvedTarget, DownloadError> {
     let head = http.head(url).await.map_err(|error| {
         DownloadError::Transfer(format!(
@@ -45,7 +47,7 @@ pub async fn resolve_target(
             format_error_chain(&error)
         ))
     })?;
-    let filename = resolve_name(&base_filename(&head, url), directory, probe)?;
+    let filename = resolve_name(&base_filename(&head, url), directory, probe, occupied)?;
     Ok(ResolvedTarget {
         filename,
         total_size: head.total_size,
@@ -59,18 +61,20 @@ pub(crate) fn resolve_available_filename(
     base: &str,
     directory: &Path,
     probe: &dyn FileProbe,
+    occupied: &HashSet<PathBuf>,
 ) -> Result<String, DownloadError> {
-    resolve_name(base, directory, probe)
+    resolve_name(base, directory, probe, occupied)
 }
 
 fn resolve_name(
     base: &str,
     directory: &Path,
     probe: &dyn FileProbe,
+    occupied: &HashSet<PathBuf>,
 ) -> Result<String, DownloadError> {
     let directory: PathBuf = directory.to_path_buf();
     let probe_error: RefCell<Option<StorageError>> = RefCell::new(None);
-    let exists = |name: &str| match path_exists(probe, &directory, name) {
+    let exists = |name: &str| match path_exists(probe, &directory, name, occupied) {
         Ok(exists) => exists,
         Err(error) => {
             tracing::warn!(
@@ -100,11 +104,21 @@ fn base_filename(head: &HeadResponse, url: &Url) -> String {
         .unwrap_or_else(|| FALLBACK_FILENAME.to_owned())
 }
 
-fn path_exists(probe: &dyn FileProbe, directory: &Path, name: &str) -> Result<bool, StorageError> {
-    if probe.exists(&directory.join(name))? {
+fn path_exists(
+    probe: &dyn FileProbe,
+    directory: &Path,
+    name: &str,
+    occupied: &HashSet<PathBuf>,
+) -> Result<bool, StorageError> {
+    let destination = directory.join(name);
+    if occupied.contains(&destination) || probe.exists(&destination)? {
         return Ok(true);
     }
-    probe.exists(&directory.join(part_filename(name)))
+    let part = directory.join(part_filename(name));
+    if occupied.contains(&part) {
+        return Ok(true);
+    }
+    probe.exists(&part)
 }
 
 #[cfg(test)]
@@ -158,8 +172,9 @@ mod tests {
         };
         let url = Url::parse("https://example.test/other.bin").expect("url");
         let probe = ExistingFiles(vec!["report.pdf"]);
+        let occupied = HashSet::new();
 
-        let target = resolve_target(&http, &url, Path::new("downloads"), &probe)
+        let target = resolve_target(&http, &url, Path::new("downloads"), &probe, &occupied)
             .await
             .expect("resolve");
 
@@ -181,8 +196,9 @@ mod tests {
         };
         let url = Url::parse("https://example.test/other.bin").expect("url");
         let probe = ExistingFiles(vec!["report.pdf.part"]);
+        let occupied = HashSet::new();
 
-        let target = resolve_target(&http, &url, Path::new("downloads"), &probe)
+        let target = resolve_target(&http, &url, Path::new("downloads"), &probe, &occupied)
             .await
             .expect("resolve");
 
@@ -200,12 +216,14 @@ mod tests {
             seen: Mutex::new(Vec::new()),
         };
         let url = Url::parse("https://example.test/my%20file.bin").expect("url");
+        let occupied = HashSet::new();
 
         let target = resolve_target(
             &http,
             &url,
             Path::new("downloads"),
             &ExistingFiles::default(),
+            &occupied,
         )
         .await
         .expect("resolve");
@@ -233,8 +251,16 @@ mod tests {
             seen: Mutex::new(Vec::new()),
         };
         let url = Url::parse("https://example.test/report.pdf").expect("url");
+        let occupied = HashSet::new();
 
-        let result = resolve_target(&http, &url, Path::new("downloads"), &FailingProbe).await;
+        let result = resolve_target(
+            &http,
+            &url,
+            Path::new("downloads"),
+            &FailingProbe,
+            &occupied,
+        )
+        .await;
 
         match result {
             Err(DownloadError::Storage(detail)) => {
@@ -252,15 +278,45 @@ mod tests {
             seen: Mutex::new(Vec::new()),
         };
         let url = Url::parse("https://example.test/file.bin").expect("url");
+        let occupied = HashSet::new();
 
         let result = resolve_target(
             &http,
             &url,
             Path::new("downloads"),
             &ExistingFiles::default(),
+            &occupied,
         )
         .await;
 
         assert!(matches!(result, Err(DownloadError::Transfer(_))));
+    }
+
+    #[tokio::test]
+    async fn queued_destination_causes_the_final_name_to_be_suffixed() {
+        let http = HeadOnly {
+            response: Ok(HeadResponse {
+                total_size: Some(10),
+                filename: Some("report.pdf".to_owned()),
+                supports_ranges: true,
+            }),
+            seen: Mutex::new(Vec::new()),
+        };
+        let url = Url::parse("https://example.test/other.bin").expect("url");
+        let occupied: HashSet<PathBuf> = [PathBuf::from("downloads").join("report.pdf")]
+            .into_iter()
+            .collect();
+
+        let target = resolve_target(
+            &http,
+            &url,
+            Path::new("downloads"),
+            &ExistingFiles::default(),
+            &occupied,
+        )
+        .await
+        .expect("resolve");
+
+        assert_eq!(target.filename, "report-1.pdf");
     }
 }

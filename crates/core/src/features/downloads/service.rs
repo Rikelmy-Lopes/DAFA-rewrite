@@ -5,7 +5,7 @@
 //! enqueue resolves the target with one `HEAD` request and every transfer runs
 //! in a background task.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -181,6 +181,7 @@ struct Shared {
     cancels: Mutex<HashMap<DownloadId, Arc<AtomicBool>>>,
     hints: Mutex<HashMap<DownloadId, TransferHint>>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    enqueue_gate: tokio::sync::Mutex<()>,
 }
 
 /// Persists segment checkpoints for the transfer engine.
@@ -257,6 +258,7 @@ impl DownloadsService {
             cancels: Mutex::new(HashMap::new()),
             hints: Mutex::new(HashMap::new()),
             tasks: Mutex::new(Vec::new()),
+            enqueue_gate: tokio::sync::Mutex::new(()),
         };
         Self {
             shared: Arc::new(shared),
@@ -434,6 +436,19 @@ impl DownloadsService {
         }
     }
 
+    /// Returns every destination and incomplete path currently owned by the
+    /// queue.
+    fn occupied_paths(&self) -> Result<HashSet<PathBuf>, DownloadError> {
+        let Ok(queue) = self.shared.queue.lock() else {
+            return Err(DownloadError::Storage("queue lock poisoned".to_owned()));
+        };
+        Ok(queue
+            .ordered()
+            .iter()
+            .flat_map(|download| [download.destination.clone(), download.part_path()])
+            .collect())
+    }
+
     /// Resolves the filename and size a link would use without queueing it.
     ///
     /// # Errors
@@ -446,11 +461,13 @@ impl DownloadsService {
         directory: &Path,
     ) -> Result<DownloadPreview, CommandError> {
         let url = parse_source(url)?;
+        let occupied = self.occupied_paths().map_err(command_error)?;
         let target = resolve_target(
             self.shared.http.as_ref(),
             &url,
             directory,
             self.shared.probe.as_ref(),
+            &occupied,
         )
         .await
         .map_err(|error| {
@@ -469,16 +486,19 @@ impl DownloadsService {
     }
 
     async fn enqueue(&self, command: &EnqueueDownload) -> Result<(), CommandError> {
+        let _enqueue = self.shared.enqueue_gate.lock().await;
         let url = parse_source(&command.url)?;
         let directory = command
             .directory
             .clone()
             .unwrap_or_else(|| self.shared.directory.clone());
+        let occupied = self.occupied_paths().map_err(command_error)?;
         let target = resolve_target(
             self.shared.http.as_ref(),
             &url,
             &directory,
             self.shared.probe.as_ref(),
+            &occupied,
         )
         .await
         .map_err(|error| {
@@ -493,7 +513,7 @@ impl DownloadsService {
         let id = self.shared.ids.next_id();
         let filename = match command.filename.as_deref() {
             Some(requested) => {
-                resolve_available_filename(requested, &directory, &*self.shared.probe)?
+                resolve_available_filename(requested, &directory, &*self.shared.probe, &occupied)?
             }
             None => target.filename,
         };
@@ -1700,6 +1720,57 @@ mod tests {
         assert!(fixture.storage.contents(&part_destination()).is_none());
         let names = drain(&mut events);
         assert!(!names.contains(&"DownloadStarted".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn duplicate_queued_downloads_receive_distinct_destinations() {
+        let fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 1);
+        let mut command = enqueue("https://example.test/file.bin");
+        command.mode = EnqueueMode::Hold;
+
+        fixture
+            .service
+            .apply(&command)
+            .await
+            .expect("first enqueue");
+        fixture
+            .service
+            .apply(&command)
+            .await
+            .expect("second enqueue");
+
+        let downloads = fixture.service.downloads();
+        assert_eq!(downloads.len(), 2);
+        assert_eq!(downloads[0].filename, "file.bin");
+        assert_eq!(downloads[0].destination, destination());
+        assert_eq!(downloads[1].filename, "file-1.bin");
+        assert_eq!(
+            downloads[1].destination,
+            PathBuf::from("downloads").join("file-1.bin")
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_explicit_filenames_avoid_queued_destinations() {
+        let fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 1);
+        let mut command = enqueue("https://example.test/file.bin");
+        command.mode = EnqueueMode::Hold;
+        command.filename = Some("renamed.bin".to_owned());
+
+        fixture
+            .service
+            .apply(&command)
+            .await
+            .expect("first enqueue");
+        fixture
+            .service
+            .apply(&command)
+            .await
+            .expect("second enqueue");
+
+        let downloads = fixture.service.downloads();
+        assert_eq!(downloads[0].filename, "renamed.bin");
+        assert_eq!(downloads[1].filename, "renamed-1.bin");
     }
 
     #[tokio::test]
