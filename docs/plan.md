@@ -423,7 +423,7 @@ Resolve before the milestone that needs them. Record the choice in the owning do
 
 1. **ID strategy (M1).** `Uuid` v4 behind `IdSource` is the default. A monotonically increasing persisted counter is an alternative; it requires its own state file and migration story. Default: `Uuid` v4.
 2. **Progress coalescing interval (M2).** Default 250 ms. It may become a config field later. If it does, it gets a config row, a default function, a round-trip test and a line in [architecture.md](architecture.md).
-3. **Retry policy (M6).** Proposed default: 3 attempts, exponential backoff starting at 1 second, capped at 30 seconds, retry only transport and `5xx`. A per-download retry count is not a config field unless requested.
+3. **Retry policy (M6).** Proposed default: 3 attempts, exponential backoff starting at 1 second, capped at 30 seconds, retry transport failures, interrupted bodies and `5xx`. A per-download retry count is not a config field unless requested.
 4. **Duplicate captures (M9).** Proposed: no dedupe. Capturing the same URL twice enqueues two downloads, and filename collision suffixing keeps them apart. Add dedupe only on request.
 5. **`Content-Length` conflict (M6).** When `HEAD` reports a total but ranged `GET` disagrees, treat the transfer as unsegmented and restart from zero with a warning. Alternative: fail the download.
 6. **Segment count change while running (M7).** Proposed: a change applies to the next download; running downloads keep their current segmentation.

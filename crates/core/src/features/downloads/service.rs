@@ -38,8 +38,8 @@ use crate::features::downloads::ports::{DownloadStatePersistence, FileProbe, Seg
 use crate::features::downloads::scheduler::Scheduler;
 use crate::features::downloads::segment_store::{resume_plan, SegmentLoad};
 use crate::features::downloads::transfer::{
-    Pacing, ProgressListener, ProgressUpdate, SegmentCheckpoint, TransferEngine, TransferError,
-    TransferOutcome, TransferRequest,
+    Pacing, ProgressListener, ProgressUpdate, ResumeSource, ResumeState, SegmentCheckpoint,
+    TransferEngine, TransferError, TransferOutcome, TransferRequest,
 };
 use crate::ids::{DownloadId, IdSource};
 use crate::logging::{format_error_chain, redact_url};
@@ -176,9 +176,10 @@ struct Shared {
     enqueue_gate: tokio::sync::Mutex<()>,
 }
 
-/// Persists segment checkpoints for the transfer engine.
+/// Persists and recovers the resume state of a download.
 struct StoreCheckpoint {
     segments: Arc<dyn SegmentPersistence>,
+    storage: Arc<dyn StoragePort>,
 }
 
 impl SegmentCheckpoint for StoreCheckpoint {
@@ -189,6 +190,75 @@ impl SegmentCheckpoint for StoreCheckpoint {
                 error = %format_error_chain(&error),
                 "segment checkpoint failed"
             );
+        }
+    }
+}
+
+impl ResumeSource for StoreCheckpoint {
+    fn resume(&self, id: DownloadId, destination: &Path) -> Option<ResumeState> {
+        let file_len = match self.storage.len(destination) {
+            Ok(length) => length,
+            Err(StorageError::NotFound(_)) => 0,
+            Err(error) => {
+                tracing::warn!(
+                    id = %id,
+                    path = %destination.display(),
+                    error = %format_error_chain(&error),
+                    "resume length could not be read; restarting from zero"
+                );
+                0
+            }
+        };
+        let saved = match self.segments.load(id) {
+            Ok(SegmentLoad::Loaded(segments)) => segments,
+            Ok(SegmentLoad::Missing) => Vec::new(),
+            Ok(SegmentLoad::Corrupt) => {
+                tracing::warn!(id = %id, "segment state is corrupt; restarting from zero");
+                Vec::new()
+            }
+            Err(error) => {
+                tracing::warn!(
+                    id = %id,
+                    error = %format_error_chain(&error),
+                    "segment state could not be read; restarting from zero"
+                );
+                Vec::new()
+            }
+        };
+        let plan = resume_plan(&saved, file_len);
+        if plan.restart_all && !saved.is_empty() {
+            return Some(self.restart(destination, id));
+        }
+        let segments = if plan.restart_all {
+            Vec::new()
+        } else {
+            plan.segments
+        };
+        let resume_from = if segments.is_empty() {
+            file_len
+        } else {
+            segments.iter().map(|segment| segment.offset).sum()
+        };
+        Some(ResumeState {
+            resume_from,
+            segments,
+        })
+    }
+}
+
+impl StoreCheckpoint {
+    fn restart(&self, destination: &Path, id: DownloadId) -> ResumeState {
+        if let Err(error) = self.storage.truncate(destination, 0) {
+            tracing::warn!(
+                id = %id,
+                path = %destination.display(),
+                error = %format_error_chain(&error),
+                "incompatible partial data could not be truncated; restarting from zero"
+            );
+        }
+        ResumeState {
+            resume_from: 0,
+            segments: Vec::new(),
         }
     }
 }
@@ -222,15 +292,18 @@ impl DownloadsService {
     /// Creates the service and wires the transfer engine to segment storage.
     #[must_use]
     pub fn new(ports: DownloadsPorts) -> Self {
+        let checkpoint = Arc::new(StoreCheckpoint {
+            segments: Arc::clone(&ports.segments),
+            storage: Arc::clone(&ports.storage),
+        });
         let engine = TransferEngine::new(
             Arc::clone(&ports.http),
             Arc::clone(&ports.storage),
             Arc::clone(&ports.events),
             Arc::clone(&ports.clock),
         )
-        .with_checkpoint(Arc::new(StoreCheckpoint {
-            segments: Arc::clone(&ports.segments),
-        }))
+        .with_checkpoint(Arc::clone(&checkpoint) as Arc<dyn SegmentCheckpoint>)
+        .with_resume(checkpoint as Arc<dyn ResumeSource>)
         .with_pacing(Arc::clone(&ports.bandwidth) as Arc<dyn Pacing>);
         let shared = Shared {
             queue: Mutex::new(Queue::new()),
@@ -589,27 +662,22 @@ impl DownloadsService {
 
     fn retry(&self, id: DownloadId) -> Result<(), DownloadError> {
         self.transition(id, DownloadState::Queued, |shared, download, _previous| {
-            download.progress = Progress::new(download.progress.total());
+            let checkpoint = checkpoint_bytes(shared, download);
+            let total = download.progress.total();
+            let elapsed = download.progress.elapsed();
+            let speed = download.progress.speed();
+            if let Err(error) = download.progress.record(checkpoint, total, elapsed, speed) {
+                tracing::warn!(
+                    id = %id,
+                    error = %format_error_chain(&error),
+                    "retry progress could not be recorded"
+                );
+            }
             download.last_error = None;
-            if let Err(error) = shared.segments.delete(id) {
-                tracing::warn!(
-                    id = %id,
-                    error = %format_error_chain(&error),
-                    "segment state could not be cleared on retry"
-                );
-            }
-            if let Err(error) = shared.storage.delete(&download.part_path()) {
-                tracing::warn!(
-                    id = %id,
-                    path = %download.part_path().display(),
-                    error = %format_error_chain(&error),
-                    "temporary download could not be cleared on retry"
-                );
-            }
             shared.forget_cancel(id);
             shared.publish(Arc::new(DownloadQueued { id }));
         })?;
-        tracing::info!(id = %id, "download queued for retry");
+        tracing::info!(id = %id, "download queued for retry from its saved offset");
         start_ready(&self.shared);
         Ok(())
     }
@@ -960,6 +1028,19 @@ impl Shared {
                             error = %format_error_chain(&error),
                             "download failed"
                         );
+                        let total = download.progress.total();
+                        let checkpoint = checkpoint_bytes(self, download);
+                        let elapsed = download.progress.elapsed();
+                        let speed = download.progress.speed();
+                        if let Err(error) =
+                            download.progress.record(checkpoint, total, elapsed, speed)
+                        {
+                            tracing::warn!(
+                                id = %id,
+                                error = %format_error_chain(&error),
+                                "failed download progress could not be recorded"
+                            );
+                        }
                         download.last_error = Some(key.to_owned());
                         if download.state == DownloadState::Running
                             && download.transition_to(DownloadState::Failed, now).is_ok()
@@ -1419,6 +1500,7 @@ mod tests {
         chunks: VecDeque<Vec<u8>>,
         signal: Option<mpsc::UnboundedSender<()>>,
         gate: Option<Arc<Semaphore>>,
+        interrupt: bool,
     }
 
     impl ResponseBody for GatedBody {
@@ -1437,6 +1519,10 @@ mod tests {
                 if let Some(gate) = self.gate.take() {
                     let _ = gate.acquire().await;
                 }
+                if self.interrupt {
+                    self.interrupt = false;
+                    return Err(HttpError::Interrupted("connection cut".to_owned()));
+                }
                 Ok(None)
             })
         }
@@ -1449,6 +1535,7 @@ mod tests {
         chunks: Vec<Vec<u8>>,
         data: Vec<u8>,
         status: AtomicU16,
+        interrupt: AtomicUsize,
         requests: Mutex<Vec<Option<ByteRange>>>,
         signal: Option<mpsc::UnboundedSender<()>>,
         gate: Option<Arc<Semaphore>>,
@@ -1465,6 +1552,7 @@ mod tests {
                 chunks,
                 data,
                 status: AtomicU16::new(200),
+                interrupt: AtomicUsize::new(0),
                 requests: Mutex::new(Vec::new()),
                 signal: None,
                 gate: None,
@@ -1474,6 +1562,10 @@ mod tests {
         fn ranges(mut self, supports: bool) -> Self {
             self.supports_ranges = supports;
             self
+        }
+
+        fn interrupt_once(&self) {
+            self.interrupt.store(1, Ordering::SeqCst);
         }
 
         fn gated(mut self, signal: mpsc::UnboundedSender<()>, gate: Arc<Semaphore>) -> Self {
@@ -1529,10 +1621,16 @@ mod tests {
                 Some(_) => vec![body].into(),
                 None => self.chunks.iter().cloned().collect(),
             };
+            let interrupt = range.is_none() && self.interrupt.swap(0, Ordering::SeqCst) > 0;
+            let mut chunks = chunks;
+            if interrupt {
+                chunks.truncate(1);
+            }
             let body = GatedBody {
                 chunks,
                 signal: self.signal.clone(),
                 gate: self.gate.clone(),
+                interrupt,
             };
             Box::pin(async move {
                 if status != 200 && status != 206 {
@@ -1985,6 +2083,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn interrupted_body_resumes_without_restarting_the_download() {
+        let http = MemoryHttp::new(vec![b"hel".to_vec(), b"lo".to_vec()]).ranges(true);
+        http.interrupt_once();
+        let fixture = fixture(http, 1);
+
+        fixture
+            .service
+            .apply(&enqueue("https://example.test/file.bin"))
+            .await
+            .expect("enqueue");
+        fixture.service.wait_for_idle().await;
+
+        let view = fixture.service.downloads()[0].clone();
+        assert_eq!(view.state, DownloadState::Completed);
+        assert_eq!(
+            fixture.storage.contents(&destination()),
+            Some(b"hello".to_vec())
+        );
+        assert_eq!(
+            fixture.http.requests.lock().expect("lock").last().cloned(),
+            Some(Some(ByteRange::new(3, 5)))
+        );
+    }
+
+    #[tokio::test]
     async fn remove_deletes_partial_data_and_segment_state() {
         let (signal, mut first_chunk) = mpsc::unbounded_channel();
         let gate = Arc::new(Semaphore::new(0));
@@ -2083,7 +2206,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retry_discards_the_temporary_file_before_restarting() {
+    async fn retry_resumes_from_the_saved_partial_file() {
         let (signal, mut first_chunk) = mpsc::unbounded_channel();
         let gate = Arc::new(Semaphore::new(0));
         let fixture = fixture(

@@ -121,7 +121,7 @@ impl ResponseBody for ReqwestBody {
         Box::pin(async move {
             let endpoint = redact_url(self.response.url());
             self.response.chunk().await.map_err(|error| {
-                HttpError::Body(format!("{endpoint}: {}", format_error_chain(&error)))
+                HttpError::Interrupted(format!("{endpoint}: {}", format_error_chain(&error)))
             })
         })
     }

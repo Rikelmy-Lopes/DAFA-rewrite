@@ -45,6 +45,9 @@ pub enum HttpError {
     /// The transport failed before a response was received.
     #[error("transport error: {0}")]
     Transport(String),
+    /// Reading the response body was interrupted after a partial transfer.
+    #[error("interrupted body: {0}")]
+    Interrupted(String),
     /// The server answered with an unexpected status.
     #[error("unexpected status: {0}")]
     Status(u16),

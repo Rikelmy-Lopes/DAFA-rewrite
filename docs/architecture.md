@@ -125,7 +125,7 @@ The global bandwidth budget is separate from concurrency. More segments or more 
 - The app resolves both the final filename and its `.part` path before queueing. Either name being present forces a suffix.
 - A download that is not `Completed` writes to `<resolved filename>.part`. The final name appears only after a successful no-replace rename.
 - Completion syncs the file, renames `.part` to the final name and only then marks the download `Completed`. A failed rename keeps the `.part` and marks the download `Failed`.
-- Removing a completed download deletes the final name. Removing any other state deletes its `.part` and segment state. Retry deletes any stale `.part` before restarting.
+- Removing a completed download deletes the final name. Removing any other state deletes its `.part` and segment state. Retry keeps the `.part` and segment state and resumes from the last checkpoint.
 
 ### Segment implementation
 
@@ -135,6 +135,7 @@ The global bandwidth budget is separate from concurrency. More segments or more 
 - Writes use `pwrite` at segment offsets on the `.part` path. Per-download coordination prevents overlapping writes; the preallocated file prevents gaps. The storage adapter fsyncs segment data before marking it complete and fsyncs the `.part` before completion.
 - On `416`, if the requested range is already covered by the `.part`, advance past it; otherwise fail or restart that segment.
 - Chunked or unknown-total responses use a single sequential stream on the `.part`. They are not segmented and do not preallocate the `.part`.
+- An interrupted response body is retried from the last checkpoint: the single stream resumes at the `.part` length and each segment resumes at its saved offset. A restarted stream truncates the `.part` only when the server ignores the range.
 - Cancel stops workers at checkpoints and keeps the partial `.part` and segment state for resume. Remove deletes the `.part`. Completion renames the `.part` to the final name.
 
 ## Feature boundaries

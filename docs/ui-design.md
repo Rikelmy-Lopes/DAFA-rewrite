@@ -27,13 +27,13 @@ Every download in the Downloads screen shows a progress bar with a percentage.
 - A newly queued download shows `0%` until it starts. A resumed download keeps its last progress and percentage while queued. `Added` is transient and is not a stable UI state. Paused, failed and cancelled downloads keep their last progress and percentage. Remove deletes the download and its partial data. Remove is an action, not a displayed state.
 - While running, when the server does not report a total size, the bar is indeterminate and the percentage shows `?`.
 - The bar updates from coalesced progress events, not every transport chunk.
-- Progress is monotonic within a run. A retry or restart starts again from zero.
+- Progress is monotonic within a run. Retry resumes from the last checkpoint and keeps the recorded progress.
 
 ## Download metrics
 
 Each download in the Downloads screen shows its elapsed time and current download speed beside the progress bar.
 
-- Elapsed time is the time since the download started, excluding time while paused. It stops while the download is paused and resumes from the same value. A newly queued download shows `--` until it starts; a resumed download keeps its elapsed time while queued. `Added` is transient. It resets when a download restarts or retries.
+- Elapsed time is the time since the download started, excluding time while paused. It stops while the download is paused and resumes from the same value. A newly queued download shows `--` until it starts; a resumed download keeps its elapsed time while queued. `Added` is transient. It does not reset on retry, which resumes from the last checkpoint.
 - Speed is the current transfer rate, shown with the same size formatter as the downloaded amount, followed by `/s`. It shows `--` while no data is transferred, such as when queued, paused or between chunks.
 - Values update from the same coalesced progress events as the bar. They are GUI views of core data; build them when the GUI is created, not before.
 

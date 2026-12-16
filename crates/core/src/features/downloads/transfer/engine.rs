@@ -16,8 +16,8 @@ use crate::features::downloads::events::DownloadProgress;
 use crate::features::downloads::model::segment::{split, Segment};
 use crate::features::downloads::model::speed::{SpeedMeter, DEFAULT_SPEED_WINDOW};
 use crate::features::downloads::transfer::{
-    segmented, single_stream, Pacing, ProgressListener, ProgressUpdate, SegmentCheckpoint,
-    TransferError,
+    segmented, single_stream, Pacing, ProgressListener, ProgressUpdate, ResumeSource,
+    SegmentCheckpoint, TransferError,
 };
 use crate::ids::DownloadId;
 use crate::logging::{format_error_chain, redact_url};
@@ -99,6 +99,7 @@ pub struct TransferEngine {
     retry: RetryPolicy,
     checkpoint: Option<Arc<dyn SegmentCheckpoint>>,
     checkpoint_interval: Duration,
+    resume: Option<Arc<dyn ResumeSource>>,
     pacing: Option<Arc<dyn Pacing>>,
 }
 
@@ -129,6 +130,7 @@ impl TransferEngine {
             retry: RetryPolicy::default(),
             checkpoint: None,
             checkpoint_interval: Duration::from_secs(1),
+            resume: None,
             pacing: None,
         }
     }
@@ -137,6 +139,13 @@ impl TransferEngine {
     #[must_use]
     pub fn with_checkpoint(mut self, checkpoint: Arc<dyn SegmentCheckpoint>) -> Self {
         self.checkpoint = Some(checkpoint);
+        self
+    }
+
+    /// Attaches the source that refreshes the resume point between attempts.
+    #[must_use]
+    pub fn with_resume(mut self, resume: Arc<dyn ResumeSource>) -> Self {
+        self.resume = Some(resume);
         self
     }
 
@@ -192,9 +201,10 @@ impl TransferEngine {
         cancel: Arc<AtomicBool>,
         listener: Option<&dyn ProgressListener>,
     ) -> Result<TransferOutcome, TransferError> {
+        let mut current = request.clone();
         let mut attempt = 1;
         loop {
-            match self.attempt(request, &cancel, listener).await {
+            match self.attempt(&current, &cancel, listener).await {
                 Ok(outcome) => return Ok(outcome),
                 Err(error) => {
                     if !error.retryable()
@@ -203,6 +213,7 @@ impl TransferEngine {
                     {
                         return Err(error);
                     }
+                    self.refresh_resume(&mut current);
                     let delay = self.retry.backoff_for(attempt);
                     tracing::warn!(
                         id = %request.id,
@@ -210,6 +221,7 @@ impl TransferEngine {
                         destination = %request.destination.display(),
                         attempt,
                         delay = ?delay,
+                        resume_from = current.resume_from,
                         error = %format_error_chain(&error),
                         "retrying transfer after a retryable failure"
                     );
@@ -218,6 +230,23 @@ impl TransferEngine {
                 }
             }
         }
+    }
+
+    fn refresh_resume(&self, request: &mut TransferRequest) {
+        let Some(source) = &self.resume else {
+            return;
+        };
+        let Some(state) = source.resume(request.id, &request.destination) else {
+            return;
+        };
+        tracing::debug!(
+            id = %request.id,
+            resume_from = state.resume_from,
+            segments = state.segments.len(),
+            "resume point refreshed before the next attempt"
+        );
+        request.resume_from = state.resume_from;
+        request.saved_segments = state.segments;
     }
 
     async fn attempt(
@@ -457,6 +486,7 @@ mod tests {
     use super::*;
     use crate::clock::Clock;
     use crate::features::downloads::model::segment::SegmentStatus;
+    use crate::features::downloads::transfer::ResumeState;
     use crate::ports::fs::StorageError;
     use crate::ports::net::{
         ByteRange, HeadResponse, HttpError, HttpFuture, HttpResponse, ResponseBody,
@@ -949,6 +979,255 @@ mod tests {
             Err(TransferError::Http(HttpError::Status(404)))
         ));
         assert_eq!(http.attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    struct CutBody {
+        chunk: Option<Vec<u8>>,
+    }
+
+    impl ResponseBody for CutBody {
+        fn next_chunk(&mut self) -> HttpFuture<'_, Result<Option<Bytes>, HttpError>> {
+            Box::pin(async move {
+                match self.chunk.take() {
+                    Some(chunk) => Ok(Some(Bytes::from(chunk))),
+                    None => Err(HttpError::Interrupted("connection cut".to_owned())),
+                }
+            })
+        }
+    }
+
+    struct CutOnceHttp {
+        data: Vec<u8>,
+        cut: AtomicBool,
+        ranges: Mutex<Vec<Option<ByteRange>>>,
+    }
+
+    impl CutOnceHttp {
+        fn new(data: Vec<u8>) -> Self {
+            Self {
+                data,
+                cut: AtomicBool::new(false),
+                ranges: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl HttpPort for CutOnceHttp {
+        fn head(&self, _url: &Url) -> HttpFuture<'_, Result<HeadResponse, HttpError>> {
+            let total = Some(u64::try_from(self.data.len()).unwrap_or(0));
+            Box::pin(async move {
+                Ok(HeadResponse {
+                    total_size: total,
+                    filename: None,
+                    supports_ranges: false,
+                })
+            })
+        }
+
+        fn get(
+            &self,
+            _url: &Url,
+            range: Option<ByteRange>,
+        ) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
+            self.ranges.lock().expect("lock").push(range);
+            let total = Some(u64::try_from(self.data.len()).unwrap_or(0));
+            let cut = range.is_none() && !self.cut.swap(true, Ordering::SeqCst);
+            let body: Box<dyn ResponseBody> = if cut {
+                let prefix = self.data[..2].to_vec();
+                Box::new(CutBody {
+                    chunk: Some(prefix),
+                })
+            } else {
+                let bytes = match range {
+                    Some(range) => {
+                        let start = usize::try_from(range.start).unwrap_or(0);
+                        let end = usize::try_from(range.end).unwrap_or(self.data.len());
+                        self.data[start.min(end)..end.min(self.data.len())].to_vec()
+                    }
+                    None => self.data.clone(),
+                };
+                Box::new(Body(VecDeque::from([bytes])))
+            };
+            let status = if range.is_some() { 206 } else { 200 };
+            Box::pin(async move {
+                Ok(HttpResponse {
+                    status,
+                    total_size: total,
+                    body,
+                })
+            })
+        }
+    }
+
+    struct DiskResume {
+        storage: Arc<MemoryStorage>,
+    }
+
+    impl ResumeSource for DiskResume {
+        fn resume(&self, _id: DownloadId, destination: &Path) -> Option<ResumeState> {
+            Some(ResumeState {
+                resume_from: self.storage.len(destination).unwrap_or(0),
+                segments: Vec::new(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_body_retries_from_the_written_offset() {
+        let http = Arc::new(CutOnceHttp::new(b"hello".to_vec()));
+        let storage = Arc::new(MemoryStorage::default());
+        let resume = Arc::new(DiskResume {
+            storage: Arc::clone(&storage),
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let engine = engine(Arc::clone(&http) as Arc<dyn HttpPort>, Arc::clone(&storage))
+            .with_resume(resume as Arc<dyn ResumeSource>)
+            .with_retry(RetryPolicy {
+                max_attempts: 3,
+                initial_backoff: Duration::from_millis(1),
+                max_backoff: Duration::from_millis(2),
+            });
+
+        let outcome = engine
+            .transfer(&request(Some(5), false), cancel)
+            .await
+            .expect("transfer");
+
+        assert_eq!(outcome.downloaded, 5);
+        assert_eq!(contents(&storage), b"hello".to_vec());
+        assert_eq!(
+            *http.ranges.lock().expect("lock"),
+            vec![None, Some(ByteRange::new(2, 5))]
+        );
+    }
+
+    #[derive(Default)]
+    struct SavedSegments(Mutex<Vec<Segment>>);
+
+    impl SegmentCheckpoint for SavedSegments {
+        fn checkpoint(&self, _id: DownloadId, segments: &[Segment]) {
+            *self.0.lock().expect("lock") = segments.to_vec();
+        }
+    }
+
+    impl ResumeSource for SavedSegments {
+        fn resume(&self, _id: DownloadId, _destination: &Path) -> Option<ResumeState> {
+            let segments = self.0.lock().expect("lock").clone();
+            let resume_from = segments.iter().map(|segment| segment.offset).sum();
+            Some(ResumeState {
+                resume_from,
+                segments,
+            })
+        }
+    }
+
+    struct InterruptedSegmentHttp {
+        data: Vec<u8>,
+        cut: AtomicBool,
+        ranges: Mutex<Vec<Option<ByteRange>>>,
+    }
+
+    impl InterruptedSegmentHttp {
+        fn new(data: Vec<u8>) -> Self {
+            Self {
+                data,
+                cut: AtomicBool::new(false),
+                ranges: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn slice(&self, range: ByteRange) -> Vec<u8> {
+            let start = usize::try_from(range.start).unwrap_or(0);
+            let end = usize::try_from(range.end).unwrap_or(self.data.len());
+            self.data[start.min(end)..end.min(self.data.len())].to_vec()
+        }
+    }
+
+    impl HttpPort for InterruptedSegmentHttp {
+        fn head(&self, _url: &Url) -> HttpFuture<'_, Result<HeadResponse, HttpError>> {
+            let total = Some(u64::try_from(self.data.len()).unwrap_or(0));
+            Box::pin(async move {
+                Ok(HeadResponse {
+                    total_size: total,
+                    filename: None,
+                    supports_ranges: true,
+                })
+            })
+        }
+
+        fn get(
+            &self,
+            _url: &Url,
+            range: Option<ByteRange>,
+        ) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
+            self.ranges.lock().expect("lock").push(range);
+            let total = Some(u64::try_from(self.data.len()).unwrap_or(0));
+            let Some(range) = range else {
+                return Box::pin(async move {
+                    Ok(HttpResponse {
+                        status: 200,
+                        total_size: total,
+                        body: Box::new(Body(VecDeque::from([Vec::new()]))),
+                    })
+                });
+            };
+            let first_segment = range == ByteRange::new(0, 5);
+            let body: Box<dyn ResponseBody> =
+                if first_segment && !self.cut.swap(true, Ordering::SeqCst) {
+                    let prefix = self.data[..2].to_vec();
+                    Box::new(CutBody {
+                        chunk: Some(prefix),
+                    })
+                } else {
+                    Box::new(Body(VecDeque::from([self.slice(range)])))
+                };
+            Box::pin(async move {
+                Ok(HttpResponse {
+                    status: 206,
+                    total_size: total,
+                    body,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_segment_retries_from_its_saved_offset() {
+        let http = Arc::new(InterruptedSegmentHttp::new(b"abcdefghij".to_vec()));
+        let storage = Arc::new(MemoryStorage::default());
+        let saved = Arc::new(SavedSegments::default());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let engine = TransferEngine::new(
+            Arc::clone(&http) as Arc<dyn HttpPort>,
+            Arc::clone(&storage) as Arc<dyn StoragePort>,
+            Arc::new(EventBus::new(64)),
+            Arc::new(FixedClock(
+                OffsetDateTime::from_unix_timestamp(100).expect("time"),
+            )),
+        )
+        .with_progress_interval(time::Duration::ZERO)
+        .with_checkpoint(Arc::clone(&saved) as Arc<dyn SegmentCheckpoint>)
+        .with_resume(saved as Arc<dyn ResumeSource>)
+        .with_retry(RetryPolicy {
+            max_attempts: 3,
+            initial_backoff: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(2),
+        });
+
+        let mut request = request(Some(10), true);
+        request.saved_segments = vec![
+            Segment::new(0, ByteRange::new(0, 5)),
+            Segment::new(1, ByteRange::new(5, 10)),
+        ];
+        let outcome = engine.transfer(&request, cancel).await.expect("transfer");
+
+        assert_eq!(outcome.downloaded, 10);
+        assert_eq!(contents(&storage), b"abcdefghij".to_vec());
+        assert!(http
+            .ranges
+            .lock()
+            .expect("lock")
+            .contains(&Some(ByteRange::new(2, 5))));
     }
 
     #[tokio::test]

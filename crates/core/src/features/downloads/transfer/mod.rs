@@ -4,6 +4,8 @@ pub mod engine;
 pub mod segmented;
 pub mod single_stream;
 
+use std::path::Path;
+
 use thiserror::Error;
 
 pub use engine::{RetryPolicy, TransferEngine, TransferOutcome, TransferRequest};
@@ -50,6 +52,21 @@ pub trait SegmentCheckpoint: Send + Sync {
     );
 }
 
+/// Resume point recovered from persisted state between attempts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumeState {
+    /// Bytes already written, used by single-stream transfers.
+    pub resume_from: u64,
+    /// Segment snapshot, used by segmented transfers.
+    pub segments: Vec<crate::features::downloads::model::segment::Segment>,
+}
+
+/// Recovers the resume point persisted by earlier checkpoints.
+pub trait ResumeSource: Send + Sync {
+    /// Returns the resume point for a download, or `None` when none is stored.
+    fn resume(&self, id: DownloadId, destination: &Path) -> Option<ResumeState>;
+}
+
 /// Failure while transferring a download.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum TransferError {
@@ -69,9 +86,34 @@ impl TransferError {
     #[must_use]
     pub fn retryable(&self) -> bool {
         match self {
-            Self::Http(HttpError::Transport(_)) => true,
+            Self::Http(HttpError::Transport(_) | HttpError::Interrupted(_)) => true,
             Self::Http(HttpError::Status(status)) => *status >= 500,
             Self::Http(HttpError::Body(_)) | Self::Storage(_) | Self::Cancelled => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ports::fs::StorageError;
+
+    #[test]
+    fn transport_and_interrupted_bodies_are_retryable() {
+        assert!(TransferError::Http(HttpError::Transport("reset".to_owned())).retryable());
+        assert!(TransferError::Http(HttpError::Interrupted("cut".to_owned())).retryable());
+    }
+
+    #[test]
+    fn server_errors_are_retryable_but_client_errors_are_not() {
+        assert!(TransferError::Http(HttpError::Status(503)).retryable());
+        assert!(!TransferError::Http(HttpError::Status(404)).retryable());
+    }
+
+    #[test]
+    fn protocol_storage_and_cancellation_are_not_retryable() {
+        assert!(!TransferError::Http(HttpError::Body("bad range".to_owned())).retryable());
+        assert!(!TransferError::Storage(StorageError::Io("disk full".to_owned())).retryable());
+        assert!(!TransferError::Cancelled.retryable());
     }
 }
