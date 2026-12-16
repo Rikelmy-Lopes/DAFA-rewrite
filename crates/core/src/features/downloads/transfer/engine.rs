@@ -225,7 +225,15 @@ impl TransferEngine {
                         error = %format_error_chain(&error),
                         "retrying transfer after a retryable failure"
                     );
-                    tokio::time::sleep(delay).await;
+                    if crate::features::downloads::transfer::cancellable(
+                        tokio::time::sleep(delay),
+                        cancel.as_ref(),
+                    )
+                    .await
+                    .is_err()
+                    {
+                        return Err(TransferError::Cancelled);
+                    }
                     attempt += 1;
                 }
             }

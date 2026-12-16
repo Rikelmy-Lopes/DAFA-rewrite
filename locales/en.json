@@ -21,6 +21,7 @@
   "downloads.state.added": "Added",
   "downloads.state.queued": "Queued",
   "downloads.state.running": "Downloading",
+  "downloads.state.pausing": "Pausing",
   "downloads.state.paused": "Paused",
   "downloads.state.completed": "Completed",
   "downloads.state.failed": "Failed",

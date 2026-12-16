@@ -283,10 +283,11 @@ mod tests {
             (1, DownloadState::Added),
             (2, DownloadState::Queued),
             (3, DownloadState::Running),
-            (4, DownloadState::Paused),
-            (5, DownloadState::Completed),
-            (6, DownloadState::Failed),
-            (7, DownloadState::Cancelled),
+            (4, DownloadState::Pausing),
+            (5, DownloadState::Paused),
+            (6, DownloadState::Completed),
+            (7, DownloadState::Failed),
+            (8, DownloadState::Cancelled),
         ] {
             queue.add(download(seed, state, seed as i64));
         }
@@ -300,10 +301,11 @@ mod tests {
             .iter()
             .map(|item| item.state)
             .collect();
-        assert_eq!(states.len(), 6);
+        assert_eq!(states.len(), 7);
         assert_eq!(
             states,
             vec![
+                DownloadState::Paused,
                 DownloadState::Paused,
                 DownloadState::Paused,
                 DownloadState::Paused,

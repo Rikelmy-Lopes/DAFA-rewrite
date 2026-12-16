@@ -10,7 +10,7 @@ use crate::theme::Theme;
 pub fn state_color(state: DownloadState, theme: &Theme) -> Color32 {
     match state {
         DownloadState::Completed => theme.palette.success,
-        DownloadState::Paused => theme.palette.warning,
+        DownloadState::Pausing | DownloadState::Paused => theme.palette.warning,
         DownloadState::Failed => theme.palette.danger,
         DownloadState::Running => theme.palette.accent,
         DownloadState::Added | DownloadState::Queued | DownloadState::Cancelled => {
@@ -123,10 +123,20 @@ pub fn icon_button(
     icon: RowIcon,
     tooltip: &str,
     theme: &Theme,
+    enabled: bool,
 ) -> egui::Response {
     let side = icon_button_size(theme);
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::click());
-    let visuals = ui.style().interact(&response);
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(side, side), sense);
+    let visuals = if enabled {
+        ui.style().interact(&response)
+    } else {
+        &ui.visuals().widgets.inactive
+    };
     let corner = egui::CornerRadius::same(theme.shape.corner);
     ui.painter().rect(
         rect,

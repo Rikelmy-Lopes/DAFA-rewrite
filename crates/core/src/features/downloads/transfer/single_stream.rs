@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::features::downloads::transfer::{Pacing, TransferError, TransferRequest};
+use crate::features::downloads::transfer::{cancellable, Pacing, TransferError, TransferRequest};
 use crate::ports::fs::StoragePort;
 use crate::ports::net::{ByteRange, HttpPort};
 
@@ -33,7 +33,7 @@ pub async fn run(
     let range = (resume_from > 0)
         .then(|| total.map(|total| ByteRange::new(resume_from, total)))
         .flatten();
-    let mut response = http.get(url, range).await?;
+    let mut response = cancellable(http.get(url, range), cancel).await??;
     let mut offset = resume_from;
     match response.status {
         200 => {
@@ -57,7 +57,7 @@ pub async fn run(
             )))
         }
     }
-    while let Some(chunk) = response.body.next_chunk().await? {
+    while let Some(chunk) = cancellable(response.body.next_chunk(), cancel).await?? {
         if cancel.load(Ordering::Relaxed) {
             return Err(TransferError::Cancelled);
         }
@@ -66,7 +66,7 @@ pub async fn run(
         }
         let length = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
         if let Some(pacing) = pacing {
-            pacing.pace(request.id, length).await;
+            cancellable(pacing.pace(request.id, length), cancel).await?;
         }
         if offset == 0 {
             storage.append(destination, &chunk)?;

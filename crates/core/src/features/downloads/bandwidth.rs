@@ -176,6 +176,12 @@ impl BandwidthGovernor {
         self.notify_changed();
     }
 
+    /// Returns whether a download currently has a private bucket.
+    #[cfg(test)]
+    pub(crate) fn has_override(&self, id: DownloadId) -> bool {
+        self.state().overrides.contains_key(&id)
+    }
+
     /// Replaces a running download's optional private limit.
     pub fn set_download_limit(&self, id: DownloadId, limit: Option<u64>) {
         {

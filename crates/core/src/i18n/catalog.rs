@@ -196,6 +196,24 @@ mod tests {
     }
 
     #[test]
+    fn download_state_keys_resolve() {
+        let catalog = Catalog::english().expect("embedded catalog loads");
+
+        for key in [
+            "downloads.state.added",
+            "downloads.state.queued",
+            "downloads.state.running",
+            "downloads.state.pausing",
+            "downloads.state.paused",
+            "downloads.state.completed",
+            "downloads.state.failed",
+            "downloads.state.cancelled",
+        ] {
+            assert!(catalog.t(key).is_ok(), "missing key: {key}");
+        }
+    }
+
+    #[test]
     fn malformed_catalog_returns_a_typed_error() {
         let result = Catalog::from_json("not json");
 
