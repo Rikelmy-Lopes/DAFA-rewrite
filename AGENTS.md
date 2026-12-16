@@ -49,6 +49,15 @@ cargo test
 12. **Do not edit generated output, `target/`, or lockfile by hand.**
 13. **GUI testing belongs to the user.** Never test the GUI manually: do not launch the executable, click through the window, or take screenshots. The user performs all GUI verification; agents verify only through the automated checks above.
 
+## Design principles
+
+1. **KISS.** Prefer straightforward code over clever one-liners or deep nesting. Use early returns and guard clauses to keep control flow flat.
+2. **YAGNI.** Do not build speculative abstractions or features until there is a real requirement.
+3. **DRY, with judgment.** Extract genuinely shared logic, but do not force a premature abstraction on code that only looks similar today.
+4. **Clarity and correctness first.** Performance is less important; cleverness is to be avoided.
+5. **Comment the why, not the what.** Explain trade-offs, invariants and edge cases. Keep the comment close enough to the code to stay true.
+6. **Separate the layers.** Interface, business logic and data access stay apart.
+
 ## Core isolation rules
 
 These are selected dependency-rule ideas from Clean Architecture. The project does not adopt Clean Architecture as a whole. Do not add layers, hexagons or folders only for this.
