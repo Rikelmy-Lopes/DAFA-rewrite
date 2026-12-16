@@ -17,7 +17,7 @@ use crate::features::downloads::model::segment::{split, Segment};
 use crate::features::downloads::model::speed::{SpeedMeter, DEFAULT_SPEED_WINDOW};
 use crate::features::downloads::transfer::{
     segmented, single_stream, Pacing, ProgressListener, ProgressUpdate, ResumeSource,
-    SegmentCheckpoint, TransferError,
+    SegmentCheckpoint, SharedConcurrency, TransferError,
 };
 use crate::ids::DownloadId;
 use crate::logging::{format_error_chain, redact_url};
@@ -78,6 +78,8 @@ pub struct TransferRequest {
     pub saved_segments: Vec<Segment>,
     /// Active elapsed time accumulated before this transfer run.
     pub elapsed_base: time::Duration,
+    /// Adaptive concurrency limit shared by all attempts of this transfer.
+    pub concurrency: Arc<SharedConcurrency>,
 }
 
 /// Result of a successful transfer.
@@ -101,6 +103,8 @@ pub struct TransferEngine {
     checkpoint_interval: Duration,
     resume: Option<Arc<dyn ResumeSource>>,
     pacing: Option<Arc<dyn Pacing>>,
+    rate_limit_backoff: Duration,
+    max_rate_limit_retries_at_min: u32,
 }
 
 impl std::fmt::Debug for TransferEngine {
@@ -132,6 +136,8 @@ impl TransferEngine {
             checkpoint_interval: Duration::from_secs(1),
             resume: None,
             pacing: None,
+            rate_limit_backoff: segmented::DEFAULT_RATE_LIMIT_BACKOFF,
+            max_rate_limit_retries_at_min: segmented::DEFAULT_RATE_LIMIT_RETRIES_AT_MIN,
         }
     }
 
@@ -167,6 +173,20 @@ impl TransferEngine {
     #[must_use]
     pub fn with_retry(mut self, retry: RetryPolicy) -> Self {
         self.retry = retry;
+        self
+    }
+
+    /// Replaces the pause after a rate limit before retrying queued segments.
+    #[must_use]
+    pub fn with_rate_limit_backoff(mut self, backoff: Duration) -> Self {
+        self.rate_limit_backoff = backoff;
+        self
+    }
+
+    /// Replaces the retry bound once the concurrency limit reached one.
+    #[must_use]
+    pub fn with_rate_limit_retries_at_min(mut self, retries: u32) -> Self {
+        self.max_rate_limit_retries_at_min = retries;
         self
     }
 
@@ -364,6 +384,9 @@ impl TransferEngine {
                 checkpoint: self.checkpoint.clone(),
                 pacing: self.pacing.clone(),
                 checkpoint_interval: self.checkpoint_interval,
+                concurrency: Arc::clone(&request.concurrency),
+                rate_limit_backoff: self.rate_limit_backoff,
+                max_rate_limit_retries_at_min: self.max_rate_limit_retries_at_min,
             },
         );
         let mut downloaded = baseline;
@@ -701,6 +724,7 @@ mod tests {
             supports_ranges,
             saved_segments: Vec::new(),
             elapsed_base: time::Duration::ZERO,
+            concurrency: Arc::new(SharedConcurrency::new(4)),
         }
     }
 
@@ -1346,6 +1370,57 @@ mod tests {
 
         assert!(matches!(result, Err(TransferError::Cancelled)));
         assert!(contents(&storage).is_empty());
+    }
+
+    struct AlwaysRateLimited {
+        attempts: AtomicUsize,
+    }
+
+    impl HttpPort for AlwaysRateLimited {
+        fn head(&self, _url: &Url) -> HttpFuture<'_, Result<HeadResponse, HttpError>> {
+            Box::pin(async { Err(HttpError::Status(404)) })
+        }
+
+        fn get(
+            &self,
+            _url: &Url,
+            _range: Option<ByteRange>,
+        ) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err(HttpError::Status(429)) })
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_after_rate_limit_starts_at_the_reduced_concurrency() {
+        let http = Arc::new(AlwaysRateLimited {
+            attempts: AtomicUsize::new(0),
+        });
+        let storage = Arc::new(MemoryStorage::default());
+        let size = 2 * crate::features::downloads::model::segment::MIN_SEGMENT_SIZE;
+        let mut transfer = request(Some(size), true);
+        transfer.segment_count = 4;
+        transfer.concurrency = Arc::new(SharedConcurrency::new(2));
+        let transfer_engine = engine(http.clone(), storage)
+            .with_retry(RetryPolicy {
+                max_attempts: 2,
+                initial_backoff: Duration::ZERO,
+                max_backoff: Duration::ZERO,
+            })
+            .with_rate_limit_backoff(Duration::ZERO)
+            .with_rate_limit_retries_at_min(0);
+
+        let result = transfer_engine
+            .transfer(&transfer, Arc::new(AtomicBool::new(false)))
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(TransferError::Http(HttpError::Status(429)))
+        ));
+        assert_eq!(http.attempts.load(Ordering::SeqCst), 3);
+        assert_eq!(transfer.concurrency.current(), 1);
+        assert!(transfer.concurrency.adjusted());
     }
 
     #[test]

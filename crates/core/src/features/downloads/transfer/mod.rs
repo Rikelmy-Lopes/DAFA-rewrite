@@ -6,7 +6,7 @@ pub mod single_stream;
 
 use std::future::Future;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use thiserror::Error;
@@ -70,6 +70,54 @@ pub trait ResumeSource: Send + Sync {
     fn resume(&self, id: DownloadId, destination: &Path) -> Option<ResumeState>;
 }
 
+/// Concurrency limit shared by all attempts of one transfer.
+#[derive(Debug)]
+pub struct SharedConcurrency {
+    current: AtomicU32,
+    adjusted: AtomicBool,
+}
+
+impl SharedConcurrency {
+    /// Creates a limit of at least one.
+    #[must_use]
+    pub fn new(initial: u32) -> Self {
+        Self {
+            current: AtomicU32::new(initial.max(1)),
+            adjusted: AtomicBool::new(false),
+        }
+    }
+
+    /// Returns the current maximum concurrent connections.
+    #[must_use]
+    pub fn current(&self) -> u32 {
+        self.current.load(Ordering::Relaxed)
+    }
+
+    /// Returns whether a rate limit reduced the limit.
+    #[must_use]
+    pub fn adjusted(&self) -> bool {
+        self.adjusted.load(Ordering::Relaxed)
+    }
+
+    /// Reduces the limit by one, never below one, and returns the new value.
+    pub fn reduce(&self) -> u32 {
+        loop {
+            let previous = self.current.load(Ordering::Relaxed);
+            let next = previous.saturating_sub(1).max(1);
+            if self
+                .current
+                .compare_exchange(previous, next, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                if next < previous {
+                    self.adjusted.store(true, Ordering::Relaxed);
+                }
+                return next;
+            }
+        }
+    }
+}
+
 /// Failure while transferring a download.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum TransferError {
@@ -112,7 +160,7 @@ impl TransferError {
     pub fn retryable(&self) -> bool {
         match self {
             Self::Http(HttpError::Transport(_) | HttpError::Interrupted(_)) => true,
-            Self::Http(HttpError::Status(status)) => *status >= 500,
+            Self::Http(HttpError::Status(status)) => *status >= 500 || *status == 429,
             Self::Http(HttpError::Body(_)) | Self::Storage(_) | Self::Cancelled => false,
         }
     }
@@ -120,6 +168,8 @@ impl TransferError {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::ports::fs::StorageError;
 
@@ -133,6 +183,41 @@ mod tests {
     fn server_errors_are_retryable_but_client_errors_are_not() {
         assert!(TransferError::Http(HttpError::Status(503)).retryable());
         assert!(!TransferError::Http(HttpError::Status(404)).retryable());
+    }
+
+    #[test]
+    fn rate_limit_status_is_retryable() {
+        assert!(TransferError::Http(HttpError::Status(429)).retryable());
+    }
+
+    #[test]
+    fn shared_concurrency_reduces_until_one() {
+        let concurrency = SharedConcurrency::new(3);
+
+        assert_eq!(concurrency.reduce(), 2);
+        assert!(concurrency.adjusted());
+        assert_eq!(concurrency.reduce(), 1);
+        assert_eq!(concurrency.reduce(), 1);
+        assert_eq!(concurrency.current(), 1);
+    }
+
+    #[test]
+    fn shared_concurrency_at_one_is_not_marked_adjusted() {
+        let concurrency = SharedConcurrency::new(1);
+
+        assert_eq!(concurrency.reduce(), 1);
+        assert!(!concurrency.adjusted());
+    }
+
+    #[test]
+    fn shared_concurrency_clone_shares_the_limit() {
+        let concurrency = Arc::new(SharedConcurrency::new(2));
+        let clone = Arc::clone(&concurrency);
+
+        clone.reduce();
+
+        assert_eq!(concurrency.current(), 1);
+        assert!(concurrency.adjusted());
     }
 
     #[test]

@@ -39,7 +39,7 @@ use crate::features::downloads::scheduler::Scheduler;
 use crate::features::downloads::segment_store::{resume_plan, SegmentLoad};
 use crate::features::downloads::transfer::{
     Pacing, ProgressListener, ProgressUpdate, ResumeSource, ResumeState, SegmentCheckpoint,
-    TransferEngine, TransferError, TransferOutcome, TransferRequest,
+    SharedConcurrency, TransferEngine, TransferError, TransferOutcome, TransferRequest,
 };
 use crate::ids::{DownloadId, IdSource};
 use crate::logging::{format_error_chain, redact_url};
@@ -999,6 +999,7 @@ impl Shared {
         } else {
             plan.segments
         };
+        let concurrency = Arc::new(SharedConcurrency::new(download.segment_count.max(1)));
         let request = TransferRequest {
             id,
             url: download.source_url.clone(),
@@ -1009,6 +1010,7 @@ impl Shared {
             supports_ranges: download.supports_ranges,
             saved_segments,
             elapsed_base: download.progress.elapsed(),
+            concurrency,
         };
         let run = RunId(self.next_run.fetch_add(1, Ordering::Relaxed) + 1);
         let cancel = Arc::new(AtomicBool::new(cancel_flag));
@@ -1685,6 +1687,7 @@ mod tests {
         data: Vec<u8>,
         status: AtomicU16,
         interrupt: AtomicUsize,
+        rate_limit_once: AtomicBool,
         requests: Mutex<Vec<Option<ByteRange>>>,
         signal: Option<mpsc::UnboundedSender<()>>,
         gate: Option<Arc<Semaphore>>,
@@ -1702,6 +1705,7 @@ mod tests {
                 data,
                 status: AtomicU16::new(200),
                 interrupt: AtomicUsize::new(0),
+                rate_limit_once: AtomicBool::new(false),
                 requests: Mutex::new(Vec::new()),
                 signal: None,
                 gate: None,
@@ -1715,6 +1719,10 @@ mod tests {
 
         fn interrupt_once(&self) {
             self.interrupt.store(1, Ordering::SeqCst);
+        }
+
+        fn rate_limit_once(&self) {
+            self.rate_limit_once.store(true, Ordering::SeqCst);
         }
 
         fn gated(mut self, signal: mpsc::UnboundedSender<()>, gate: Arc<Semaphore>) -> Self {
@@ -1753,6 +1761,9 @@ mod tests {
             range: Option<ByteRange>,
         ) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
             self.requests.lock().expect("lock").push(range);
+            if range.is_some() && self.rate_limit_once.swap(false, Ordering::SeqCst) {
+                return Box::pin(async { Err(HttpError::Status(429)) });
+            }
             let status = self.status.load(Ordering::SeqCst);
             let total = self.total;
             let (status, body) = match range {
@@ -2927,6 +2938,55 @@ mod tests {
             .storage
             .contents(&PathBuf::from("downloads/segment.bin.part"))
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn rate_limited_segmented_download_reduces_limit_and_completes() {
+        let size = 2 * crate::features::downloads::model::segment::MIN_SEGMENT_SIZE;
+        let data: Vec<u8> = (0..size).map(|index| (index % 251) as u8).collect();
+        let http = MemoryHttp::new(vec![data.clone()]).ranges(true);
+        http.rate_limit_once();
+        let fixture = fixture_with_segment_count(http, 1, 2);
+
+        fixture
+            .service
+            .apply(&enqueue("https://example.test/segment.bin"))
+            .await
+            .expect("enqueue");
+        fixture.service.wait_for_idle().await;
+
+        let view = fixture.service.downloads()[0].clone();
+        assert_eq!(view.state, DownloadState::Completed);
+        assert_eq!(
+            fixture
+                .storage
+                .contents(&PathBuf::from("downloads/segment.bin")),
+            Some(data)
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_starts_at_maximum_segment_count() {
+        let fixture =
+            fixture_with_segment_count(MemoryHttp::new(vec![b"hello".to_vec()]).ranges(true), 1, 4);
+        let mut command = enqueue("https://example.test/file.bin");
+        command.mode = EnqueueMode::Hold;
+        fixture.service.apply(&command).await.expect("enqueue");
+        let id = fixture.service.downloads()[0].id;
+        {
+            let mut queue = fixture.service.shared.queue.lock().expect("lock");
+            let download = queue.get_mut(id).expect("download");
+            download.state = DownloadState::Running;
+        }
+
+        let (_, request, _) = fixture
+            .service
+            .shared
+            .prepare(id)
+            .expect("prepared with maximum limit");
+
+        assert_eq!(request.segment_count, 4);
+        assert_eq!(request.concurrency.current(), 4);
     }
 
     #[tokio::test]

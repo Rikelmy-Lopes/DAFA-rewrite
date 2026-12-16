@@ -102,6 +102,7 @@ mod tests {
             supports_ranges: false,
             saved_segments: Vec::new(),
             elapsed_base: time::Duration::ZERO,
+            concurrency: Arc::new(crate::features::downloads::transfer::SharedConcurrency::new(4)),
         }
     }
 

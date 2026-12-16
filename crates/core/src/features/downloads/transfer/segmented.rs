@@ -1,5 +1,6 @@
 //! Concurrent segmented transfer with offset writes.
 
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -10,10 +11,17 @@ use tokio::task::JoinSet;
 use url::Url;
 
 use crate::features::downloads::model::segment::{Segment, SegmentStatus};
-use crate::features::downloads::transfer::{cancellable, Pacing, SegmentCheckpoint, TransferError};
+use crate::features::downloads::transfer::{
+    cancellable, Pacing, SegmentCheckpoint, SharedConcurrency, TransferError,
+};
 use crate::ids::DownloadId;
 use crate::ports::fs::StoragePort;
 use crate::ports::net::{ByteRange, HttpError, HttpPort};
+
+/// Default pause after a rate-limited segment before retrying queued work.
+pub const DEFAULT_RATE_LIMIT_BACKOFF: Duration = Duration::from_millis(250);
+/// Default retries allowed for one segment while the limit is already one.
+pub const DEFAULT_RATE_LIMIT_RETRIES_AT_MIN: u32 = 3;
 
 /// Shared endpoint of every segment request.
 struct Endpoint<'a> {
@@ -90,15 +98,46 @@ pub struct SegmentOptions {
     pub pacing: Option<Arc<dyn Pacing>>,
     /// Interval between periodic dirty checkpoint flushes.
     pub checkpoint_interval: Duration,
+    /// Limit shared by every attempt of the transfer.
+    pub concurrency: Arc<SharedConcurrency>,
+    /// Pause after a rate limit before retrying queued segments.
+    pub rate_limit_backoff: Duration,
+    /// Retries allowed per segment once the limit reached one.
+    pub max_rate_limit_retries_at_min: u32,
 }
 
-/// Downloads every segment concurrently and writes each chunk at its offset.
+enum SegmentOutcome {
+    Done(Segment),
+    RateLimited(Segment),
+    Failed(TransferError),
+}
+
+/// Task context shared by every segment task of one transfer.
+struct Context {
+    id: DownloadId,
+    http: Arc<dyn HttpPort>,
+    storage: Arc<dyn StoragePort>,
+    url: Url,
+    destination: PathBuf,
+    cancel: Arc<AtomicBool>,
+    progress: UnboundedSender<u64>,
+    checkpoint: Arc<Checkpoint>,
+    pacing: Option<Arc<dyn Pacing>>,
+}
+
+/// Downloads segments with a dynamic concurrency limit and writes each chunk
+/// at its offset.
+///
+/// HTTP 429 lowers the limit for the whole transfer, requeues the affected
+/// segment, and waits for active segments to finish before launching queued
+/// work again.
 ///
 /// # Errors
 ///
 /// Returns the first segment failure. Cancellation is returned as
-/// [`TransferError::Cancelled`]. The destination and written offsets stay on
-/// disk for resume.
+/// [`TransferError::Cancelled`]. Rate limiting beyond the retry bound returns
+/// [`HttpError::Status`] with `429`. The destination and written offsets stay
+/// on disk for resume.
 pub async fn run(
     http: Arc<dyn HttpPort>,
     storage: Arc<dyn StoragePort>,
@@ -117,6 +156,9 @@ pub async fn run(
         checkpoint,
         pacing,
         checkpoint_interval,
+        concurrency,
+        rate_limit_backoff,
+        max_rate_limit_retries_at_min,
     } = options;
     let checkpoint = Arc::new(Checkpoint {
         id,
@@ -126,50 +168,134 @@ pub async fn run(
             dirty: false,
         }),
     });
-    let mut set: JoinSet<Result<Segment, TransferError>> = JoinSet::new();
-    for segment in segments {
-        let http = Arc::clone(&http);
-        let storage = Arc::clone(&storage);
-        let url = url.clone();
-        let destination = destination.clone();
-        let cancel = Arc::clone(&cancel);
-        let progress = progress.clone();
-        let checkpoint = Arc::clone(&checkpoint);
-        let pacing = pacing.clone();
-        set.spawn(async move {
-            let endpoint = Endpoint {
-                id,
-                http: http.as_ref(),
-                storage: storage.as_ref(),
-                url: &url,
-                destination: &destination,
-            };
-            download_segment(
-                &endpoint,
-                segment,
-                cancel.as_ref(),
-                &progress,
-                &checkpoint,
-                pacing.as_deref(),
-            )
-            .await
-        });
+    let mut pending = VecDeque::new();
+    let mut finished = Vec::new();
+    for mut segment in segments {
+        if segment.status == SegmentStatus::Complete || segment.remaining() == 0 {
+            segment.status = SegmentStatus::Complete;
+            finished.push(segment);
+        } else {
+            pending.push_back(segment);
+        }
     }
-    drop(progress);
+    let context = Arc::new(Context {
+        id,
+        http,
+        storage: Arc::clone(&storage),
+        url,
+        destination: destination.clone(),
+        cancel: Arc::clone(&cancel),
+        progress,
+        checkpoint: Arc::clone(&checkpoint),
+        pacing,
+    });
+    let mut active: JoinSet<SegmentOutcome> = JoinSet::new();
+    let mut hold_new_launches = false;
+    let mut launch_after: Option<tokio::time::Instant> = None;
+    let mut retries_at_min: HashMap<u32, (u64, u32)> = HashMap::new();
     let period = checkpoint_interval.max(Duration::from_millis(1));
     let mut ticker = tokio::time::interval(period);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     ticker.tick().await;
-    let mut finished = Vec::new();
     let mut failure = None;
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            failure = Some(TransferError::Cancelled);
+            break;
+        }
+        if hold_new_launches && active.is_empty() {
+            hold_new_launches = false;
+        }
+        let due = launch_after.map_or(true, |at| tokio::time::Instant::now() >= at);
+        if !hold_new_launches && due {
+            launch_after = None;
+            let limit = concurrency.current().max(1) as usize;
+            while active.len() < limit {
+                let Some(segment) = pending.pop_front() else {
+                    break;
+                };
+                let task = Arc::clone(&context);
+                active.spawn(async move {
+                    let endpoint = Endpoint {
+                        id: task.id,
+                        http: task.http.as_ref(),
+                        storage: task.storage.as_ref(),
+                        url: &task.url,
+                        destination: &task.destination,
+                    };
+                    match download_segment(
+                        &endpoint,
+                        segment,
+                        task.cancel.as_ref(),
+                        &task.progress,
+                        &task.checkpoint,
+                        task.pacing.as_deref(),
+                    )
+                    .await
+                    {
+                        Ok(outcome) => outcome,
+                        Err(error) => SegmentOutcome::Failed(error),
+                    }
+                });
+            }
+        }
+        if active.is_empty() && pending.is_empty() {
+            break;
+        }
+        if active.is_empty() {
+            if let Some(at) = launch_after {
+                match cancellable(tokio::time::sleep_until(at), cancel.as_ref()).await {
+                    Ok(()) => {
+                        launch_after = None;
+                        continue;
+                    }
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
         tokio::select! {
             _ = ticker.tick() => checkpoint.flush(),
-            result = set.join_next() => {
+            result = active.join_next() => {
                 match result {
-                    None => break,
-                    Some(Ok(Ok(segment))) => finished.push(segment),
-                    Some(Ok(Err(error))) => {
+                    None => {}
+                    Some(Ok(SegmentOutcome::Done(segment))) => {
+                        retries_at_min.remove(&segment.index);
+                        checkpoint.record(&segment);
+                        finished.push(segment);
+                    }
+                    Some(Ok(SegmentOutcome::RateLimited(segment))) => {
+                        checkpoint.record(&segment);
+                        let previous = concurrency.current();
+                        let next = concurrency.reduce();
+                        if previous <= 1 {
+                            let count = retries_at_min
+                                .entry(segment.index)
+                                .or_insert((segment.offset, 0));
+                            if count.0 != segment.offset {
+                                *count = (segment.offset, 0);
+                            }
+                            count.1 = count.1.saturating_add(1);
+                            if count.1 > max_rate_limit_retries_at_min {
+                                failure = Some(TransferError::Http(HttpError::Status(429)));
+                                break;
+                            }
+                        }
+                        pending.push_back(segment);
+                        hold_new_launches = true;
+                        launch_after =
+                            Some(tokio::time::Instant::now() + rate_limit_backoff);
+                        tracing::warn!(
+                            id = %context.id,
+                            segment = %pending.back().map_or(0, |item| item.index),
+                            limit = next,
+                            "rate limited; reducing transfer concurrency"
+                        );
+                    }
+                    Some(Ok(SegmentOutcome::Failed(error))) => {
                         failure = Some(error);
                         break;
                     }
@@ -182,8 +308,8 @@ pub async fn run(
         }
     }
     if let Some(error) = failure {
-        set.abort_all();
-        while set.join_next().await.is_some() {}
+        active.abort_all();
+        while active.join_next().await.is_some() {}
         checkpoint.flush();
         return Err(error);
     }
@@ -194,6 +320,12 @@ pub async fn run(
     Ok(finished)
 }
 
+fn rate_limited(mut segment: Segment, checkpoint: &Checkpoint) -> SegmentOutcome {
+    segment.status = SegmentStatus::Pending;
+    checkpoint.record(&segment);
+    SegmentOutcome::RateLimited(segment)
+}
+
 async fn download_segment(
     endpoint: &Endpoint<'_>,
     mut segment: Segment,
@@ -201,7 +333,7 @@ async fn download_segment(
     progress: &UnboundedSender<u64>,
     checkpoint: &Checkpoint,
     pacing: Option<&dyn Pacing>,
-) -> Result<Segment, TransferError> {
+) -> Result<SegmentOutcome, TransferError> {
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err(TransferError::Cancelled);
@@ -210,18 +342,23 @@ async fn download_segment(
             segment.status = SegmentStatus::Complete;
             checkpoint.record(&segment);
             endpoint.storage.sync(endpoint.destination)?;
-            return Ok(segment);
+            return Ok(SegmentOutcome::Done(segment));
         }
         let range = ByteRange::new(segment.file_offset(), segment.range.end);
         let mut response =
-            cancellable(endpoint.http.get(endpoint.url, Some(range)), cancel).await??;
+            match cancellable(endpoint.http.get(endpoint.url, Some(range)), cancel).await {
+                Ok(Ok(response)) => response,
+                Ok(Err(HttpError::Status(429))) => return Ok(rate_limited(segment, checkpoint)),
+                Ok(Err(error)) => return Err(TransferError::Http(error)),
+                Err(error) => return Err(error),
+            };
         match response.status {
             206 => {}
             416 => {
                 if segment.offset == segment.range.len() {
                     segment.status = SegmentStatus::Complete;
                     checkpoint.record(&segment);
-                    return Ok(segment);
+                    return Ok(SegmentOutcome::Done(segment));
                 }
                 if segment.offset == 0 {
                     return Err(TransferError::Http(HttpError::Status(416)));
@@ -231,6 +368,7 @@ async fn download_segment(
                 checkpoint.record(&segment);
                 continue;
             }
+            429 => return Ok(rate_limited(segment, checkpoint)),
             status => return Err(TransferError::Http(HttpError::Status(status))),
         }
         let before = segment.offset;
@@ -310,5 +448,403 @@ mod tests {
         checkpoint.flush();
 
         assert_eq!(sink.snapshots.lock().expect("lock").len(), 1);
+    }
+
+    use std::sync::atomic::AtomicUsize;
+
+    use bytes::Bytes;
+    use tokio::sync::Semaphore;
+
+    use crate::ports::fs::StorageError;
+    use crate::ports::net::{HeadResponse, HttpFuture, HttpResponse, ResponseBody};
+
+    #[derive(Default)]
+    struct VecStorage {
+        data: Mutex<Vec<u8>>,
+    }
+
+    impl StoragePort for VecStorage {
+        fn preallocate(&self, _path: &Path, size: u64) -> Result<(), StorageError> {
+            self.data.lock().expect("lock").resize(size as usize, 0);
+            Ok(())
+        }
+
+        fn write_at(&self, _path: &Path, offset: u64, data: &[u8]) -> Result<(), StorageError> {
+            let mut current = self.data.lock().expect("lock");
+            let start = offset as usize;
+            let end = start + data.len();
+            if current.len() < end {
+                current.resize(end, 0);
+            }
+            current[start..end].copy_from_slice(data);
+            Ok(())
+        }
+
+        fn append(&self, _path: &Path, data: &[u8]) -> Result<(), StorageError> {
+            self.data.lock().expect("lock").extend_from_slice(data);
+            Ok(())
+        }
+
+        fn sync(&self, _path: &Path) -> Result<(), StorageError> {
+            Ok(())
+        }
+
+        fn truncate(&self, _path: &Path, size: u64) -> Result<(), StorageError> {
+            self.data.lock().expect("lock").resize(size as usize, 0);
+            Ok(())
+        }
+
+        fn rename_no_replace(&self, _from: &Path, _to: &Path) -> Result<(), StorageError> {
+            Err(StorageError::Io("rename not supported".to_owned()))
+        }
+
+        fn delete(&self, _path: &Path) -> Result<(), StorageError> {
+            self.data.lock().expect("lock").clear();
+            Ok(())
+        }
+
+        fn len(&self, _path: &Path) -> Result<u64, StorageError> {
+            Ok(self.data.lock().expect("lock").len() as u64)
+        }
+    }
+
+    struct ChunkBody {
+        chunk: Option<Vec<u8>>,
+        gate: Option<Arc<Semaphore>>,
+    }
+
+    impl ResponseBody for ChunkBody {
+        fn next_chunk(&mut self) -> HttpFuture<'_, Result<Option<Bytes>, HttpError>> {
+            let gate = self.gate.take();
+            let chunk = self.chunk.take();
+            Box::pin(async move {
+                if let Some(gate) = gate {
+                    let _ = gate.acquire().await;
+                }
+                Ok(chunk.map(Bytes::from))
+            })
+        }
+    }
+
+    struct LimitedOnceHttp {
+        data: Vec<u8>,
+        limited: AtomicBool,
+        requests: Mutex<Vec<u64>>,
+    }
+
+    impl LimitedOnceHttp {
+        fn new(data: Vec<u8>) -> Self {
+            Self {
+                data,
+                limited: AtomicBool::new(false),
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl HttpPort for LimitedOnceHttp {
+        fn head<'a>(&'a self, _url: &'a Url) -> HttpFuture<'a, Result<HeadResponse, HttpError>> {
+            Box::pin(async { Err(HttpError::Status(404)) })
+        }
+
+        fn get<'a>(
+            &'a self,
+            _url: &'a Url,
+            range: Option<ByteRange>,
+        ) -> HttpFuture<'a, Result<HttpResponse, HttpError>> {
+            let range = range.expect("range request");
+            self.requests.lock().expect("lock").push(range.start);
+            if range.start == 0 && !self.limited.swap(true, Ordering::SeqCst) {
+                return Box::pin(async { Err(HttpError::Status(429)) });
+            }
+            let body = self
+                .data
+                .get(range.start as usize..range.end as usize)
+                .unwrap_or(&[])
+                .to_vec();
+            Box::pin(async move {
+                Ok(HttpResponse {
+                    status: 206,
+                    total_size: Some(12),
+                    body: Box::new(ChunkBody {
+                        chunk: Some(body),
+                        gate: None,
+                    }),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn rate_limit_reduces_concurrency_and_preserves_offsets() {
+        let data: Vec<u8> = (0..12).collect();
+        let http: Arc<dyn HttpPort> = Arc::new(LimitedOnceHttp::new(data.clone()));
+        let storage = Arc::new(VecStorage::default());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let concurrency = Arc::new(SharedConcurrency::new(3));
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let request = SegmentRequest {
+            id: DownloadId::from_uuid(uuid::Uuid::from_u128(1)),
+            url: Url::parse("https://example.test/file.bin").expect("url"),
+            destination: PathBuf::from("file.bin"),
+            segments: vec![
+                Segment::new(0, ByteRange::new(0, 4)),
+                Segment::new(1, ByteRange::new(4, 8)),
+                Segment::new(2, ByteRange::new(8, 12)),
+            ],
+        };
+        let options = SegmentOptions {
+            checkpoint: None,
+            pacing: None,
+            checkpoint_interval: Duration::from_millis(1),
+            concurrency: Arc::clone(&concurrency),
+            rate_limit_backoff: Duration::ZERO,
+            max_rate_limit_retries_at_min: 3,
+        };
+
+        let finished = run(http, storage.clone(), request, cancel, sender, options)
+            .await
+            .expect("transfer");
+
+        assert!(concurrency.adjusted());
+        assert_eq!(concurrency.current(), 2);
+        assert_eq!(finished.len(), 3);
+        assert!(finished
+            .iter()
+            .all(|segment| segment.status == SegmentStatus::Complete));
+        assert_eq!(storage.data.lock().expect("lock").as_slice(), data);
+    }
+
+    struct ActiveFirstHttp {
+        data: Vec<u8>,
+        gate: Arc<Semaphore>,
+        limited: AtomicBool,
+        starts: tokio::sync::mpsc::UnboundedSender<u64>,
+    }
+
+    impl HttpPort for ActiveFirstHttp {
+        fn head<'a>(&'a self, _url: &'a Url) -> HttpFuture<'a, Result<HeadResponse, HttpError>> {
+            Box::pin(async { Err(HttpError::Status(404)) })
+        }
+
+        fn get<'a>(
+            &'a self,
+            _url: &'a Url,
+            range: Option<ByteRange>,
+        ) -> HttpFuture<'a, Result<HttpResponse, HttpError>> {
+            let range = range.expect("range request");
+            let _ = self.starts.send(range.start);
+            if range.start == 0 && !self.limited.swap(true, Ordering::SeqCst) {
+                return Box::pin(async { Err(HttpError::Status(429)) });
+            }
+            let body = self
+                .data
+                .get(range.start as usize..range.end as usize)
+                .unwrap_or(&[])
+                .to_vec();
+            let gate = (range.start == 4).then(|| Arc::clone(&self.gate));
+            Box::pin(async move {
+                Ok(HttpResponse {
+                    status: 206,
+                    total_size: Some(12),
+                    body: Box::new(ChunkBody {
+                        chunk: Some(body),
+                        gate,
+                    }),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn rate_limit_waits_for_active_segments_before_launching_queued_work() {
+        let data: Vec<u8> = (0..12).collect();
+        let gate = Arc::new(Semaphore::new(0));
+        let (starts, mut started) = tokio::sync::mpsc::unbounded_channel();
+        let http: Arc<dyn HttpPort> = Arc::new(ActiveFirstHttp {
+            data: data.clone(),
+            gate: Arc::clone(&gate),
+            limited: AtomicBool::new(false),
+            starts,
+        });
+        let storage = Arc::new(VecStorage::default());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let concurrency = Arc::new(SharedConcurrency::new(2));
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let request = SegmentRequest {
+            id: DownloadId::from_uuid(uuid::Uuid::from_u128(1)),
+            url: Url::parse("https://example.test/file.bin").expect("url"),
+            destination: PathBuf::from("file.bin"),
+            segments: vec![
+                Segment::new(0, ByteRange::new(0, 4)),
+                Segment::new(1, ByteRange::new(4, 8)),
+                Segment::new(2, ByteRange::new(8, 12)),
+            ],
+        };
+        let options = SegmentOptions {
+            checkpoint: None,
+            pacing: None,
+            checkpoint_interval: Duration::from_millis(1),
+            concurrency: Arc::clone(&concurrency),
+            rate_limit_backoff: Duration::ZERO,
+            max_rate_limit_retries_at_min: 3,
+        };
+        let handle = tokio::spawn(run(http, storage.clone(), request, cancel, sender, options));
+
+        assert_eq!(started.recv().await, Some(0));
+        assert_eq!(started.recv().await, Some(4));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), started.recv())
+                .await
+                .is_err()
+        );
+        gate.add_permits(1);
+        assert_eq!(started.recv().await, Some(8));
+        assert_eq!(started.recv().await, Some(0));
+        let finished = tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("timeout")
+            .expect("join")
+            .expect("transfer");
+
+        assert_eq!(finished.len(), 3);
+        assert_eq!(concurrency.current(), 1);
+        assert_eq!(storage.data.lock().expect("lock").as_slice(), data);
+    }
+
+    struct AlwaysLimitedHttp {
+        requests: AtomicUsize,
+    }
+
+    impl HttpPort for AlwaysLimitedHttp {
+        fn head<'a>(&'a self, _url: &'a Url) -> HttpFuture<'a, Result<HeadResponse, HttpError>> {
+            Box::pin(async { Err(HttpError::Status(404)) })
+        }
+
+        fn get<'a>(
+            &'a self,
+            _url: &'a Url,
+            _range: Option<ByteRange>,
+        ) -> HttpFuture<'a, Result<HttpResponse, HttpError>> {
+            self.requests.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err(HttpError::Status(429)) })
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_rate_limits_stop_at_minimum_with_bounded_retries() {
+        let http: Arc<dyn HttpPort> = Arc::new(AlwaysLimitedHttp {
+            requests: AtomicUsize::new(0),
+        });
+        let storage = Arc::new(VecStorage::default());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let concurrency = Arc::new(SharedConcurrency::new(3));
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let request = SegmentRequest {
+            id: DownloadId::from_uuid(uuid::Uuid::from_u128(1)),
+            url: Url::parse("https://example.test/file.bin").expect("url"),
+            destination: PathBuf::from("file.bin"),
+            segments: vec![
+                Segment::new(0, ByteRange::new(0, 2)),
+                Segment::new(1, ByteRange::new(2, 4)),
+            ],
+        };
+        let options = SegmentOptions {
+            checkpoint: None,
+            pacing: None,
+            checkpoint_interval: Duration::from_millis(1),
+            concurrency: Arc::clone(&concurrency),
+            rate_limit_backoff: Duration::ZERO,
+            max_rate_limit_retries_at_min: 1,
+        };
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            run(http, storage, request, cancel, sender, options),
+        )
+        .await
+        .expect("timeout");
+
+        assert!(matches!(
+            result,
+            Err(TransferError::Http(HttpError::Status(429)))
+        ));
+        assert_eq!(concurrency.current(), 1);
+        assert!(concurrency.adjusted());
+    }
+
+    #[tokio::test]
+    async fn cancellation_interrupts_rate_limit_backoff() {
+        let http = Arc::new(AlwaysLimitedHttp {
+            requests: AtomicUsize::new(0),
+        });
+        let http_port: Arc<dyn HttpPort> = Arc::clone(&http) as Arc<dyn HttpPort>;
+        let storage = Arc::new(VecStorage::default());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let concurrency = Arc::new(SharedConcurrency::new(1));
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let request = SegmentRequest {
+            id: DownloadId::from_uuid(uuid::Uuid::from_u128(1)),
+            url: Url::parse("https://example.test/file.bin").expect("url"),
+            destination: PathBuf::from("file.bin"),
+            segments: vec![Segment::new(0, ByteRange::new(0, 2))],
+        };
+        let options = SegmentOptions {
+            checkpoint: None,
+            pacing: None,
+            checkpoint_interval: Duration::from_millis(1),
+            concurrency,
+            rate_limit_backoff: Duration::from_secs(10),
+            max_rate_limit_retries_at_min: 3,
+        };
+        let handle = tokio::spawn(run(
+            http_port,
+            storage,
+            request,
+            Arc::clone(&cancel),
+            sender,
+            options,
+        ));
+        while http.requests.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        cancel.store(true, Ordering::SeqCst);
+
+        let result = tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("timeout")
+            .expect("join");
+
+        assert!(matches!(result, Err(TransferError::Cancelled)));
+    }
+
+    #[test]
+    fn rate_limited_segment_keeps_offset_and_pending_status() {
+        let mut segment = Segment::new(0, ByteRange::new(0, 10));
+        segment.offset = 4;
+        segment.status = SegmentStatus::Running;
+        let sink = Arc::new(RecordingSink::default());
+        let checkpoint = Checkpoint {
+            id: DownloadId::from_uuid(uuid::Uuid::from_u128(1)),
+            sink: Some(Arc::clone(&sink) as Arc<dyn SegmentCheckpoint>),
+            state: Mutex::new(CheckpointState {
+                segments: vec![segment],
+                dirty: false,
+            }),
+        };
+
+        let outcome = rate_limited(segment, &checkpoint);
+        checkpoint.flush();
+
+        let SegmentOutcome::RateLimited(requeued) = outcome else {
+            panic!("expected rate limited outcome");
+        };
+        assert_eq!(requeued.offset, 4);
+        assert_eq!(requeued.status, SegmentStatus::Pending);
+        let snapshots = sink.snapshots.lock().expect("lock");
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0][0].offset, 4);
+        assert_eq!(snapshots[0][0].status, SegmentStatus::Pending);
     }
 }
