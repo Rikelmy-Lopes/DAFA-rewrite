@@ -962,13 +962,9 @@ impl ViewModel {
             if unchanged {
                 continue;
             }
-            let token = self.next_preview_token();
             if let Some(pending) = self.pending.front_mut() {
                 pending.directory = directory;
-                pending.resolving = true;
-                pending.token = token;
             }
-            self.request_preview(token);
         }
     }
 
