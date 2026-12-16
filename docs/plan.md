@@ -174,7 +174,7 @@ Deliverables:
 
 - `src/clock.rs`: `Clock` trait returning `OffsetDateTime`; `SystemClock` implementation.
 - `src/ids.rs`: `DownloadId` newtype (serde, display, ordering by creation); `IdSource` trait with `UuidIdSource`, so tests get deterministic IDs.
-- `src/i18n/catalog.rs`: catalog loaded with `include_str!("../../../locales/en.json")`, lookup by dotted key, `t("...")` accessor, English fallback, typed error for a missing key.
+- `src/i18n/catalog.rs`: catalog loaded with `include_str!("../../../locales/en.json")`, lookup by dotted key, `translate("...")` accessor, English fallback, typed error for a missing key.
 - `locales/en.json`: initial key namespaces and every key needed by later milestones. Add keys in the same change that uses them.
 - Date/time formatting helper driven by the selected locale, not the OS locale.
 

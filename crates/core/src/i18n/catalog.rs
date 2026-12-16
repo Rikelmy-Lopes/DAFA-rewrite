@@ -56,7 +56,7 @@ impl Catalog {
     /// # Errors
     ///
     /// Returns [`I18nError::MissingKey`] when the key is absent.
-    pub fn t(&self, key: &str) -> Result<&str, I18nError> {
+    pub fn translate(&self, key: &str) -> Result<&str, I18nError> {
         self.entries
             .get(key)
             .map(String::as_str)
@@ -109,7 +109,7 @@ mod tests {
         let catalog = Catalog::english().expect("embedded catalog loads");
 
         for key in catalog.keys() {
-            let value = catalog.t(key).expect("key resolves");
+            let value = catalog.translate(key).expect("key resolves");
             assert!(!value.is_empty(), "empty value for {key}");
         }
     }
@@ -119,19 +119,22 @@ mod tests {
         let catalog = Catalog::english().expect("embedded catalog loads");
 
         assert_eq!(
-            catalog.t("settings.max_download_speed"),
+            catalog.translate("settings.max_download_speed"),
             Ok("Maximum download speed")
         );
-        assert_eq!(catalog.t("settings.speed.unlimited"), Ok("Unlimited"));
+        assert_eq!(
+            catalog.translate("settings.speed.unlimited"),
+            Ok("Unlimited")
+        );
     }
 
     #[test]
     fn browser_history_keys_resolve() {
         let catalog = Catalog::english().expect("embedded catalog loads");
 
-        assert_eq!(catalog.t("browser.history"), Ok("History"));
+        assert_eq!(catalog.translate("browser.history"), Ok("History"));
         assert_eq!(
-            catalog.t("browser.history.empty"),
+            catalog.translate("browser.history.empty"),
             Ok("No pages visited yet.")
         );
     }
@@ -140,7 +143,7 @@ mod tests {
     fn missing_key_returns_a_typed_error() {
         let catalog = Catalog::english().expect("embedded catalog loads");
 
-        let result = catalog.t("does.not.exist");
+        let result = catalog.translate("does.not.exist");
 
         assert_eq!(
             result,
@@ -184,7 +187,7 @@ mod tests {
             "download.dialog.size_unknown",
             "download.dialog.added",
         ] {
-            assert!(catalog.t(key).is_ok(), "missing key: {key}");
+            assert!(catalog.translate(key).is_ok(), "missing key: {key}");
         }
     }
 
@@ -192,7 +195,7 @@ mod tests {
     fn download_menu_start_key_resolves() {
         let catalog = Catalog::english().expect("embedded catalog loads");
 
-        assert!(catalog.t("downloads.menu.start").is_ok());
+        assert!(catalog.translate("downloads.menu.start").is_ok());
     }
 
     #[test]
@@ -209,7 +212,7 @@ mod tests {
             "downloads.state.failed",
             "downloads.state.cancelled",
         ] {
-            assert!(catalog.t(key).is_ok(), "missing key: {key}");
+            assert!(catalog.translate(key).is_ok(), "missing key: {key}");
         }
     }
 

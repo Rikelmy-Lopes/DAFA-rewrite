@@ -35,23 +35,23 @@ const SPEED_LIMITS: [u64; 13] = [
 pub fn show(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) {
     ui.add_space(theme.spacing.md);
 
-    let theme_label = view_model.t("settings.theme");
-    let system = view_model.t("settings.theme.system");
-    let light = view_model.t("settings.theme.light");
-    let dark = view_model.t("settings.theme.dark");
-    let max_concurrent = view_model.t("settings.max_concurrent");
-    let speed = view_model.t("settings.max_download_speed");
-    let unlimited = view_model.t("settings.speed.unlimited");
-    let segments = view_model.t("settings.segments");
-    let webview = view_model.t("settings.webview");
-    let log_label = view_model.t("settings.log_level");
-    let log_error = view_model.t("settings.log_level.error");
-    let log_warn = view_model.t("settings.log_level.warn");
-    let log_info = view_model.t("settings.log_level.info");
-    let log_debug = view_model.t("settings.log_level.debug");
-    let log_trace = view_model.t("settings.log_level.trace");
-    let save = view_model.t("settings.save");
-    let cancel = view_model.t("dialog.cancel");
+    let theme_label = view_model.translate("settings.theme");
+    let system = view_model.translate("settings.theme.system");
+    let light = view_model.translate("settings.theme.light");
+    let dark = view_model.translate("settings.theme.dark");
+    let max_concurrent = view_model.translate("settings.max_concurrent");
+    let speed = view_model.translate("settings.max_download_speed");
+    let unlimited = view_model.translate("settings.speed.unlimited");
+    let segments = view_model.translate("settings.segments");
+    let webview = view_model.translate("settings.webview");
+    let log_label = view_model.translate("settings.log_level");
+    let log_error = view_model.translate("settings.log_level.error");
+    let log_warn = view_model.translate("settings.log_level.warn");
+    let log_info = view_model.translate("settings.log_level.info");
+    let log_debug = view_model.translate("settings.log_level.debug");
+    let log_trace = view_model.translate("settings.log_level.trace");
+    let save = view_model.translate("settings.save");
+    let cancel = view_model.translate("dialog.cancel");
 
     let draft = view_model.draft_config_mut();
 
@@ -132,7 +132,9 @@ pub fn show(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) {
     });
 
     ui.add_space(theme.spacing.md);
-    ui.label(RichText::new(view_model.t("settings.runtime_hint")).color(theme.palette.muted));
+    ui.label(
+        RichText::new(view_model.translate("settings.runtime_hint")).color(theme.palette.muted),
+    );
 }
 
 fn log_level_label<'a>(level: LogLevel, options: &[(LogLevel, &'a String); 5]) -> &'a str {

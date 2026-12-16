@@ -27,7 +27,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let bootstrap = compose::bootstrap()?;
     let title = bootstrap
         .catalog
-        .t("app.title")
+        .translate("app.title")
         .map(str::to_owned)
         .unwrap_or_else(|error| {
             tracing::warn!(%error, "window title key is missing");

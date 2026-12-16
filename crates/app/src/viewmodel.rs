@@ -426,8 +426,8 @@ impl ViewModel {
 
     /// Translates a catalog key for the active locale.
     #[must_use]
-    pub fn t(&self, key: &str) -> String {
-        match self.catalog.t(key) {
+    pub fn translate(&self, key: &str) -> String {
+        match self.catalog.translate(key) {
             Ok(text) => text.to_owned(),
             Err(error) => {
                 tracing::warn!(%error, key, "catalog key is missing");

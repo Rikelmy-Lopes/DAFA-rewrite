@@ -32,7 +32,7 @@ fn show_toolbar(ui: &mut egui::Ui, view_model: &mut ViewModel) {
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
-                .add(primary_button(view_model.t("downloads.add")))
+                .add(primary_button(view_model.translate("downloads.add")))
                 .clicked()
             {
                 view_model.open_manual_url_dialog();
@@ -45,11 +45,13 @@ fn show_toolbar(ui: &mut egui::Ui, view_model: &mut ViewModel) {
 fn show_empty(ui: &mut egui::Ui, view_model: &ViewModel, theme: &Theme) {
     ui.add_space(theme.spacing.xl);
     ui.label(
-        RichText::new(view_model.t("downloads.empty.title"))
+        RichText::new(view_model.translate("downloads.empty.title"))
             .size(theme.typography.heading)
             .strong(),
     );
-    ui.label(RichText::new(view_model.t("downloads.empty.body")).color(theme.palette.muted));
+    ui.label(
+        RichText::new(view_model.translate("downloads.empty.body")).color(theme.palette.muted),
+    );
 }
 
 fn show_row(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme, download: &DownloadView) {
@@ -75,8 +77,11 @@ fn show_row(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme, downlo
             if let Some(error) = &download.last_error {
                 ui.add(
                     egui::Label::new(
-                        RichText::new(format!("{}: {error}", view_model.t("downloads.error")))
-                            .color(theme.palette.danger),
+                        RichText::new(format!(
+                            "{}: {error}",
+                            view_model.translate("downloads.error")
+                        ))
+                        .color(theme.palette.danger),
                     )
                     .truncate(),
                 )
@@ -363,7 +368,9 @@ fn menu_icon_action(
     action: DownloadAction,
     enabled: bool,
 ) {
-    if enabled && icon_button(ui, icon, &view_model.t(tooltip_key), theme, enabled).clicked() {
+    if enabled
+        && icon_button(ui, icon, &view_model.translate(tooltip_key), theme, enabled).clicked()
+    {
         view_model.request_action(action);
         view_model.close_download_menu();
     }
@@ -388,7 +395,7 @@ fn show_progress(ui: &mut egui::Ui, view_model: &ViewModel, download: &DownloadV
     let progress_text = progress_label(
         download.downloaded,
         download.total,
-        &view_model.t("downloads.progress.unknown"),
+        &view_model.translate("downloads.progress.unknown"),
     );
     ui.add(
         egui::ProgressBar::new(fraction(download.downloaded, download.total))
@@ -401,7 +408,7 @@ fn show_state(ui: &mut egui::Ui, view_model: &ViewModel, theme: &Theme, download
     column(ui, theme.metrics.columns.state, |ui| {
         ui.add(
             egui::Label::new(
-                RichText::new(view_model.t(download.state.label_key()))
+                RichText::new(view_model.translate(download.state.label_key()))
                     .color(state_color(download.state, theme))
                     .strong(),
             )
@@ -418,8 +425,12 @@ fn show_elapsed(ui: &mut egui::Ui, view_model: &ViewModel, theme: &Theme, downlo
         let elapsed = format_elapsed(download.elapsed);
         ui.add(
             egui::Label::new(
-                RichText::new(format!("{} {}", view_model.t("downloads.elapsed"), elapsed))
-                    .color(theme.palette.muted),
+                RichText::new(format!(
+                    "{} {}",
+                    view_model.translate("downloads.elapsed"),
+                    elapsed
+                ))
+                .color(theme.palette.muted),
             )
             .truncate(),
         );
@@ -441,10 +452,10 @@ fn show_confirmation(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Them
     let Some((title_key, body_key, confirm_key)) = action.confirmation() else {
         return;
     };
-    let title = view_model.t(title_key);
-    let body = view_model.t(body_key);
-    let confirm = view_model.t(confirm_key);
-    let cancel = view_model.t("dialog.cancel");
+    let title = view_model.translate(title_key);
+    let body = view_model.translate(body_key);
+    let confirm = view_model.translate(confirm_key);
+    let cancel = view_model.translate("dialog.cancel");
     let mut open = true;
 
     egui::Window::new(title)
