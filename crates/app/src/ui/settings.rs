@@ -60,11 +60,17 @@ pub fn show(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) {
         .spacing([theme.spacing.lg, theme.spacing.md])
         .show(ui, |ui| {
             ui.label(theme_label);
-            ui.horizontal(|ui| {
-                ui.radio_value(&mut draft.theme, CoreTheme::System, system);
-                ui.radio_value(&mut draft.theme, CoreTheme::Light, light);
-                ui.radio_value(&mut draft.theme, CoreTheme::Dark, dark);
-            });
+            egui::ComboBox::from_id_salt("settings.theme")
+                .selected_text(match draft.theme {
+                    CoreTheme::System => system.as_str(),
+                    CoreTheme::Light => light.as_str(),
+                    CoreTheme::Dark => dark.as_str(),
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut draft.theme, CoreTheme::System, &system);
+                    ui.selectable_value(&mut draft.theme, CoreTheme::Light, &light);
+                    ui.selectable_value(&mut draft.theme, CoreTheme::Dark, &dark);
+                });
             ui.end_row();
 
             ui.label(max_concurrent);
