@@ -17,6 +17,7 @@ use dafa_core::features::downloads::events::{DownloadCompleted, DownloadFailed, 
 use dafa_core::features::downloads::model::filename::{filename_from_url, FALLBACK_FILENAME};
 use dafa_core::features::downloads::model::state::DownloadState;
 use dafa_core::features::downloads::service::{DownloadPreview, DownloadView, DownloadsService};
+use dafa_core::features::downloads::url::parse_source;
 use dafa_core::features::settings::commands::{
     SetLogLevel, SetMaxConcurrentDownloads, SetMaxDownloadSpeed, SetSegmentCount, SetTheme,
     SetWebviewEnabled,
@@ -268,6 +269,7 @@ struct ManualUrl {
     open: bool,
     url: String,
     focus: bool,
+    invalid: bool,
 }
 
 /// Browser tab state.
@@ -572,6 +574,7 @@ impl ViewModel {
         self.manual_url.open = true;
         self.manual_url.url.clear();
         self.manual_url.focus = true;
+        self.manual_url.invalid = false;
     }
 
     /// Returns whether the manual URL dialog is open.
@@ -590,19 +593,33 @@ impl ViewModel {
         std::mem::take(&mut self.manual_url.focus)
     }
 
+    /// Returns whether the last manual URL submission was rejected.
+    #[must_use]
+    pub fn manual_url_invalid(&self) -> bool {
+        self.manual_url.invalid
+    }
+
+    /// Clears the validation state after the URL text is edited.
+    pub fn clear_manual_url_invalid(&mut self) {
+        self.manual_url.invalid = false;
+    }
+
     /// Moves the entered URL into the confirmation dialog.
     pub fn submit_manual_url(&mut self) {
-        let url = self.manual_url.url.trim().to_owned();
-        if url.is_empty() {
+        let url = self.manual_url.url.trim();
+        if parse_source(url).is_err() {
+            self.manual_url.invalid = true;
             return;
         }
         self.manual_url.open = false;
-        self.push_pending(url);
+        self.manual_url.invalid = false;
+        self.push_pending(url.to_owned());
     }
 
     /// Closes the manual URL dialog without queueing.
     pub fn cancel_manual_url(&mut self) {
         self.manual_url.open = false;
+        self.manual_url.invalid = false;
     }
 
     /// Returns the captured link waiting for confirmation.

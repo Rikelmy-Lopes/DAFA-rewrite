@@ -16,3 +16,4 @@ pub mod segment_store;
 pub mod service;
 pub mod state_store;
 pub mod transfer;
+pub mod url;

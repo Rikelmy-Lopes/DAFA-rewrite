@@ -113,5 +113,6 @@
   "download.url_dialog.title": "Add download",
   "download.url_dialog.url": "Address",
   "download.url_dialog.placeholder": "https://example.com/file.zip",
-  "download.url_dialog.ok": "Continue"
+  "download.url_dialog.ok": "Continue",
+  "download.url_dialog.invalid": "Enter a valid http or https URL."
 }

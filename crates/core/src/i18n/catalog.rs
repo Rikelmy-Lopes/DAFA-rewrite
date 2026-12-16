@@ -186,6 +186,11 @@ mod tests {
             "download.dialog.loading",
             "download.dialog.size_unknown",
             "download.dialog.added",
+            "download.url_dialog.title",
+            "download.url_dialog.url",
+            "download.url_dialog.placeholder",
+            "download.url_dialog.ok",
+            "download.url_dialog.invalid",
         ] {
             assert!(catalog.translate(key).is_ok(), "missing key: {key}");
         }

@@ -33,6 +33,8 @@ fn show_manual_dialog(
     labels: &ManualUrlLabels,
 ) {
     let focus = view_model.take_manual_focus();
+    let previous_url = view_model.manual_url_mut().clone();
+    let invalid = view_model.manual_url_invalid();
     let mut decision = ManualUrlDecision::None;
     let mut close_requested = false;
     context.show_viewport_immediate(
@@ -42,10 +44,21 @@ fn show_manual_dialog(
         |ui, _class| {
             close_requested = ui.input(|input| input.viewport().close_requested());
             egui::Frame::central_panel(ui.style()).show(ui, |ui| {
-                decision = manual_url::show(ui, view_model.manual_url_mut(), labels, theme, focus);
+                decision = manual_url::show(
+                    ui,
+                    view_model.manual_url_mut(),
+                    labels,
+                    theme,
+                    focus,
+                    invalid,
+                );
             });
         },
     );
+
+    if view_model.manual_url_mut().as_str() != previous_url.as_str() {
+        view_model.clear_manual_url_invalid();
+    }
 
     match decision {
         ManualUrlDecision::Ok => view_model.submit_manual_url(),

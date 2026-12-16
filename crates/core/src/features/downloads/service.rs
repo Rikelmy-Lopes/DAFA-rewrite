@@ -11,7 +11,6 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use time::OffsetDateTime;
-use url::Url;
 
 use crate::clock::Clock;
 use crate::dispatch::{
@@ -41,6 +40,7 @@ use crate::features::downloads::transfer::{
     Pacing, ProgressListener, ProgressUpdate, ResumeSource, ResumeState, SegmentCheckpoint,
     SharedConcurrency, TransferEngine, TransferError, TransferOutcome, TransferRequest,
 };
+use crate::features::downloads::url::parse_source;
 use crate::ids::{DownloadId, IdSource};
 use crate::logging::{format_error_chain, redact_url};
 use crate::ports::fs::{StorageError, StoragePort};
@@ -1391,27 +1391,6 @@ fn counts_of(queue: &Queue) -> (usize, usize) {
         queue.count_in_state(DownloadState::Queued),
         queue.count_in_state(DownloadState::Running) + queue.count_in_state(DownloadState::Pausing),
     )
-}
-
-fn parse_source(raw: &str) -> Result<Url, CommandError> {
-    let url = Url::parse(raw.trim()).map_err(|error| {
-        tracing::warn!(
-            error = %format_error_chain(&error),
-            "download was rejected because the link is malformed"
-        );
-        CommandError::rejected("errors.download.invalid_value", error.to_string())
-    })?;
-    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-        tracing::warn!(
-            url = %redact_url(&url),
-            "download was rejected because the link is not an absolute http or https URL"
-        );
-        return Err(CommandError::rejected(
-            "errors.download.invalid_value",
-            "only absolute http and https links can be downloaded",
-        ));
-    }
-    Ok(url)
 }
 
 fn transfer_error_key(error: &TransferError) -> &'static str {
