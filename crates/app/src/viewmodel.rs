@@ -35,7 +35,7 @@ use crate::open;
 const TOAST_LIFETIME: Duration = Duration::from_secs(4);
 
 /// Interval between UI polls while idle.
-const POLL_INTERVAL: Duration = Duration::from_millis(150);
+const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Interval between progress refreshes while a download is running.
 const PROGRESS_REFRESH_INTERVAL: Duration = Duration::from_millis(1000);
