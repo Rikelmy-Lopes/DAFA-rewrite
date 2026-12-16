@@ -96,6 +96,7 @@ pub struct TransferEngine {
     progress_interval: time::Duration,
     retry: RetryPolicy,
     checkpoint: Option<Arc<dyn SegmentCheckpoint>>,
+    checkpoint_interval: Duration,
     pacing: Option<Arc<dyn Pacing>>,
 }
 
@@ -125,6 +126,7 @@ impl TransferEngine {
             progress_interval: time::Duration::milliseconds(250),
             retry: RetryPolicy::default(),
             checkpoint: None,
+            checkpoint_interval: Duration::from_secs(1),
             pacing: None,
         }
     }
@@ -133,6 +135,13 @@ impl TransferEngine {
     #[must_use]
     pub fn with_checkpoint(mut self, checkpoint: Arc<dyn SegmentCheckpoint>) -> Self {
         self.checkpoint = Some(checkpoint);
+        self
+    }
+
+    /// Replaces the interval between periodic segment checkpoint saves.
+    #[must_use]
+    pub fn with_checkpoint_interval(mut self, interval: Duration) -> Self {
+        self.checkpoint_interval = interval;
         self
     }
 
@@ -220,8 +229,10 @@ impl TransferEngine {
         } else {
             request.saved_segments.clone()
         };
-        let segmented_mode =
-            request.supports_ranges && request.total.is_some() && segments.len() > 1;
+        let saved_segmented = request.saved_segments.len() > 1;
+        let segmented_mode = request.total.is_some()
+            && segments.len() > 1
+            && (request.supports_ranges || saved_segmented);
         if segmented_mode {
             return self
                 .attempt_segmented(request, segments, Arc::clone(cancel), listener)
@@ -328,6 +339,7 @@ impl TransferEngine {
         self.storage.preallocate(&request.destination, total)?;
         let started_at = self.clock.now();
         let (sender, mut receiver) = unbounded_channel();
+        let baseline: u64 = segments.iter().map(|segment| segment.offset).sum();
         let run = segmented::run(
             Arc::clone(&self.http),
             Arc::clone(&self.storage),
@@ -339,10 +351,13 @@ impl TransferEngine {
             },
             Arc::clone(&cancel),
             sender,
-            self.checkpoint.clone(),
-            self.pacing.clone(),
+            segmented::SegmentOptions {
+                checkpoint: self.checkpoint.clone(),
+                pacing: self.pacing.clone(),
+                checkpoint_interval: self.checkpoint_interval,
+            },
         );
-        let mut downloaded = 0_u64;
+        let mut downloaded = baseline;
         let mut meter = SpeedMeter::new(DEFAULT_SPEED_WINDOW);
         let mut coalescer = crate::dispatch::ProgressCoalescer::new(self.progress_interval);
         let mut ticker = tokio::time::interval(tick_period(self.progress_interval));
@@ -439,6 +454,7 @@ mod tests {
 
     use super::*;
     use crate::clock::Clock;
+    use crate::features::downloads::model::segment::SegmentStatus;
     use crate::ports::fs::StorageError;
     use crate::ports::net::{
         ByteRange, HeadResponse, HttpError, HttpFuture, HttpResponse, ResponseBody,
@@ -472,10 +488,11 @@ mod tests {
                 .lock()
                 .expect("lock")
                 .push(format!("preallocate:{size}"));
-            self.files.lock().expect("lock").insert(
-                path.to_path_buf(),
-                vec![0; usize::try_from(size).unwrap_or(usize::MAX)],
-            );
+            let mut files = self.files.lock().expect("lock");
+            let buffer = files
+                .entry(path.to_path_buf())
+                .or_insert_with(|| vec![0; usize::try_from(size).unwrap_or(usize::MAX)]);
+            buffer.resize(usize::try_from(size).unwrap_or(usize::MAX), 0);
             Ok(())
         }
 
@@ -758,6 +775,65 @@ mod tests {
                 index as u64 * crate::features::downloads::model::segment::MIN_SEGMENT_SIZE
             );
         }
+    }
+
+    #[tokio::test]
+    async fn saved_segments_force_segmented_resume_without_range_support() {
+        let data = b"0123456789abcdef".to_vec();
+        let http = Arc::new(RangeHttp::new(data.clone(), false));
+        let storage = Arc::new(MemoryStorage::default());
+        let mut saved = Vec::new();
+        let mut part = vec![0_u8; data.len()];
+        for (index, offset) in [2_u64, 4, 0, 3].into_iter().enumerate() {
+            let start = u64::try_from(index).expect("fits") * 4;
+            let range = ByteRange::new(start, start + 4);
+            let mut segment = Segment::new(u32::try_from(index).expect("fits"), range);
+            segment.offset = offset;
+            segment.status = if offset == range.len() {
+                SegmentStatus::Complete
+            } else if offset == 0 {
+                SegmentStatus::Pending
+            } else {
+                SegmentStatus::Running
+            };
+            let start = usize::try_from(start).expect("fits");
+            let offset = usize::try_from(offset).expect("fits");
+            part[start..start + offset].copy_from_slice(&data[start..start + offset]);
+            saved.push(segment);
+        }
+        storage
+            .files
+            .lock()
+            .expect("lock")
+            .insert(PathBuf::from("file.bin"), part);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let request = TransferRequest {
+            saved_segments: saved,
+            ..request(Some(16), false)
+        };
+
+        engine(Arc::clone(&http) as Arc<dyn HttpPort>, Arc::clone(&storage))
+            .transfer(&request, cancel)
+            .await
+            .expect("transfer");
+
+        assert_eq!(contents(&storage), data);
+        let mut ranges: Vec<ByteRange> = http
+            .ranges
+            .lock()
+            .expect("lock")
+            .iter()
+            .map(|range| range.expect("range"))
+            .collect();
+        ranges.sort_by_key(|range| range.start);
+        assert_eq!(
+            ranges,
+            vec![
+                ByteRange::new(2, 4),
+                ByteRange::new(8, 12),
+                ByteRange::new(15, 16)
+            ]
+        );
     }
 
     #[tokio::test]

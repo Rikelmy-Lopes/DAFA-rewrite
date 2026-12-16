@@ -45,6 +45,8 @@ struct DownloadRecord {
     downloaded: u64,
     total: Option<u64>,
     segment_count: u32,
+    #[serde(default)]
+    supports_ranges: bool,
     last_error: Option<String>,
     created_at: i64,
     updated_at: i64,
@@ -62,6 +64,7 @@ impl DownloadRecord {
             downloaded: download.progress.downloaded(),
             total: download.progress.total(),
             segment_count: download.segment_count,
+            supports_ranges: download.supports_ranges,
             last_error: download.last_error.clone(),
             created_at: download.created_at.unix_timestamp(),
             updated_at: download.updated_at.unix_timestamp(),
@@ -82,6 +85,7 @@ impl DownloadRecord {
             created_at,
         );
         download.bandwidth_limit = self.bandwidth_limit;
+        download.supports_ranges = self.supports_ranges;
         download.state = state;
         download.progress = Progress::new(self.total);
         let _ = download
@@ -226,6 +230,7 @@ mod tests {
         );
         download.state = state;
         download.bandwidth_limit = Some(100);
+        download.supports_ranges = true;
         download.last_error = Some("earlier failure".to_owned());
         download
             .progress
@@ -260,6 +265,7 @@ mod tests {
         assert_eq!(item.state, DownloadState::Completed);
         assert_eq!(item.progress.downloaded(), 10);
         assert_eq!(item.progress.total(), Some(100));
+        assert!(item.supports_ranges);
         assert_eq!(item.last_error.as_deref(), Some("earlier failure"));
         assert!(restored.warning.is_none());
     }
@@ -301,6 +307,26 @@ mod tests {
                 DownloadState::Cancelled,
             ]
         );
+    }
+
+    #[test]
+    fn legacy_record_without_range_support_loads_false() {
+        let (directory, store) = store();
+        let mut queue = Queue::new();
+        queue.add(download(1, DownloadState::Paused, 10));
+        store.save(&queue).expect("save");
+        let path = directory.path().join("downloads.json");
+        let text = std::fs::read_to_string(&path).expect("read");
+        let mut file: serde_json::Value = serde_json::from_str(&text).expect("json");
+        file["downloads"][0]
+            .as_object_mut()
+            .expect("record")
+            .remove("supports_ranges");
+        std::fs::write(&path, serde_json::to_vec(&file).expect("encode")).expect("write");
+
+        let restored = store.load().expect("load");
+
+        assert!(!restored.queue.ordered()[0].supports_ranges);
     }
 
     #[test]

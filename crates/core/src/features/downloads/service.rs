@@ -156,13 +156,6 @@ pub struct RestoreReport {
     pub restored: usize,
 }
 
-/// Transfer metadata that is not part of the persisted model.
-#[derive(Debug, Clone, Copy, Default)]
-struct TransferHint {
-    total: Option<u64>,
-    supports_ranges: bool,
-}
-
 struct Shared {
     queue: Mutex<Queue>,
     max_concurrent: AtomicU32,
@@ -179,7 +172,6 @@ struct Shared {
     segment_count: AtomicU32,
     bandwidth: Arc<BandwidthGovernor>,
     cancels: Mutex<HashMap<DownloadId, Arc<AtomicBool>>>,
-    hints: Mutex<HashMap<DownloadId, TransferHint>>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     enqueue_gate: tokio::sync::Mutex<()>,
 }
@@ -256,7 +248,6 @@ impl DownloadsService {
             segment_count: AtomicU32::new(ports.segment_count.max(1)),
             bandwidth: ports.bandwidth,
             cancels: Mutex::new(HashMap::new()),
-            hints: Mutex::new(HashMap::new()),
             tasks: Mutex::new(Vec::new()),
             enqueue_gate: tokio::sync::Mutex::new(()),
         };
@@ -527,6 +518,7 @@ impl DownloadsService {
             self.shared.clock.now(),
         );
         download.progress = Progress::new(target.total_size);
+        download.supports_ranges = target.supports_ranges;
         if let Err(error) = download.transition_to(DownloadState::Queued, self.shared.clock.now()) {
             return Err(command_error(DownloadError::InvalidTransition(error)));
         }
@@ -536,15 +528,6 @@ impl DownloadsService {
             {
                 return Err(command_error(DownloadError::InvalidTransition(error)));
             }
-        }
-        if let Ok(mut hints) = self.shared.hints.lock() {
-            hints.insert(
-                id,
-                TransferHint {
-                    total: target.total_size,
-                    supports_ranges: target.supports_ranges,
-                },
-            );
         }
         tracing::info!(
             id = %id,
@@ -668,9 +651,6 @@ impl DownloadsService {
         }
         self.shared.forget_cancel(id);
         self.shared.bandwidth.unregister(id);
-        if let Ok(mut hints) = self.shared.hints.lock() {
-            hints.remove(&id);
-        }
         tracing::info!(id = %id, "download removed");
         self.shared.publish(Arc::new(DownloadRemoved { id }));
         self.shared.publish_queue_changed();
@@ -858,21 +838,14 @@ impl Shared {
         } else {
             plan.segments
         };
-        let hint = self
-            .hints
-            .lock()
-            .ok()
-            .and_then(|hints| hints.get(&id).copied())
-            .unwrap_or_default();
-        let total = download.progress.total().or(hint.total);
         let request = TransferRequest {
             id,
             url: download.source_url.clone(),
             destination: part,
-            total,
+            total: download.progress.total(),
             resume_from: download.progress.downloaded(),
             segment_count: download.segment_count,
-            supports_ranges: hint.supports_ranges,
+            supports_ranges: download.supports_ranges,
             saved_segments,
         };
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1117,13 +1090,7 @@ fn checkpoint_bytes(shared: &Shared, download: &Download) -> u64 {
             None
         }
     };
-    let hint = shared
-        .hints
-        .lock()
-        .ok()
-        .and_then(|hints| hints.get(&download.id).copied())
-        .unwrap_or_default();
-    let segmented = hint.supports_ranges && download.progress.total().is_some();
+    let segmented = download.supports_ranges && download.progress.total().is_some();
     let bytes = from_segments.unwrap_or_else(|| {
         if segmented {
             0
@@ -1253,6 +1220,7 @@ mod tests {
     use super::*;
     use crate::clock::Clock;
     use crate::features::downloads::model::filename::{filename_from_url, FALLBACK_FILENAME};
+    use crate::features::downloads::model::segment::SegmentStatus;
     use crate::features::downloads::segment_store::SegmentLoad;
     use crate::features::downloads::state_store::RestoredDownloads;
     use crate::ports::fs::StorageError;
@@ -1300,6 +1268,7 @@ mod tests {
     #[derive(Debug, Default)]
     struct MemorySegments {
         stored: Mutex<HashMap<DownloadId, Vec<Segment>>>,
+        saves: AtomicUsize,
         deletes: AtomicUsize,
     }
 
@@ -1316,6 +1285,7 @@ mod tests {
                 .lock()
                 .expect("lock")
                 .insert(id, segments.to_vec());
+            self.saves.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
 
@@ -1341,10 +1311,10 @@ mod tests {
     impl StoragePort for MemoryStorage {
         fn preallocate(&self, path: &Path, size: u64) -> Result<(), StorageError> {
             let mut files = self.files.lock().expect("lock");
-            files.insert(
-                path.to_path_buf(),
-                vec![0; usize::try_from(size).expect("fits")],
-            );
+            let buffer = files
+                .entry(path.to_path_buf())
+                .or_insert_with(|| vec![0; usize::try_from(size).expect("fits")]);
+            buffer.resize(usize::try_from(size).expect("fits"), 0);
             Ok(())
         }
 
@@ -1478,6 +1448,7 @@ mod tests {
         chunks: Vec<Vec<u8>>,
         data: Vec<u8>,
         status: AtomicU16,
+        requests: Mutex<Vec<Option<ByteRange>>>,
         signal: Option<mpsc::UnboundedSender<()>>,
         gate: Option<Arc<Semaphore>>,
     }
@@ -1493,6 +1464,7 @@ mod tests {
                 chunks,
                 data,
                 status: AtomicU16::new(200),
+                requests: Mutex::new(Vec::new()),
                 signal: None,
                 gate: None,
             }
@@ -1538,6 +1510,7 @@ mod tests {
             _url: &Url,
             range: Option<ByteRange>,
         ) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
+            self.requests.lock().expect("lock").push(range);
             let status = self.status.load(Ordering::SeqCst);
             let total = self.total;
             let (status, body) = match range {
@@ -2601,5 +2574,122 @@ mod tests {
         assert_eq!(report.warning, Some("downloads.warning.missing_state"));
         assert_eq!(fixture.service.downloads()[0].state, DownloadState::Paused);
         assert!(fixture.service.downloads()[0].downloaded == 0);
+    }
+
+    const RESTART_DATA: &[u8] = b"0123456789abcdef";
+
+    fn restored_segmented_fixture(supports_ranges: bool) -> Fixture {
+        let data = RESTART_DATA.to_vec();
+        let fixture =
+            fixture_with_segment_count(MemoryHttp::new(vec![data.clone()]).ranges(true), 1, 4);
+        let id = DownloadId::from_uuid(uuid::Uuid::from_u128(7));
+        let now = OffsetDateTime::from_unix_timestamp(900).expect("time");
+        let mut download = Download::new(
+            id,
+            Url::parse("https://example.test/file.bin").expect("url"),
+            destination(),
+            "file.bin".to_owned(),
+            4,
+            now,
+        );
+        download.state = DownloadState::Running;
+        download.supports_ranges = supports_ranges;
+        let mut segments = Vec::new();
+        let mut part = vec![0_u8; data.len()];
+        for (index, offset) in [2_u64, 4, 0, 3].into_iter().enumerate() {
+            let start = u64::try_from(index).expect("fits") * 4;
+            let range = ByteRange::new(start, start + 4);
+            let status = if offset == range.len() {
+                SegmentStatus::Complete
+            } else if offset == 0 {
+                SegmentStatus::Pending
+            } else {
+                SegmentStatus::Running
+            };
+            let start = usize::try_from(start).expect("fits");
+            let offset = usize::try_from(offset).expect("fits");
+            part[start..start + offset].copy_from_slice(&data[start..start + offset]);
+            segments.push(Segment {
+                index: u32::try_from(index).expect("fits"),
+                range,
+                offset: u64::try_from(offset).expect("fits"),
+                status,
+            });
+        }
+        let saved: u64 = segments.iter().map(|segment| segment.offset).sum();
+        download.progress = Progress::new(Some(16));
+        download
+            .progress
+            .record(saved, Some(16), time::Duration::ZERO, 0)
+            .expect("progress");
+        let mut queue = Queue::new();
+        queue.add(download);
+        *fixture.state.queue.lock().expect("lock") = Some(queue);
+        fixture
+            .segments
+            .stored
+            .lock()
+            .expect("lock")
+            .insert(id, segments);
+        fixture
+            .storage
+            .files
+            .lock()
+            .expect("lock")
+            .insert(part_destination(), part);
+
+        let report = fixture.service.restore().expect("restore");
+
+        assert_eq!(report.restored, 1);
+        assert_eq!(fixture.service.downloads()[0].state, DownloadState::Paused);
+        fixture
+    }
+
+    async fn assert_restarted_segmented_download_resumes(supports_ranges: bool) {
+        let fixture = restored_segmented_fixture(supports_ranges);
+        let id = fixture.service.downloads()[0].id;
+
+        fixture
+            .service
+            .apply(&ResumeDownload { id })
+            .await
+            .expect("resume");
+        fixture.service.wait_for_idle().await;
+
+        let view = &fixture.service.downloads()[0];
+        assert_eq!(view.state, DownloadState::Completed);
+        assert_eq!(view.downloaded, 16);
+        assert_eq!(
+            fixture.storage.contents(&destination()),
+            Some(RESTART_DATA.to_vec())
+        );
+        assert!(fixture.segments.saves.load(Ordering::SeqCst) > 0);
+        let mut ranges: Vec<ByteRange> = fixture
+            .http
+            .requests
+            .lock()
+            .expect("lock")
+            .iter()
+            .map(|range| range.expect("range"))
+            .collect();
+        ranges.sort_by_key(|range| range.start);
+        assert_eq!(
+            ranges,
+            vec![
+                ByteRange::new(2, 4),
+                ByteRange::new(8, 12),
+                ByteRange::new(15, 16)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn restart_resumes_segmented_download_with_range_support() {
+        assert_restarted_segmented_download_resumes(true).await;
+    }
+
+    #[tokio::test]
+    async fn restart_resumes_legacy_segmented_download_without_range_support() {
+        assert_restarted_segmented_download_resumes(false).await;
     }
 }

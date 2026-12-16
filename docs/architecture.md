@@ -99,7 +99,7 @@ Feature events include `DownloadQueued`, `DownloadStarted`, `DownloadProgress`, 
 Downloads must support the following transfer modes and bandwidth control:
 
 - **Single stream.** A download can complete over one HTTP connection. Segmentation is optional; a download does not need parts to finish.
-- **Segments (parts).** A download can be split into segments. Each segment owns an index, byte range and progress. A download owns its segments and segment metadata. Segments run concurrently within the download. The storage adapter creates the `.part` file at full size before transfer and writes each segment at its byte offset with `pwrite`; there are no per-segment files. Range requests, resume offsets and cancellation apply per segment. Segmentation is used only when the server supports ranges and reports the total file size; otherwise the download falls back to a single stream.
+- **Segments (parts).** A download can be split into segments. Each segment owns an index, byte range and progress. A download owns its segments and segment metadata. Segments run concurrently within the download. The storage adapter creates the `.part` file at full size before transfer and writes each segment at its byte offset with `pwrite`; there are no per-segment files. Range requests, resume offsets and cancellation apply per segment. Segmentation is used when the server supports ranges and reports the total file size, or when saved segment state holds multiple segments from an earlier run; otherwise the download falls back to a single stream. The range-support flag is persisted with the download.
 - **Global bandwidth.** One global limit is shared by every running download that has no individual limit. Those downloads draw from a single token bucket, so their combined rate never exceeds `max_download_speed`. A download with its own limit uses a separate bucket and keeps that limit. More segments or more concurrent downloads do not raise total speed; every chunk is paced before it is written.
 
 The global bandwidth budget is separate from concurrency. More segments or more concurrent downloads do not raise total speed. `max_concurrent_downloads` counts running downloads only, not segments; a running download is bounded by `segment_count` segments.
@@ -187,7 +187,7 @@ Initial config schema:
 
 The config adapter owns defaults, validation and migration. A missing file is created with defaults. A malformed file falls back to defaults, logs a warning and informs the user. An invalid known field falls back to that field's default; unknown fields are ignored. Unsupported versions are logged and fall back to defaults. Saves are atomic: write a temporary file in the same directory, flush it, then rename it into place. The log level, global download speed limit and concurrency limit apply changes made in Settings immediately. The segment count applies to downloads enqueued after the save; existing downloads keep the count assigned when they were enqueued.
 
-The transport uses segments only when the server supports ranges and reports the total file size; otherwise it falls back to a single stream. There is no separate segment-worker limit. A running download may use up to its stored `segment_count` segments, set when it was enqueued. Changing the setting affects new downloads only; `max_concurrent_downloads` limits running downloads. Transfers without an individual limit share the global bandwidth budget; each download with a limit uses that limit instead. Per-download bandwidth limits are optional settings on a download, not global config fields. The global limit is applied at runtime, so a change takes effect on running transfers immediately.
+The transport uses segments when the server supports ranges and reports the total file size, or when multiple saved segments exist from an earlier run; otherwise it falls back to a single stream. There is no separate segment-worker limit. A running download may use up to its stored `segment_count` segments, set when it was enqueued. Changing the setting affects new downloads only; `max_concurrent_downloads` limits running downloads. Transfers without an individual limit share the global bandwidth budget; each download with a limit uses that limit instead. Per-download bandwidth limits are optional settings on a download, not global config fields. The global limit is applied at runtime, so a change takes effect on running transfers immediately.
 
 ## Persistence
 
@@ -195,7 +195,7 @@ Downloads survive restarts through JSON state files, written atomically (tempora
 
 ### Download state
 
-`downloads.json` stores the queue and every download: id, source URL, destination, resolved filename, optional per-download bandwidth limit, state, progress, segment count, error and timestamps. It is written on state changes and periodically, and flushed on shutdown. The app loads it before the scheduler starts.
+`downloads.json` stores the queue and every download: id, source URL, destination, resolved filename, optional per-download bandwidth limit, state, progress, segment count, range-support flag, error and timestamps. It is written on state changes and periodically, and flushed on shutdown. The app loads it before the scheduler starts.
 
 - `Added` is transient and is not persisted; a saved entry is `Queued` or later.
 - `Queued` restores as `Paused`; the scheduler does not start it.
@@ -209,7 +209,7 @@ A resume requires the `.part` file and segment state to match the saved ranges. 
 
 ### Segment state
 
-A segmented download writes one JSON state file per download. The file holds every segment: index, byte range, persisted offset and status. It is named by download ID and stored in the segment state directory. It is updated as the parts advance and read on startup. The storage uses it to resume each part without re-downloading completed bytes. A missing or corrupt file restarts the download from the beginning; an incompatible entry restarts that segment from its byte range. Single-stream downloads resume from the download state offset and do not use segment files.
+A segmented download writes one JSON state file per download. The file holds every segment: index, byte range, persisted offset and status. It is named by download ID and stored in the segment state directory. It is updated at most once per second while the parts advance, and immediately on failure, cancellation, shutdown or completion. One writer flushes dirty snapshots atomically, so concurrent segments never race on the temporary file. The state is read on startup, and the storage uses it to resume each part without re-downloading completed bytes. A missing or corrupt file restarts the download from the beginning; an incompatible entry restarts that segment from its byte range. Single-stream downloads resume from the download state offset and do not use segment files.
 
 ## Logging
 
