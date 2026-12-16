@@ -130,6 +130,7 @@ fn show_row_columns(
         }
         trigger_rect = trigger.rect;
         show_state(ui, view_model, theme, download);
+        show_segments(ui, view_model, theme, download);
         show_elapsed(ui, view_model, theme, download);
         show_speed(ui, theme, download);
         let columns = &theme.metrics.columns;
@@ -414,6 +415,19 @@ fn show_state(ui: &mut egui::Ui, view_model: &ViewModel, theme: &Theme, download
             )
             .truncate(),
         );
+    });
+}
+
+fn show_segments(
+    ui: &mut egui::Ui,
+    view_model: &ViewModel,
+    theme: &Theme,
+    download: &DownloadView,
+) {
+    column(ui, theme.metrics.columns.segments, |ui| {
+        let text = format!("{}/{}", download.segments_running, download.segments_max);
+        ui.add(egui::Label::new(RichText::new(text).color(theme.palette.muted)).truncate())
+            .on_hover_text(view_model.translate("downloads.segments"));
     });
 }
 

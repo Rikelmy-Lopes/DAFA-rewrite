@@ -297,8 +297,12 @@ impl TransferEngine {
                 .attempt_segmented(request, segments, Arc::clone(cancel), listener)
                 .await;
         }
-        self.attempt_single(request, cancel.as_ref(), listener)
-            .await
+        request.concurrency.set_running(1);
+        let result = self
+            .attempt_single(request, cancel.as_ref(), listener)
+            .await;
+        request.concurrency.set_running(0);
+        result
     }
 
     async fn attempt_single(

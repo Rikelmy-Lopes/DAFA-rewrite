@@ -74,6 +74,8 @@ pub trait ResumeSource: Send + Sync {
 #[derive(Debug)]
 pub struct SharedConcurrency {
     current: AtomicU32,
+    configured: u32,
+    running: AtomicU32,
     adjusted: AtomicBool,
 }
 
@@ -81,8 +83,11 @@ impl SharedConcurrency {
     /// Creates a limit of at least one.
     #[must_use]
     pub fn new(initial: u32) -> Self {
+        let configured = initial.max(1);
         Self {
-            current: AtomicU32::new(initial.max(1)),
+            current: AtomicU32::new(configured),
+            configured,
+            running: AtomicU32::new(0),
             adjusted: AtomicBool::new(false),
         }
     }
@@ -91,6 +96,43 @@ impl SharedConcurrency {
     #[must_use]
     pub fn current(&self) -> u32 {
         self.current.load(Ordering::Relaxed)
+    }
+
+    /// Returns the configured limit before any rate-limit reduction.
+    #[must_use]
+    pub const fn configured(&self) -> u32 {
+        self.configured
+    }
+
+    /// Returns the number of segment tasks that are currently running.
+    #[must_use]
+    pub fn running(&self) -> u32 {
+        self.running.load(Ordering::Relaxed)
+    }
+
+    /// Records one started segment task.
+    pub(crate) fn segment_started(&self) {
+        self.running.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records one finished segment task, never below zero.
+    pub(crate) fn segment_finished(&self) {
+        loop {
+            let running = self.running.load(Ordering::Relaxed);
+            let next = running.saturating_sub(1);
+            if self
+                .running
+                .compare_exchange(running, next, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                return;
+            }
+        }
+    }
+
+    /// Replaces the running count, used when a transfer starts or aborts.
+    pub(crate) fn set_running(&self, running: u32) {
+        self.running.store(running, Ordering::Relaxed);
     }
 
     /// Returns whether a rate limit reduced the limit.
@@ -199,6 +241,31 @@ mod tests {
         assert_eq!(concurrency.reduce(), 1);
         assert_eq!(concurrency.reduce(), 1);
         assert_eq!(concurrency.current(), 1);
+    }
+
+    #[test]
+    fn configured_limit_survives_rate_limit_reductions() {
+        let concurrency = SharedConcurrency::new(4);
+
+        concurrency.reduce();
+        concurrency.reduce();
+
+        assert_eq!(concurrency.current(), 2);
+        assert_eq!(concurrency.configured(), 4);
+    }
+
+    #[test]
+    fn running_segment_activity_tracks_start_and_finish() {
+        let concurrency = SharedConcurrency::new(2);
+
+        concurrency.segment_started();
+        concurrency.segment_started();
+        assert_eq!(concurrency.running(), 2);
+        concurrency.segment_finished();
+        assert_eq!(concurrency.running(), 1);
+        concurrency.set_running(0);
+        concurrency.segment_finished();
+        assert_eq!(concurrency.running(), 0);
     }
 
     #[test]

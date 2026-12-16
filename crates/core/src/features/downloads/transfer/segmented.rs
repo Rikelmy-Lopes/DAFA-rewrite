@@ -190,6 +190,7 @@ pub async fn run(
         pacing,
     });
     let mut active: JoinSet<SegmentOutcome> = JoinSet::new();
+    concurrency.set_running(0);
     let mut hold_new_launches = false;
     let mut launch_after: Option<tokio::time::Instant> = None;
     let mut retries_at_min: HashMap<u32, (u64, u32)> = HashMap::new();
@@ -215,6 +216,7 @@ pub async fn run(
                     break;
                 };
                 let task = Arc::clone(&context);
+                concurrency.segment_started();
                 active.spawn(async move {
                     let endpoint = Endpoint {
                         id: task.id,
@@ -260,6 +262,9 @@ pub async fn run(
         tokio::select! {
             _ = ticker.tick() => checkpoint.flush(),
             result = active.join_next() => {
+                if result.is_some() {
+                    concurrency.segment_finished();
+                }
                 match result {
                     None => {}
                     Some(Ok(SegmentOutcome::Done(segment))) => {
@@ -310,9 +315,11 @@ pub async fn run(
     if let Some(error) = failure {
         active.abort_all();
         while active.join_next().await.is_some() {}
+        concurrency.set_running(0);
         checkpoint.flush();
         return Err(error);
     }
+    concurrency.set_running(0);
     finished.sort_by_key(|segment| segment.index);
     let synced = storage.sync(&destination);
     checkpoint.flush();
@@ -608,6 +615,8 @@ mod tests {
 
         assert!(concurrency.adjusted());
         assert_eq!(concurrency.current(), 2);
+        assert_eq!(concurrency.configured(), 3);
+        assert_eq!(concurrency.running(), 0);
         assert_eq!(finished.len(), 3);
         assert!(finished
             .iter()
@@ -709,6 +718,8 @@ mod tests {
 
         assert_eq!(finished.len(), 3);
         assert_eq!(concurrency.current(), 1);
+        assert_eq!(concurrency.configured(), 2);
+        assert_eq!(concurrency.running(), 0);
         assert_eq!(storage.data.lock().expect("lock").as_slice(), data);
     }
 

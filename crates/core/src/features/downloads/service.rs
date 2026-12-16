@@ -103,6 +103,10 @@ pub struct DownloadView {
     pub created_at: OffsetDateTime,
     /// Last modification time.
     pub updated_at: OffsetDateTime,
+    /// Segment tasks currently running.
+    pub segments_running: u32,
+    /// Configured maximum segments for this download.
+    pub segments_max: u32,
 }
 
 impl DownloadView {
@@ -134,6 +138,8 @@ impl From<&Download> for DownloadView {
             last_error: download.last_error.clone(),
             created_at: download.created_at,
             updated_at: download.updated_at,
+            segments_running: 0,
+            segments_max: download.segment_count,
         }
     }
 }
@@ -171,6 +177,7 @@ struct Shared {
     directory: PathBuf,
     segment_count: AtomicU32,
     bandwidth: Arc<BandwidthGovernor>,
+    activities: Mutex<HashMap<DownloadId, Arc<SharedConcurrency>>>,
     cancels: Mutex<HashMap<DownloadId, CancelHandle>>,
     next_run: AtomicU64,
     shutting_down: AtomicBool,
@@ -333,6 +340,7 @@ impl DownloadsService {
             directory: ports.directory,
             segment_count: AtomicU32::new(ports.segment_count.max(1)),
             bandwidth: ports.bandwidth,
+            activities: Mutex::new(HashMap::new()),
             cancels: Mutex::new(HashMap::new()),
             next_run: AtomicU64::new(0),
             shutting_down: AtomicBool::new(false),
@@ -408,7 +416,13 @@ impl DownloadsService {
         self.shared
             .queue
             .lock()
-            .map(|queue| queue.ordered().iter().map(DownloadView::from).collect())
+            .map(|queue| {
+                queue
+                    .ordered()
+                    .iter()
+                    .map(|download| self.shared.view(download))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -419,7 +433,7 @@ impl DownloadsService {
             .queue
             .lock()
             .ok()
-            .and_then(|queue| queue.get(id).map(DownloadView::from))
+            .and_then(|queue| queue.get(id).map(|download| self.shared.view(download)))
     }
 
     /// Persists the queue now.
@@ -774,6 +788,7 @@ impl DownloadsService {
             );
         }
         self.shared.forget_cancel(id);
+        self.shared.forget_activity(id);
         self.shared.bandwidth.unregister(id);
         tracing::info!(id = %id, "download removed");
         self.shared.publish(Arc::new(DownloadRemoved { id }));
@@ -840,6 +855,23 @@ impl DownloadsService {
 impl Shared {
     fn publish(&self, event: Arc<dyn Event>) {
         self.events.publish(event);
+    }
+
+    fn view(&self, download: &Download) -> DownloadView {
+        let mut view = DownloadView::from(download);
+        if let Ok(activities) = self.activities.lock() {
+            if let Some(activity) = activities.get(&download.id) {
+                view.segments_running = activity.running();
+                view.segments_max = activity.configured();
+            }
+        }
+        view
+    }
+
+    fn forget_activity(&self, id: DownloadId) {
+        if let Ok(mut activities) = self.activities.lock() {
+            activities.remove(&id);
+        }
     }
 
     fn record_progress(&self, run: RunId, update: ProgressUpdate) {
@@ -1010,7 +1042,7 @@ impl Shared {
             supports_ranges: download.supports_ranges,
             saved_segments,
             elapsed_base: download.progress.elapsed(),
-            concurrency,
+            concurrency: Arc::clone(&concurrency),
         };
         let run = RunId(self.next_run.fetch_add(1, Ordering::Relaxed) + 1);
         let cancel = Arc::new(AtomicBool::new(cancel_flag));
@@ -1028,6 +1060,11 @@ impl Shared {
             },
         );
         drop(cancels);
+        if let Ok(mut activities) = self.activities.lock() {
+            activities.insert(id, concurrency);
+        } else {
+            tracing::warn!(id = %id, "segment activity could not be recorded");
+        }
         Some((run, request, cancel))
     }
 
@@ -1206,6 +1243,7 @@ impl Shared {
             self.forget_run(id, run);
             self.bandwidth.unregister(id);
         }
+        self.forget_activity(id);
         if delete_segments {
             if let Err(error) = self.segments.delete(id) {
                 tracing::warn!(
@@ -1876,6 +1914,24 @@ mod tests {
 
     fn enqueue(url: &str) -> EnqueueDownload {
         EnqueueDownload::new(url)
+    }
+
+    #[test]
+    fn download_view_starts_with_zero_running_and_configured_segment_max() {
+        let now = OffsetDateTime::from_unix_timestamp(1000).expect("time");
+        let download = Download::new(
+            DownloadId::from_uuid(uuid::Uuid::from_u128(1)),
+            Url::parse("https://example.test/file.bin").expect("url"),
+            PathBuf::from("file.bin"),
+            "file.bin".to_owned(),
+            32,
+            now,
+        );
+
+        let view = DownloadView::from(&download);
+
+        assert_eq!(view.segments_running, 0);
+        assert_eq!(view.segments_max, 32);
     }
 
     #[tokio::test]

@@ -35,6 +35,7 @@ Each download in the Downloads screen shows its elapsed time and current downloa
 
 - Elapsed time is the time since the download started, excluding time while paused. It stops while the download is paused and resumes from the same value. A newly queued download shows `--` until it starts; a resumed download keeps its elapsed time while queued. An added download shows `--` until it starts. It does not reset on retry, which resumes from the last checkpoint.
 - Speed is the current transfer rate, shown with the same size formatter as the downloaded amount, followed by `/s`. It shows `--` while no data is transferred, such as when queued, paused or between chunks.
+- Segment activity shows `running/max`, the number of segment tasks downloading now over the download's configured maximum segments. The maximum stays at the configured value when HTTP 429 responses lower the active concurrency limit.
 - Values update from the same coalesced progress events as the bar. They are GUI views of core data; build them when the GUI is created, not before.
 
 ## Update cadence and formatting

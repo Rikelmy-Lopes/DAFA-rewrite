@@ -196,6 +196,7 @@ mod tests {
         let catalog = Catalog::english().expect("embedded catalog loads");
 
         assert!(catalog.translate("downloads.menu.start").is_ok());
+        assert!(catalog.translate("downloads.segments").is_ok());
     }
 
     #[test]

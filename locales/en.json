@@ -64,6 +64,7 @@
   "downloads.empty.body": "Add a link with the button above, or capture the page you are browsing.",
   "downloads.error": "Error",
   "downloads.elapsed": "Elapsed",
+  "downloads.segments": "Segments running / maximum",
   "downloads.progress.unknown": "Unknown size",
   "downloads.menu.start": "Start",
   "downloads.menu.pause": "Pause",
