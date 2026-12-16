@@ -76,6 +76,8 @@ pub struct TransferRequest {
     pub supports_ranges: bool,
     /// Saved segments for a segmented resume.
     pub saved_segments: Vec<Segment>,
+    /// Active elapsed time accumulated before this transfer run.
+    pub elapsed_base: time::Duration,
 }
 
 /// Result of a successful transfer.
@@ -406,7 +408,7 @@ impl TransferEngine {
         speed: u64,
         listener: Option<&dyn ProgressListener>,
     ) {
-        let elapsed = self.clock.now() - started_at;
+        let elapsed = request.elapsed_base + (self.clock.now() - started_at);
         let seconds = elapsed.whole_seconds().max(1);
         let update = ProgressUpdate {
             id: request.id,
@@ -690,6 +692,7 @@ mod tests {
             segment_count: 4,
             supports_ranges,
             saved_segments: Vec::new(),
+            elapsed_base: time::Duration::ZERO,
         }
     }
 
@@ -977,6 +980,37 @@ mod tests {
             .expect("progress");
         assert_eq!(progress.downloaded, 5);
         assert_eq!(progress.total, Some(5));
+    }
+
+    #[tokio::test]
+    async fn progress_elapsed_includes_the_accumulated_base() {
+        let http = Arc::new(RangeHttp::new(b"hello".to_vec(), false));
+        let storage = Arc::new(MemoryStorage::default());
+        let bus = Arc::new(EventBus::new(16));
+        let mut subscription = bus.subscribe();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let engine = TransferEngine::new(
+            http,
+            storage,
+            Arc::clone(&bus),
+            Arc::new(FixedClock(
+                OffsetDateTime::from_unix_timestamp(100).expect("time"),
+            )),
+        )
+        .with_progress_interval(time::Duration::ZERO);
+        let request = TransferRequest {
+            elapsed_base: time::Duration::seconds(7),
+            ..request(Some(5), false)
+        };
+
+        engine.transfer(&request, cancel).await.expect("transfer");
+
+        let event = subscription.try_recv().expect("progress event");
+        let progress = event
+            .as_any()
+            .downcast_ref::<DownloadProgress>()
+            .expect("progress");
+        assert_eq!(progress.elapsed_seconds, 7);
     }
 
     #[tokio::test]

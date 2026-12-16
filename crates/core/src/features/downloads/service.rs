@@ -847,6 +847,7 @@ impl Shared {
             segment_count: download.segment_count,
             supports_ranges: download.supports_ranges,
             saved_segments,
+            elapsed_base: download.progress.elapsed(),
         };
         let cancel = Arc::new(AtomicBool::new(false));
         self.bandwidth.register(id, download.bandwidth_limit);
@@ -2574,6 +2575,49 @@ mod tests {
         assert_eq!(report.warning, Some("downloads.warning.missing_state"));
         assert_eq!(fixture.service.downloads()[0].state, DownloadState::Paused);
         assert!(fixture.service.downloads()[0].downloaded == 0);
+    }
+
+    #[tokio::test]
+    async fn restored_elapsed_survives_restart_and_resume() {
+        let fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 1);
+        let mut queue = Queue::new();
+        let mut download = Download::new(
+            DownloadId::from_uuid(uuid::Uuid::from_u128(8)),
+            Url::parse("https://example.test/file.bin").expect("url"),
+            destination(),
+            "file.bin".to_owned(),
+            1,
+            OffsetDateTime::from_unix_timestamp(900).expect("time"),
+        );
+        download.state = DownloadState::Running;
+        download
+            .progress
+            .record(0, Some(5), time::Duration::seconds(9), 0)
+            .expect("progress");
+        queue.add(download);
+        *fixture.state.queue.lock().expect("lock") = Some(queue);
+
+        fixture.service.restore().expect("restore");
+        let id = fixture.service.downloads()[0].id;
+        assert_eq!(
+            fixture.service.download(id).map(|view| view.elapsed),
+            Some(time::Duration::seconds(9))
+        );
+        assert_eq!(
+            fixture.service.download(id).map(|view| view.state),
+            Some(DownloadState::Paused)
+        );
+
+        fixture
+            .service
+            .apply(&ResumeDownload { id })
+            .await
+            .expect("resume");
+        fixture.service.wait_for_idle().await;
+
+        let view = fixture.service.download(id).expect("download");
+        assert_eq!(view.state, DownloadState::Completed);
+        assert_eq!(view.elapsed, time::Duration::seconds(9));
     }
 
     const RESTART_DATA: &[u8] = b"0123456789abcdef";

@@ -44,6 +44,8 @@ struct DownloadRecord {
     state: DownloadState,
     downloaded: u64,
     total: Option<u64>,
+    #[serde(default)]
+    elapsed_seconds: i64,
     segment_count: u32,
     #[serde(default)]
     supports_ranges: bool,
@@ -63,6 +65,7 @@ impl DownloadRecord {
             state: download.state,
             downloaded: download.progress.downloaded(),
             total: download.progress.total(),
+            elapsed_seconds: download.progress.elapsed().whole_seconds().max(0),
             segment_count: download.segment_count,
             supports_ranges: download.supports_ranges,
             last_error: download.last_error.clone(),
@@ -88,9 +91,10 @@ impl DownloadRecord {
         download.supports_ranges = self.supports_ranges;
         download.state = state;
         download.progress = Progress::new(self.total);
+        let elapsed = time::Duration::seconds(self.elapsed_seconds.max(0));
         let _ = download
             .progress
-            .record(self.downloaded, self.total, time::Duration::ZERO, 0);
+            .record(self.downloaded, self.total, elapsed, 0);
         download.last_error = self.last_error;
         download.updated_at = updated_at;
         Some(download)
@@ -265,6 +269,7 @@ mod tests {
         assert_eq!(item.state, DownloadState::Completed);
         assert_eq!(item.progress.downloaded(), 10);
         assert_eq!(item.progress.total(), Some(100));
+        assert_eq!(item.progress.elapsed(), time::Duration::seconds(2));
         assert!(item.supports_ranges);
         assert_eq!(item.last_error.as_deref(), Some("earlier failure"));
         assert!(restored.warning.is_none());
@@ -327,6 +332,29 @@ mod tests {
         let restored = store.load().expect("load");
 
         assert!(!restored.queue.ordered()[0].supports_ranges);
+    }
+
+    #[test]
+    fn legacy_record_without_elapsed_loads_zero() {
+        let (directory, store) = store();
+        let mut queue = Queue::new();
+        queue.add(download(1, DownloadState::Paused, 10));
+        store.save(&queue).expect("save");
+        let path = directory.path().join("downloads.json");
+        let text = std::fs::read_to_string(&path).expect("read");
+        let mut file: serde_json::Value = serde_json::from_str(&text).expect("json");
+        file["downloads"][0]
+            .as_object_mut()
+            .expect("record")
+            .remove("elapsed_seconds");
+        std::fs::write(&path, serde_json::to_vec(&file).expect("encode")).expect("write");
+
+        let restored = store.load().expect("load");
+
+        assert_eq!(
+            restored.queue.ordered()[0].progress.elapsed(),
+            time::Duration::ZERO
+        );
     }
 
     #[test]

@@ -195,7 +195,7 @@ Downloads survive restarts through JSON state files, written atomically (tempora
 
 ### Download state
 
-`downloads.json` stores the queue and every download: id, source URL, destination, resolved filename, optional per-download bandwidth limit, state, progress, segment count, range-support flag, error and timestamps. It is written on state changes and periodically, and flushed on shutdown. The app loads it before the scheduler starts.
+`downloads.json` stores the queue and every download: id, source URL, destination, resolved filename, optional per-download bandwidth limit, state, progress, elapsed time, segment count, range-support flag, error and timestamps. It is written on state changes and periodically, and flushed on shutdown. The app loads it before the scheduler starts.
 
 - `Added` is transient and is not persisted; a saved entry is `Queued` or later.
 - `Queued` restores as `Paused`; the scheduler does not start it.

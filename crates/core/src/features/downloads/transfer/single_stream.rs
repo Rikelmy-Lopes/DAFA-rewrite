@@ -101,6 +101,7 @@ mod tests {
             segment_count: 4,
             supports_ranges: false,
             saved_segments: Vec::new(),
+            elapsed_base: time::Duration::ZERO,
         }
     }
 
