@@ -104,6 +104,35 @@ impl Progress {
         Ok(())
     }
 
+    /// Resets the snapshot to a saved checkpoint for a new run.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProgressError`] when the checkpoint exceeds the total.
+    /// The snapshot is unchanged on error.
+    pub fn reset(
+        &mut self,
+        downloaded: u64,
+        total: Option<u64>,
+        elapsed: Duration,
+        speed: u64,
+    ) -> Result<(), ProgressError> {
+        let total = self.total.or(total);
+        if let Some(total) = total {
+            if downloaded > total {
+                return Err(ProgressError::ExceedsTotal {
+                    requested: downloaded,
+                    total,
+                });
+            }
+        }
+        self.downloaded = downloaded;
+        self.total = total;
+        self.elapsed = elapsed;
+        self.speed = speed;
+        Ok(())
+    }
+
     /// Returns the completion percentage, or `None` when the total is unknown.
     #[must_use]
     pub fn percent(&self) -> Option<u8> {
@@ -167,6 +196,36 @@ mod tests {
             .expect("keep total");
 
         assert_eq!(progress.total(), Some(100));
+    }
+
+    #[test]
+    fn reset_rewinds_progress_to_a_saved_checkpoint() {
+        let mut progress = Progress::new(Some(100));
+        progress
+            .record(80, Some(100), Duration::seconds(1), 80)
+            .expect("advance");
+
+        progress
+            .reset(50, Some(100), Duration::seconds(2), 25)
+            .expect("reset");
+
+        assert_eq!(progress.downloaded(), 50);
+        assert_eq!(progress.total(), Some(100));
+        assert_eq!(progress.elapsed(), Duration::seconds(2));
+        assert_eq!(progress.speed(), 25);
+    }
+
+    #[test]
+    fn reset_rejects_a_checkpoint_beyond_the_total() {
+        let mut progress = Progress::new(Some(100));
+        progress
+            .record(80, Some(100), Duration::seconds(1), 80)
+            .expect("advance");
+
+        let result = progress.reset(101, Some(100), Duration::seconds(2), 0);
+
+        assert!(matches!(result, Err(ProgressError::ExceedsTotal { .. })));
+        assert_eq!(progress.downloaded(), 80);
     }
 
     #[test]

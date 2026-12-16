@@ -32,7 +32,7 @@ use crate::features::downloads::model::download::Download;
 use crate::features::downloads::model::filename::part_path;
 use crate::features::downloads::model::progress::Progress;
 use crate::features::downloads::model::queue::Queue;
-use crate::features::downloads::model::segment::Segment;
+use crate::features::downloads::model::segment::{split, Segment};
 use crate::features::downloads::model::state::DownloadState;
 use crate::features::downloads::ports::{DownloadStatePersistence, FileProbe, SegmentPersistence};
 use crate::features::downloads::scheduler::Scheduler;
@@ -666,11 +666,11 @@ impl DownloadsService {
             let total = download.progress.total();
             let elapsed = download.progress.elapsed();
             let speed = download.progress.speed();
-            if let Err(error) = download.progress.record(checkpoint, total, elapsed, speed) {
+            if let Err(error) = download.progress.reset(checkpoint, total, elapsed, speed) {
                 tracing::warn!(
                     id = %id,
                     error = %format_error_chain(&error),
-                    "retry progress could not be recorded"
+                    "retry progress could not be reset"
                 );
             }
             download.last_error = None;
@@ -1017,7 +1017,7 @@ impl Shared {
                         let checkpoint = checkpoint_bytes(self, download);
                         let elapsed = download.progress.elapsed();
                         let speed = download.progress.speed();
-                        let _ = download.progress.record(checkpoint, total, elapsed, speed);
+                        let _ = download.progress.reset(checkpoint, total, elapsed, speed);
                     }
                     Err(error) => {
                         let key = transfer_error_key(&error);
@@ -1033,12 +1033,12 @@ impl Shared {
                         let elapsed = download.progress.elapsed();
                         let speed = download.progress.speed();
                         if let Err(error) =
-                            download.progress.record(checkpoint, total, elapsed, speed)
+                            download.progress.reset(checkpoint, total, elapsed, speed)
                         {
                             tracing::warn!(
                                 id = %id,
                                 error = %format_error_chain(&error),
-                                "failed download progress could not be recorded"
+                                "failed download progress could not be reset"
                             );
                         }
                         download.last_error = Some(key.to_owned());
@@ -1151,10 +1151,8 @@ async fn run_transfer(shared: Arc<Shared>, id: DownloadId) {
 }
 
 fn checkpoint_bytes(shared: &Shared, download: &Download) -> u64 {
-    let from_segments = match shared.segments.load(download.id) {
-        Ok(SegmentLoad::Loaded(segments)) => {
-            Some(segments.iter().map(|segment| segment.offset).sum())
-        }
+    let loaded = match shared.segments.load(download.id) {
+        Ok(SegmentLoad::Loaded(segments)) => Some(segments),
         Ok(SegmentLoad::Missing) => None,
         Ok(SegmentLoad::Corrupt) => {
             tracing::warn!(
@@ -1172,7 +1170,17 @@ fn checkpoint_bytes(shared: &Shared, download: &Download) -> u64 {
             None
         }
     };
-    let segmented = download.supports_ranges && download.progress.total().is_some();
+    let from_segments = loaded
+        .as_ref()
+        .map(|segments| segments.iter().map(|segment| segment.offset).sum());
+    let total = download.progress.total();
+    let segments_count = match loaded.as_ref() {
+        Some(segments) if !segments.is_empty() => segments.len(),
+        _ => split(total, download.segment_count).len(),
+    };
+    let saved_segmented = loaded.as_ref().is_some_and(|segments| segments.len() > 1);
+    let segmented =
+        total.is_some() && segments_count > 1 && (download.supports_ranges || saved_segmented);
     let bytes = from_segments.unwrap_or_else(|| {
         if segmented {
             0
@@ -1191,10 +1199,7 @@ fn checkpoint_bytes(shared: &Shared, download: &Download) -> u64 {
                 })
         }
     });
-    download
-        .progress
-        .total()
-        .map_or(bytes, |total| bytes.min(total))
+    total.map_or(bytes, |total| bytes.min(total))
 }
 
 fn counts_of(queue: &Queue) -> (usize, usize) {
@@ -2252,6 +2257,125 @@ mod tests {
             Some(b"hello".to_vec())
         );
         assert!(fixture.storage.contents(&part_destination()).is_none());
+    }
+
+    #[tokio::test]
+    async fn retry_resets_progress_to_the_saved_segment_checkpoint() {
+        let (signal, mut first_chunk) = mpsc::unbounded_channel();
+        let gate = Arc::new(Semaphore::new(0));
+        let fixture = fixture(
+            MemoryHttp::new(vec![b"hello".to_vec()]).gated(signal, Arc::clone(&gate)),
+            1,
+        );
+        fixture
+            .service
+            .apply(&enqueue("https://example.test/first.bin"))
+            .await
+            .expect("first");
+        first_chunk.recv().await.expect("first chunk");
+        let mut hold = EnqueueDownload::new("https://example.test/second.bin");
+        hold.mode = EnqueueMode::Hold;
+        fixture.service.apply(&hold).await.expect("second");
+        let id = fixture
+            .service
+            .downloads()
+            .into_iter()
+            .find(|view| view.filename == "second.bin")
+            .expect("second view")
+            .id;
+        {
+            let mut queue = fixture.service.shared.queue.lock().expect("lock");
+            let download = queue.get_mut(id).expect("download");
+            download.state = DownloadState::Failed;
+            download.last_error = Some("errors.download.transfer".to_owned());
+            download
+                .progress
+                .record(5, Some(5), time::Duration::ZERO, 0)
+                .expect("progress");
+        }
+        fixture
+            .segments
+            .save(
+                id,
+                &[Segment {
+                    index: 0,
+                    range: ByteRange::new(0, 5),
+                    offset: 2,
+                    status: SegmentStatus::Running,
+                }],
+            )
+            .expect("save segments");
+
+        fixture
+            .service
+            .apply(&RetryDownload { id })
+            .await
+            .expect("retry");
+
+        let view = fixture.service.download(id).expect("download");
+        assert_eq!(view.state, DownloadState::Queued);
+        assert_eq!(view.downloaded, 2);
+        gate.add_permits(4);
+        fixture.service.wait_for_idle().await;
+    }
+
+    #[tokio::test]
+    async fn retry_uses_the_partial_length_without_segment_state() {
+        let (signal, mut first_chunk) = mpsc::unbounded_channel();
+        let gate = Arc::new(Semaphore::new(0));
+        let fixture = fixture(
+            MemoryHttp::new(vec![b"hello".to_vec()])
+                .ranges(true)
+                .gated(signal, Arc::clone(&gate)),
+            1,
+        );
+        fixture
+            .service
+            .apply(&enqueue("https://example.test/first.bin"))
+            .await
+            .expect("first");
+        first_chunk.recv().await.expect("first chunk");
+        let mut hold = EnqueueDownload::new("https://example.test/second.bin");
+        hold.mode = EnqueueMode::Hold;
+        fixture.service.apply(&hold).await.expect("second");
+        let id = fixture
+            .service
+            .downloads()
+            .into_iter()
+            .find(|view| view.filename == "second.bin")
+            .expect("second view")
+            .id;
+        {
+            let mut queue = fixture.service.shared.queue.lock().expect("lock");
+            let download = queue.get_mut(id).expect("download");
+            download.state = DownloadState::Failed;
+            download.supports_ranges = true;
+            download.last_error = Some("errors.download.transfer".to_owned());
+            download
+                .progress
+                .record(5, Some(5), time::Duration::ZERO, 0)
+                .expect("progress");
+        }
+        fixture
+            .storage
+            .write_at(
+                &PathBuf::from("downloads").join("second.bin.part"),
+                0,
+                b"he",
+            )
+            .expect("partial");
+
+        fixture
+            .service
+            .apply(&RetryDownload { id })
+            .await
+            .expect("retry");
+
+        let view = fixture.service.download(id).expect("download");
+        assert_eq!(view.state, DownloadState::Queued);
+        assert_eq!(view.downloaded, 2);
+        gate.add_permits(4);
+        fixture.service.wait_for_idle().await;
     }
 
     #[tokio::test]
