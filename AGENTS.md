@@ -42,12 +42,21 @@ cargo test
 5. **Respect feature boundaries.** A feature owns its model, commands, events and adapters. A feature may not import another feature's internals. `app` uses only `core`'s public API.
 6. **Every error is handled.** `unwrap`, `expect`, `panic!`, `todo!` and `unimplemented!` are forbidden outside tests. Return typed errors (one `thiserror` enum per module boundary) and let the UI render them.
 7. **No path literals.** All filesystem locations come from `AppPaths` in `core`. The config, download state, segment state and logs live under the platform's app-data directory (`%LOCALAPPDATA%\DAFA` on Windows, `$XDG_STATE_HOME/dafa` on Linux).
-8. **No user-visible string literals in widgets.** Every label, tooltip and error comes from the i18n catalog through `t("dotted.key")`. Keys are dotted and lowercase.
+8. **No user-visible string literals in widgets.** Every label, tooltip and error comes from the i18n catalog through `translate("dotted.key")`. Keys are dotted and lowercase.
 9. **Every command has an ID.** Each `Command` exposes a stable `id()` used for dispatch, logging and tests.
 10. **The UI never blocks.** Downloads, filesystem work, locale loading and webview work run in background tasks. The egui loop only polls results and repaints.
 11. **Windows and Linux are both supported.** Use platform-neutral APIs; hide OS differences behind an adapter. Test both targets.
 12. **Do not edit generated output, `target/`, or lockfile by hand.**
 13. **GUI testing belongs to the user.** Never test the GUI manually: do not launch the executable, click through the window, or take screenshots. The user performs all GUI verification; agents verify only through the automated checks above.
+
+## Design principles
+
+1. **KISS.** Prefer straightforward code over clever one-liners or deep nesting. Use early returns and guard clauses to keep control flow flat.
+2. **YAGNI.** Do not build speculative abstractions or features until there is a real requirement.
+3. **DRY, with judgment.** Extract genuinely shared logic, but do not force a premature abstraction on code that only looks similar today.
+4. **Clarity and correctness first.** Performance is less important; cleverness is to be avoided.
+5. **Comment the why, not the what.** Explain trade-offs, invariants and edge cases. Keep the comment close enough to the code to stay true.
+6. **Separate the layers.** Interface, business logic and data access stay apart.
 
 ## Core isolation rules
 

@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use time::OffsetDateTime;
@@ -225,7 +225,15 @@ impl TransferEngine {
                         error = %format_error_chain(&error),
                         "retrying transfer after a retryable failure"
                     );
-                    tokio::time::sleep(delay).await;
+                    if crate::features::downloads::transfer::cancellable(
+                        tokio::time::sleep(delay),
+                        cancel.as_ref(),
+                    )
+                    .await
+                    .is_err()
+                    {
+                        return Err(TransferError::Cancelled);
+                    }
                     attempt += 1;
                 }
             }
@@ -282,36 +290,14 @@ impl TransferEngine {
         let started_at = self.clock.now();
         let downloaded = Arc::new(AtomicU64::new(request.resume_from));
         let session_downloaded = Arc::new(AtomicU64::new(0));
-        let meter = Arc::new(Mutex::new(SpeedMeter::new(DEFAULT_SPEED_WINDOW)));
-        let coalescer = Arc::new(Mutex::new(crate::dispatch::ProgressCoalescer::new(
-            self.progress_interval,
-        )));
         let mut ticker = tokio::time::interval(tick_period(self.progress_interval));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         ticker.tick().await;
         let chunk_downloaded = Arc::clone(&downloaded);
         let chunk_session = Arc::clone(&session_downloaded);
-        let chunk_meter = Arc::clone(&meter);
-        let chunk_coalescer = Arc::clone(&coalescer);
         let mut on_chunk = move |length| {
-            let current = chunk_downloaded
-                .load(Ordering::Relaxed)
-                .saturating_add(length);
-            chunk_downloaded.store(current, Ordering::Relaxed);
-            let session = chunk_session.load(Ordering::Relaxed).saturating_add(length);
-            chunk_session.store(session, Ordering::Relaxed);
-            let now = self.clock.now();
-            let speed = chunk_meter
-                .lock()
-                .map(|mut meter| meter.record(now, session))
-                .unwrap_or(0);
-            let emit = chunk_coalescer
-                .lock()
-                .map(|mut coalescer| coalescer.push(now, ()).is_some())
-                .unwrap_or(false);
-            if emit {
-                self.publish_progress(request, current, started_at, speed, listener);
-            }
+            chunk_downloaded.fetch_add(length, Ordering::Relaxed);
+            chunk_session.fetch_add(length, Ordering::Relaxed);
         };
         let run = single_stream::run(
             self.http.as_ref(),
@@ -322,21 +308,16 @@ impl TransferEngine {
             &mut on_chunk,
         );
         tokio::pin!(run);
+        let mut meter = SpeedMeter::new(DEFAULT_SPEED_WINDOW);
+        let mut coalescer = crate::dispatch::ProgressCoalescer::new(self.progress_interval);
         let outcome = loop {
             tokio::select! {
                 result = &mut run => break result?,
                 _ = ticker.tick() => {
                     let now = self.clock.now();
                     let session = session_downloaded.load(Ordering::Relaxed);
-                    let speed = meter
-                        .lock()
-                        .map(|mut meter| meter.record(now, session))
-                        .unwrap_or(0);
-                    let emit = coalescer
-                        .lock()
-                        .map(|mut coalescer| coalescer.push(now, ()).is_some())
-                        .unwrap_or(false);
-                    if emit {
+                    let speed = meter.record(now, session);
+                    if coalescer.push(now, ()).is_some() {
                         let current = downloaded.load(Ordering::Relaxed);
                         self.publish_progress(request, current, started_at, speed, listener);
                     }
@@ -344,10 +325,7 @@ impl TransferEngine {
             }
         };
         let session = session_downloaded.load(Ordering::Relaxed);
-        let speed = meter
-            .lock()
-            .map(|mut meter| meter.record(self.clock.now(), session))
-            .unwrap_or(0);
+        let speed = meter.record(self.clock.now(), session);
         self.publish_progress(request, outcome, started_at, speed, listener);
         Ok(TransferOutcome {
             downloaded: outcome,

@@ -54,7 +54,10 @@ impl DafaApp {
             ] {
                 let selected = self.view_model.screen() == screen;
                 let clicked = ui
-                    .selectable_label(selected, RichText::new(self.view_model.t(key)).strong())
+                    .selectable_label(
+                        selected,
+                        RichText::new(self.view_model.translate(key)).strong(),
+                    )
                     .clicked();
                 if screen == Screen::Browser && self.view_model.webview_loading() {
                     ui.spinner();
@@ -69,7 +72,7 @@ impl DafaApp {
                         ToastKind::Success => theme.palette.success,
                         ToastKind::Error => theme.palette.danger,
                     };
-                    let message = self.view_model.t(&toast.key);
+                    let message = self.view_model.translate(&toast.key);
                     ui.label(RichText::new(message).color(color).strong());
                 }
             });
@@ -118,26 +121,26 @@ impl eframe::App for DafaApp {
         let theme = theme::apply(ui.ctx(), self.view_model.current_config().theme);
 
         let labels = DownloadLabels {
-            title: self.view_model.t("download.dialog.title"),
-            url: self.view_model.t("download.dialog.url"),
-            file_name: self.view_model.t("download.dialog.file_name"),
-            extension: self.view_model.t("download.dialog.extension"),
-            size: self.view_model.t("download.dialog.size"),
-            location: self.view_model.t("download.dialog.location"),
-            copy: self.view_model.t("download.dialog.copy"),
-            change_folder: self.view_model.t("download.dialog.change_folder"),
-            add: self.view_model.t("download.dialog.add"),
-            start: self.view_model.t("download.dialog.start"),
-            loading: self.view_model.t("download.dialog.loading"),
-            size_unknown: self.view_model.t("download.dialog.size_unknown"),
-            cancel: self.view_model.t("dialog.cancel"),
+            title: self.view_model.translate("download.dialog.title"),
+            url: self.view_model.translate("download.dialog.url"),
+            file_name: self.view_model.translate("download.dialog.file_name"),
+            extension: self.view_model.translate("download.dialog.extension"),
+            size: self.view_model.translate("download.dialog.size"),
+            location: self.view_model.translate("download.dialog.location"),
+            copy: self.view_model.translate("download.dialog.copy"),
+            change_folder: self.view_model.translate("download.dialog.change_folder"),
+            add: self.view_model.translate("download.dialog.add"),
+            start: self.view_model.translate("download.dialog.start"),
+            loading: self.view_model.translate("download.dialog.loading"),
+            size_unknown: self.view_model.translate("download.dialog.size_unknown"),
+            cancel: self.view_model.translate("dialog.cancel"),
         };
         let manual_labels = ManualUrlLabels {
-            title: self.view_model.t("download.url_dialog.title"),
-            url: self.view_model.t("download.url_dialog.url"),
-            placeholder: self.view_model.t("download.url_dialog.placeholder"),
-            ok: self.view_model.t("download.url_dialog.ok"),
-            cancel: self.view_model.t("dialog.cancel"),
+            title: self.view_model.translate("download.url_dialog.title"),
+            url: self.view_model.translate("download.url_dialog.url"),
+            placeholder: self.view_model.translate("download.url_dialog.placeholder"),
+            ok: self.view_model.translate("download.url_dialog.ok"),
+            cancel: self.view_model.translate("dialog.cancel"),
         };
 
         self.navigation(ui, &theme);

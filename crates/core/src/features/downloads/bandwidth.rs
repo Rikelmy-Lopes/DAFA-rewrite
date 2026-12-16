@@ -176,6 +176,12 @@ impl BandwidthGovernor {
         self.notify_changed();
     }
 
+    /// Returns whether a download currently has a private bucket.
+    #[cfg(test)]
+    pub(crate) fn has_override(&self, id: DownloadId) -> bool {
+        self.state().overrides.contains_key(&id)
+    }
+
     /// Replaces a running download's optional private limit.
     pub fn set_download_limit(&self, id: DownloadId, limit: Option<u64>) {
         {
@@ -201,24 +207,21 @@ impl BandwidthGovernor {
     pub async fn acquire(&self, id: DownloadId, bytes: u64) {
         let mut remaining = bytes;
         while remaining > 0 {
-            if self.is_unlimited(id) {
+            let Some(quantum) = self.quantum(id) else {
                 return;
-            }
-            let quantum = self.quantum(id).min(remaining).max(1);
+            };
+            let quantum = quantum.min(remaining).max(1);
             self.acquire_quantum(id, quantum).await;
             remaining -= quantum;
         }
     }
 
-    fn is_unlimited(&self, id: DownloadId) -> bool {
-        self.state().bucket_mut(id).rate().is_none()
-    }
-
-    fn quantum(&self, id: DownloadId) -> u64 {
-        self.state()
-            .bucket_mut(id)
-            .capacity()
-            .clamp(1, PACING_QUANTUM)
+    /// Reads the pacing step under one lock; `None` means unlimited.
+    fn quantum(&self, id: DownloadId) -> Option<u64> {
+        let mut state = self.state();
+        let bucket = state.bucket_mut(id);
+        bucket.rate()?;
+        Some(bucket.capacity().clamp(1, PACING_QUANTUM))
     }
 
     async fn acquire_quantum(&self, id: DownloadId, bytes: u64) {

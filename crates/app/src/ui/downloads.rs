@@ -32,7 +32,7 @@ fn show_toolbar(ui: &mut egui::Ui, view_model: &mut ViewModel) {
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
-                .add(primary_button(view_model.t("downloads.add")))
+                .add(primary_button(view_model.translate("downloads.add")))
                 .clicked()
             {
                 view_model.open_manual_url_dialog();
@@ -45,11 +45,13 @@ fn show_toolbar(ui: &mut egui::Ui, view_model: &mut ViewModel) {
 fn show_empty(ui: &mut egui::Ui, view_model: &ViewModel, theme: &Theme) {
     ui.add_space(theme.spacing.xl);
     ui.label(
-        RichText::new(view_model.t("downloads.empty.title"))
+        RichText::new(view_model.translate("downloads.empty.title"))
             .size(theme.typography.heading)
             .strong(),
     );
-    ui.label(RichText::new(view_model.t("downloads.empty.body")).color(theme.palette.muted));
+    ui.label(
+        RichText::new(view_model.translate("downloads.empty.body")).color(theme.palette.muted),
+    );
 }
 
 fn show_row(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme, download: &DownloadView) {
@@ -75,8 +77,11 @@ fn show_row(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme, downlo
             if let Some(error) = &download.last_error {
                 ui.add(
                     egui::Label::new(
-                        RichText::new(format!("{}: {error}", view_model.t("downloads.error")))
-                            .color(theme.palette.danger),
+                        RichText::new(format!(
+                            "{}: {error}",
+                            view_model.translate("downloads.error")
+                        ))
+                        .color(theme.palette.danger),
                     )
                     .truncate(),
                 )
@@ -176,8 +181,8 @@ fn show_menu_popup(
         .show(|ui| {
             ui.vertical_centered(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(0.0, spacing);
-                for (icon, tooltip_key, action) in &items {
-                    menu_icon_action(ui, view_model, theme, *icon, tooltip_key, *action);
+                for (icon, tooltip_key, action, enabled) in &items {
+                    menu_icon_action(ui, view_model, theme, *icon, tooltip_key, *action, *enabled);
                 }
             });
         });
@@ -196,23 +201,26 @@ fn show_menu_popup(
 fn menu_items(
     state: DownloadState,
     id: DownloadId,
-) -> Vec<(RowIcon, &'static str, DownloadAction)> {
+) -> Vec<(RowIcon, &'static str, DownloadAction, bool)> {
     match state {
         DownloadState::Added => vec![
             (
                 RowIcon::Play,
                 "downloads.menu.start",
                 DownloadAction::Resume(id),
+                true,
             ),
             (
                 RowIcon::Cancel,
                 "downloads.menu.cancel",
                 DownloadAction::Cancel(id),
+                true,
             ),
             (
                 RowIcon::Remove,
                 "downloads.menu.remove",
                 DownloadAction::Remove(id),
+                true,
             ),
         ],
         DownloadState::Queued => vec![
@@ -220,16 +228,19 @@ fn menu_items(
                 RowIcon::Pause,
                 "downloads.menu.pause_queue",
                 DownloadAction::Pause(id),
+                true,
             ),
             (
                 RowIcon::Cancel,
                 "downloads.menu.cancel",
                 DownloadAction::Cancel(id),
+                true,
             ),
             (
                 RowIcon::Remove,
                 "downloads.menu.remove",
                 DownloadAction::Remove(id),
+                true,
             ),
         ],
         DownloadState::Running => vec![
@@ -237,16 +248,45 @@ fn menu_items(
                 RowIcon::Pause,
                 "downloads.menu.pause",
                 DownloadAction::Pause(id),
+                true,
             ),
             (
                 RowIcon::Cancel,
                 "downloads.menu.cancel",
                 DownloadAction::Cancel(id),
+                true,
             ),
             (
                 RowIcon::Remove,
                 "downloads.menu.remove",
                 DownloadAction::Remove(id),
+                true,
+            ),
+        ],
+        DownloadState::Pausing => vec![
+            (
+                RowIcon::Pause,
+                "downloads.menu.pause",
+                DownloadAction::Pause(id),
+                false,
+            ),
+            (
+                RowIcon::Play,
+                "downloads.menu.resume",
+                DownloadAction::Resume(id),
+                false,
+            ),
+            (
+                RowIcon::Cancel,
+                "downloads.menu.cancel",
+                DownloadAction::Cancel(id),
+                false,
+            ),
+            (
+                RowIcon::Remove,
+                "downloads.menu.remove",
+                DownloadAction::Remove(id),
+                false,
             ),
         ],
         DownloadState::Paused => vec![
@@ -254,16 +294,19 @@ fn menu_items(
                 RowIcon::Play,
                 "downloads.menu.resume",
                 DownloadAction::Resume(id),
+                true,
             ),
             (
                 RowIcon::Cancel,
                 "downloads.menu.cancel",
                 DownloadAction::Cancel(id),
+                true,
             ),
             (
                 RowIcon::Remove,
                 "downloads.menu.remove",
                 DownloadAction::Remove(id),
+                true,
             ),
         ],
         DownloadState::Failed => vec![
@@ -271,38 +314,45 @@ fn menu_items(
                 RowIcon::Play,
                 "downloads.menu.retry",
                 DownloadAction::Retry(id),
+                true,
             ),
             (
                 RowIcon::Cancel,
                 "downloads.menu.cancel",
                 DownloadAction::Cancel(id),
+                true,
             ),
             (
                 RowIcon::Remove,
                 "downloads.menu.remove",
                 DownloadAction::Remove(id),
+                true,
             ),
         ],
         DownloadState::Cancelled => vec![(
             RowIcon::Remove,
             "downloads.menu.remove",
             DownloadAction::Remove(id),
+            true,
         )],
         DownloadState::Completed => vec![
             (
                 RowIcon::Play,
                 "downloads.menu.open",
                 DownloadAction::OpenFile(id),
+                true,
             ),
             (
                 RowIcon::Pause,
                 "downloads.menu.reveal",
                 DownloadAction::OpenFolder(id),
+                true,
             ),
             (
                 RowIcon::Remove,
                 "downloads.menu.remove",
                 DownloadAction::Remove(id),
+                true,
             ),
         ],
     }
@@ -316,8 +366,11 @@ fn menu_icon_action(
     icon: RowIcon,
     tooltip_key: &'static str,
     action: DownloadAction,
+    enabled: bool,
 ) {
-    if icon_button(ui, icon, &view_model.t(tooltip_key), theme).clicked() {
+    if enabled
+        && icon_button(ui, icon, &view_model.translate(tooltip_key), theme, enabled).clicked()
+    {
         view_model.request_action(action);
         view_model.close_download_menu();
     }
@@ -342,7 +395,7 @@ fn show_progress(ui: &mut egui::Ui, view_model: &ViewModel, download: &DownloadV
     let progress_text = progress_label(
         download.downloaded,
         download.total,
-        &view_model.t("downloads.progress.unknown"),
+        &view_model.translate("downloads.progress.unknown"),
     );
     ui.add(
         egui::ProgressBar::new(fraction(download.downloaded, download.total))
@@ -355,7 +408,7 @@ fn show_state(ui: &mut egui::Ui, view_model: &ViewModel, theme: &Theme, download
     column(ui, theme.metrics.columns.state, |ui| {
         ui.add(
             egui::Label::new(
-                RichText::new(view_model.t(download.state.label_key()))
+                RichText::new(view_model.translate(download.state.label_key()))
                     .color(state_color(download.state, theme))
                     .strong(),
             )
@@ -372,8 +425,12 @@ fn show_elapsed(ui: &mut egui::Ui, view_model: &ViewModel, theme: &Theme, downlo
         let elapsed = format_elapsed(download.elapsed);
         ui.add(
             egui::Label::new(
-                RichText::new(format!("{} {}", view_model.t("downloads.elapsed"), elapsed))
-                    .color(theme.palette.muted),
+                RichText::new(format!(
+                    "{} {}",
+                    view_model.translate("downloads.elapsed"),
+                    elapsed
+                ))
+                .color(theme.palette.muted),
             )
             .truncate(),
         );
@@ -395,10 +452,10 @@ fn show_confirmation(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Them
     let Some((title_key, body_key, confirm_key)) = action.confirmation() else {
         return;
     };
-    let title = view_model.t(title_key);
-    let body = view_model.t(body_key);
-    let confirm = view_model.t(confirm_key);
-    let cancel = view_model.t("dialog.cancel");
+    let title = view_model.translate(title_key);
+    let body = view_model.translate(body_key);
+    let confirm = view_model.translate(confirm_key);
+    let cancel = view_model.translate("dialog.cancel");
     let mut open = true;
 
     egui::Window::new(title)
@@ -446,11 +503,11 @@ mod tests {
         let items = menu_items(DownloadState::Added, id);
 
         assert!(items.iter().any(
-            |(_, _, action)| matches!(action, DownloadAction::Resume(resume) if *resume == id)
+            |(_, _, action, _)| matches!(action, DownloadAction::Resume(resume) if *resume == id)
         ));
         assert!(!items
             .iter()
-            .any(|(_, _, action)| matches!(action, DownloadAction::Pause(_))));
+            .any(|(_, _, action, _)| matches!(action, DownloadAction::Pause(_))));
     }
 
     #[test]
@@ -458,9 +515,25 @@ mod tests {
         let id = DownloadId::from_uuid(uuid::Uuid::from_u128(1));
         let items = menu_items(DownloadState::Queued, id);
 
-        assert!(items
-            .iter()
-            .any(|(_, _, action)| matches!(action, DownloadAction::Pause(pause) if *pause == id)));
+        assert!(items.iter().any(
+            |(_, _, action, _)| matches!(action, DownloadAction::Pause(pause) if *pause == id)
+        ));
+    }
+
+    #[test]
+    fn pausing_row_disables_actions() {
+        let id = DownloadId::from_uuid(uuid::Uuid::from_u128(5));
+        let items = menu_items(DownloadState::Pausing, id);
+
+        assert!(items.iter().all(|(_, _, _, enabled)| !*enabled));
+        for expected in [
+            DownloadAction::Pause(id),
+            DownloadAction::Resume(id),
+            DownloadAction::Cancel(id),
+            DownloadAction::Remove(id),
+        ] {
+            assert!(items.iter().any(|(_, _, action, _)| *action == expected));
+        }
     }
 
     #[test]
@@ -468,9 +541,9 @@ mod tests {
         let id = DownloadId::from_uuid(uuid::Uuid::from_u128(2));
         let items = menu_items(DownloadState::Failed, id);
 
-        assert!(items
-            .iter()
-            .any(|(_, _, action)| matches!(action, DownloadAction::Retry(retry) if *retry == id)));
+        assert!(items.iter().any(
+            |(_, _, action, _)| matches!(action, DownloadAction::Retry(retry) if *retry == id)
+        ));
     }
 
     #[test]
@@ -478,8 +551,8 @@ mod tests {
         let id = DownloadId::from_uuid(uuid::Uuid::from_u128(3));
         let items = menu_items(DownloadState::Completed, id);
 
-        assert!(items
-            .iter()
-            .any(|(_, _, action)| matches!(action, DownloadAction::OpenFile(open) if *open == id)));
+        assert!(items.iter().any(
+            |(_, _, action, _)| matches!(action, DownloadAction::OpenFile(open) if *open == id)
+        ));
     }
 }

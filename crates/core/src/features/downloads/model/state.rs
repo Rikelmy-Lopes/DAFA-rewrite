@@ -13,6 +13,8 @@ pub enum DownloadState {
     Queued,
     /// Transferring.
     Running,
+    /// Waiting for the active transfer to stop before becoming paused.
+    Pausing,
     /// Stopped at a checkpoint, resumable.
     Paused,
     /// Finished successfully.
@@ -41,6 +43,7 @@ impl DownloadState {
             Self::Added => "downloads.state.added",
             Self::Queued => "downloads.state.queued",
             Self::Running => "downloads.state.running",
+            Self::Pausing => "downloads.state.pausing",
             Self::Paused => "downloads.state.paused",
             Self::Completed => "downloads.state.completed",
             Self::Failed => "downloads.state.failed",
@@ -56,8 +59,9 @@ impl DownloadState {
             Self::Queued => matches!(next, Self::Running | Self::Paused | Self::Cancelled),
             Self::Running => matches!(
                 next,
-                Self::Completed | Self::Paused | Self::Failed | Self::Cancelled
+                Self::Pausing | Self::Completed | Self::Failed | Self::Cancelled
             ),
+            Self::Pausing => matches!(next, Self::Completed | Self::Paused),
             Self::Paused => matches!(next, Self::Queued | Self::Failed | Self::Cancelled),
             Self::Failed => matches!(next, Self::Queued | Self::Cancelled),
             Self::Completed | Self::Cancelled => false,
@@ -88,7 +92,7 @@ impl DownloadState {
     pub const fn restored(&self) -> Option<Self> {
         match self {
             Self::Added => None,
-            Self::Queued | Self::Running | Self::Paused => Some(Self::Paused),
+            Self::Queued | Self::Running | Self::Pausing | Self::Paused => Some(Self::Paused),
             Self::Completed => Some(Self::Completed),
             Self::Failed => Some(Self::Failed),
             Self::Cancelled => Some(Self::Cancelled),
@@ -106,10 +110,11 @@ impl DownloadState {
 mod tests {
     use super::*;
 
-    const ALL: [DownloadState; 7] = [
+    const ALL: [DownloadState; 8] = [
         DownloadState::Added,
         DownloadState::Queued,
         DownloadState::Running,
+        DownloadState::Pausing,
         DownloadState::Paused,
         DownloadState::Completed,
         DownloadState::Failed,
@@ -151,13 +156,25 @@ mod tests {
     }
 
     #[test]
-    fn queued_running_and_paused_restore_as_paused() {
+    fn queued_running_pausing_and_paused_restore_as_paused() {
         for state in [
             DownloadState::Queued,
             DownloadState::Running,
+            DownloadState::Pausing,
             DownloadState::Paused,
         ] {
             assert_eq!(state.restored(), Some(DownloadState::Paused));
+        }
+    }
+
+    #[test]
+    fn pausing_only_finishes_as_paused_or_completed() {
+        for next in ALL {
+            assert_eq!(
+                DownloadState::Pausing.can_transition_to(next),
+                matches!(next, DownloadState::Paused | DownloadState::Completed),
+                "unexpected transition from Pausing to {next:?}"
+            );
         }
     }
 

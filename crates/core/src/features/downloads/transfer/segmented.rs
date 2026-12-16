@@ -10,7 +10,7 @@ use tokio::task::JoinSet;
 use url::Url;
 
 use crate::features::downloads::model::segment::{Segment, SegmentStatus};
-use crate::features::downloads::transfer::{Pacing, SegmentCheckpoint, TransferError};
+use crate::features::downloads::transfer::{cancellable, Pacing, SegmentCheckpoint, TransferError};
 use crate::ids::DownloadId;
 use crate::ports::fs::StoragePort;
 use crate::ports::net::{ByteRange, HttpError, HttpPort};
@@ -213,7 +213,8 @@ async fn download_segment(
             return Ok(segment);
         }
         let range = ByteRange::new(segment.file_offset(), segment.range.end);
-        let mut response = endpoint.http.get(endpoint.url, Some(range)).await?;
+        let mut response =
+            cancellable(endpoint.http.get(endpoint.url, Some(range)), cancel).await??;
         match response.status {
             206 => {}
             416 => {
@@ -233,7 +234,7 @@ async fn download_segment(
             status => return Err(TransferError::Http(HttpError::Status(status))),
         }
         let before = segment.offset;
-        while let Some(chunk) = response.body.next_chunk().await? {
+        while let Some(chunk) = cancellable(response.body.next_chunk(), cancel).await?? {
             if cancel.load(Ordering::Relaxed) {
                 return Err(TransferError::Cancelled);
             }
@@ -242,7 +243,7 @@ async fn download_segment(
             }
             let length = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
             if let Some(pacing) = pacing {
-                pacing.pace(endpoint.id, length).await;
+                cancellable(pacing.pace(endpoint.id, length), cancel).await?;
             }
             endpoint
                 .storage

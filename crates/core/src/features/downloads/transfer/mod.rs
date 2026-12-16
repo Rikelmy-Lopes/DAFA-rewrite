@@ -4,7 +4,10 @@ pub mod engine;
 pub mod segmented;
 pub mod single_stream;
 
+use std::future::Future;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use thiserror::Error;
 
@@ -81,6 +84,28 @@ pub enum TransferError {
     Cancelled,
 }
 
+/// Polls cancellation while awaiting transfer work, dropping the work on cancel.
+pub(crate) async fn cancellable<T>(
+    future: impl Future<Output = T>,
+    cancel: &AtomicBool,
+) -> Result<T, TransferError> {
+    const POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err(TransferError::Cancelled);
+    }
+    let mut future = std::pin::pin!(future);
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(TransferError::Cancelled);
+        }
+        tokio::select! {
+            output = &mut future => return Ok(output),
+            () = tokio::time::sleep(POLL_INTERVAL) => {}
+        }
+    }
+}
+
 impl TransferError {
     /// Returns whether another attempt can succeed.
     #[must_use]
@@ -115,5 +140,26 @@ mod tests {
         assert!(!TransferError::Http(HttpError::Body("bad range".to_owned())).retryable());
         assert!(!TransferError::Storage(StorageError::Io("disk full".to_owned())).retryable());
         assert!(!TransferError::Cancelled.retryable());
+    }
+
+    #[tokio::test]
+    async fn cancellation_interrupts_a_pending_future() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let setter = Arc::clone(&cancel);
+        let task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            setter.store(true, Ordering::Relaxed);
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            cancellable(std::future::pending::<()>(), cancel.as_ref()),
+        )
+        .await;
+        task.await.expect("setter");
+
+        assert!(matches!(result, Ok(Err(TransferError::Cancelled))));
     }
 }

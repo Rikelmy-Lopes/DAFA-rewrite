@@ -11,12 +11,12 @@ use crate::viewmodel::ViewModel;
 
 /// Renders the browser controls and returns the rectangle reserved for the webview.
 pub fn show(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) -> Option<egui::Rect> {
-    let back = view_model.t("browser.back");
-    let forward = view_model.t("browser.forward");
-    let reload = view_model.t("browser.reload");
-    let capture = view_model.t("browser.capture");
-    let history = view_model.t("browser.history");
-    let placeholder = view_model.t("browser.url.placeholder");
+    let back = view_model.translate("browser.back");
+    let forward = view_model.translate("browser.forward");
+    let reload = view_model.translate("browser.reload");
+    let capture = view_model.translate("browser.capture");
+    let history = view_model.translate("browser.history");
+    let placeholder = view_model.translate("browser.url.placeholder");
 
     ui.horizontal(|ui| {
         if toolbar_button(ui, ToolbarIcon::Back, &back, theme).clicked() {
@@ -55,12 +55,16 @@ pub fn show(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) -> Opt
     ui.add_space(theme.spacing.sm);
 
     if !view_model.webview_enabled() {
-        empty_panel(ui, &view_model.t("browser.webview_disabled"), theme);
+        empty_panel(ui, &view_model.translate("browser.webview_disabled"), theme);
         return None;
     }
 
     if view_model.webview_failed() {
-        empty_panel(ui, &view_model.t("browser.webview_unavailable"), theme);
+        empty_panel(
+            ui,
+            &view_model.translate("browser.webview_unavailable"),
+            theme,
+        );
         return None;
     }
 
@@ -80,7 +84,7 @@ pub fn show(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) -> Opt
 
 fn history_column(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) {
     let entries = view_model.history_entries().to_vec();
-    let empty = view_model.t("browser.history.empty");
+    let empty = view_model.translate("browser.history.empty");
     let offset = UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC);
     egui::Frame::new()
         .fill(theme.palette.surface)

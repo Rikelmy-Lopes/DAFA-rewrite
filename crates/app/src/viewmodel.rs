@@ -426,8 +426,8 @@ impl ViewModel {
 
     /// Translates a catalog key for the active locale.
     #[must_use]
-    pub fn t(&self, key: &str) -> String {
-        match self.catalog.t(key) {
+    pub fn translate(&self, key: &str) -> String {
+        match self.catalog.translate(key) {
             Ok(text) => text.to_owned(),
             Err(error) => {
                 tracing::warn!(%error, key, "catalog key is missing");
@@ -883,10 +883,12 @@ impl ViewModel {
 
     fn poll_progress(&mut self) {
         let running = self.screen == Screen::Downloads
-            && self
-                .downloads
-                .iter()
-                .any(|download| download.state == DownloadState::Running);
+            && self.downloads.iter().any(|download| {
+                matches!(
+                    download.state,
+                    DownloadState::Running | DownloadState::Pausing
+                )
+            });
         if self.progress_poll.should_refresh(running, Instant::now()) {
             self.refresh_downloads();
         }
@@ -960,13 +962,9 @@ impl ViewModel {
             if unchanged {
                 continue;
             }
-            let token = self.next_preview_token();
             if let Some(pending) = self.pending.front_mut() {
                 pending.directory = directory;
-                pending.resolving = true;
-                pending.token = token;
             }
-            self.request_preview(token);
         }
     }
 

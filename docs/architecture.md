@@ -71,17 +71,22 @@ Command execution runs on a tokio task. The dispatcher validates the command, ca
 | Concept | Responsibility |
 |---------|----------------|
 | `Download` | Unique ID, source URL, destination, resolved filename, optional per-download bandwidth limit, state, progress, active elapsed time, current speed and last error |
-| `DownloadState` | `Added`, `Queued`, `Running`, `Paused`, `Completed`, `Failed`, `Cancelled` |
+| `DownloadState` | `Added`, `Queued`, `Running`, `Pausing`, `Paused`, `Completed`, `Failed`, `Cancelled` |
 | `Segment` | Index, byte range and progress for a segmented transfer, used only when the server supports ranges and reports the total file size |
 | `Queue` | Ordering, concurrency limits and membership operations |
 
 The queue owns ordering and concurrency. A download owns its state and progress. Adding a download keeps it in `Added` until the user starts it. Starting a new download moves it to `Queued`; acquiring a slot moves it to `Running`. Resuming a `Paused` download also moves it to `Queued`; the scheduler starts it when a slot is free or opens. `Queued` means it waits for a concurrency slot. A link captured from the webview becomes a download request; it is not a separate long-lived feature entity.
 
+Pausing a `Queued` download moves it directly to `Paused`. Pausing a `Running` download moves it to `Pausing` and requests cooperative cancellation; it becomes `Paused` when the active transfer stops. A transfer that completes while `Pausing` becomes `Completed`. Resume, cancel and remove are rejected while `Pausing`; they become available again once the download is `Paused`. Each transfer run has a unique identity. Progress, final results and cleanup from a previous run are ignored, so a stale task cannot change the current state, cancel token or bandwidth registration.
+
 ```text
 Added -> Queued -> Running -> Completed
 Added -> Cancelled
 Added -> Queued (user start)
-Queued/Running -> Paused
+Queued -> Paused (user pause)
+Running -> Pausing (user pause)
+Pausing -> Paused (active transfer stopped) or Completed
+Pausing -> Paused (transfer error)
 Paused -> Queued (resume)
 Queued -> Running (slot available)
 Running/Paused -> Failed
@@ -89,7 +94,7 @@ Failed -> Queued (user retry) or Cancelled
 Added/Queued/Running/Paused/Failed -> Cancelled
 ```
 
-`Added` is not persisted. After a process restart, `Queued` and `Running` become `Paused`; terminal states stay terminal. The scheduler is not persisted and does not start downloads on startup.
+`Added` is not persisted. After a process restart, `Queued`, `Running` and `Pausing` become `Paused`; terminal states stay terminal. The scheduler is not persisted and does not start downloads on startup.
 
 `Completed` and `Cancelled` are terminal. Remove is a queue operation, not a state. Cancel keeps the partial `.part` and segment state for resume. Remove deletes the `.part` and segment state; removing a completed download deletes the final file. Progress is monotonic within a run and bounded by the total size.
 
@@ -201,7 +206,7 @@ Downloads survive restarts through JSON state files, written atomically (tempora
 
 - `Added` is not persisted; a saved entry is `Queued` or later.
 - `Queued` restores as `Paused`; the scheduler does not start it.
-- `Running` restores as `Paused`; it resumes from its saved offset after the user resumes it.
+- `Running` and `Pausing` restore as `Paused`; they resume from the saved offset after the user resumes them.
 - `Paused` restores as `Paused`; it resumes from its saved offset after the user resumes it.
 - `Completed` stays completed.
 - `Failed` stays failed for a user retry.
@@ -242,7 +247,7 @@ There is no global mutable state. The composition root owns the object graph and
 
 ## Queue scheduler
 
-A scheduler owns queue order and the running-download limit. It exists only while the process runs; it is not persisted. When a slot opens because a download completed, was cancelled, failed, was removed or paused, the scheduler starts the next download in queue order. It does not start downloads after a restart. Queue order is oldest add time first. The scheduler respects `max_concurrent_downloads`, the global bandwidth budget, per-download `segment_count` and each download's optional per-download bandwidth limit. `max_concurrent_downloads` counts only `Running` downloads; `Paused` and `Queued` consume no slot, and segments consume none. Resuming a `Paused` download moves it to `Queued`; the scheduler starts it when a slot is free or opens.
+A scheduler owns queue order and the running-download limit. It exists only while the process runs; it is not persisted. When a slot opens because a download completed, was cancelled, failed, was removed or reached `Paused` from `Pausing`, the scheduler starts the next download in queue order. It does not start downloads after a restart. Queue order is oldest add time first. The scheduler respects `max_concurrent_downloads`, the global bandwidth budget, per-download `segment_count` and each download's optional per-download bandwidth limit. `max_concurrent_downloads` counts `Running` and `Pausing` downloads; a `Pausing` download holds its slot until its active transfer stops. `Paused` and `Queued` consume no slot, and segments consume none. Resuming a `Paused` download moves it to `Queued`; the scheduler starts it when a slot is free or opens.
 
 ## Async runtime
 

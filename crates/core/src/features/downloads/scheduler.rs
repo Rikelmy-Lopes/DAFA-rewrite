@@ -35,7 +35,8 @@ impl Scheduler {
     /// after a resume moves them to `Queued`.
     #[must_use]
     pub fn next_to_start<'a>(&self, queue: &'a Queue) -> Option<&'a Download> {
-        let running = queue.count_in_state(DownloadState::Running);
+        let running = queue.count_in_state(DownloadState::Running)
+            + queue.count_in_state(DownloadState::Pausing);
         if running >= self.max_concurrent as usize {
             return None;
         }
@@ -158,6 +159,16 @@ mod tests {
         queue.add(download(2, DownloadState::Queued, 20));
 
         assert_eq!(scheduler.admission(&queue), Some(queue.ordered()[1].id));
+    }
+
+    #[test]
+    fn pausing_downloads_consume_slots() {
+        let scheduler = Scheduler::new(1);
+        let mut queue = Queue::new();
+        queue.add(download(1, DownloadState::Pausing, 10));
+        queue.add(download(2, DownloadState::Queued, 20));
+
+        assert_eq!(scheduler.admission(&queue), None);
     }
 
     #[test]

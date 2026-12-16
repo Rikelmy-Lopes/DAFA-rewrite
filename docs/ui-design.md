@@ -13,7 +13,7 @@ Interface principles for the egui front end. Every screen in the app crate follo
 
 The UI has exactly three tabs: Downloads, Browser and Settings. The tab bar is persistent and one tab is active at a time. The active tab shows its screen and no other screen's content.
 
-- **Downloads** — the queue, each download's state and the actions available on it: pause, resume, retry, cancel and remove. Cancel keeps the partial `.part` and segment state for resume; remove deletes them. Remove is destructive and requires confirmation.
+- **Downloads** — the queue, each download's state and the actions available on it: pause, resume, retry, cancel and remove. Cancel keeps the partial `.part` and segment state for resume; remove deletes them. Remove is destructive and requires confirmation. A `Pausing` download disables its pause, resume, cancel and remove actions until it becomes `Paused` or `Completed`.
 - **Browser** — navigation controls, URL input and link capture for the download queue.
 - **Settings** — user preferences, with save as the only primary action.
 
@@ -24,7 +24,7 @@ Each screen owns one purpose. Tabs are top-level navigation; no screen embeds an
 Every download in the Downloads screen shows a progress bar with a percentage.
 
 - The percentage is completed bytes divided by total size, shown as a whole number beside the bar. A completed download shows `100%`; its total size is the destination file size on disk.
-- A newly queued download shows `0%` until it starts. A resumed download keeps its last progress and percentage while queued. An added download shows `0%` and stays in the `Added` state until started. Paused, failed and cancelled downloads keep their last progress and percentage. Remove deletes the download and its partial data. Remove is an action, not a displayed state.
+- A newly queued download shows `0%` until it starts. A resumed download keeps its last progress and percentage while queued. An added download shows `0%` and stays in the `Added` state until started. Pausing, paused, failed and cancelled downloads keep their last progress and percentage. A `Pausing` download shows the `Pausing` label while the active transfer stops. Remove deletes the download and its partial data. Remove is an action, not a displayed state.
 - While running, when the server does not report a total size, the bar is indeterminate and the percentage shows `?`.
 - The bar updates from coalesced progress events, not every transport chunk.
 - Progress is monotonic within a run. Retry resumes from the last checkpoint and keeps the recorded progress.
@@ -39,7 +39,7 @@ Each download in the Downloads screen shows its elapsed time and current downloa
 
 ## Update cadence and formatting
 
-The progress bar, percentage, downloaded amount, total size and speed refresh every one second while a transfer is active, using the latest coalesced snapshot. Values in one refresh stay consistent. The UI uses the latest coalesced core snapshot and does not redraw from every transport chunk. Paused, failed, cancelled and completed downloads show their final snapshot without a one-second refresh loop. Queued downloads show their last snapshot until they start.
+The progress bar, percentage, downloaded amount, total size and speed refresh every one second while a transfer is active or pausing, using the latest coalesced snapshot. Values in one refresh stay consistent. The UI uses the latest coalesced core snapshot and does not redraw from every transport chunk. Paused, failed, cancelled and completed downloads show their final snapshot without a one-second refresh loop. Queued downloads show their last snapshot until they start.
 
 Downloaded amount is the transfer's completed byte count. Segmented downloads preallocate the `.part` to full size; unknown-total single-stream downloads grow as data arrives.
 
@@ -82,7 +82,7 @@ The Settings screen holds user preferences. Its only primary action is save.
 |------|-------|------|----------|
 | `accent` | `#2563EB` | `#60A5FA` | Primary action, focus ring, selection |
 | `success` | `#15803D` | `#4ADE80` | Completed downloads, positive status |
-| `warning` | `#B45309` | `#FBBF24` | Paused, degraded state |
+| `warning` | `#B45309` | `#FBBF24` | Paused, Pausing, degraded state |
 | `danger` | `#B91C1C` | `#F87171` | Failed downloads, destructive actions |
 | `surface` | `#FFFFFF` | `#1E1E22` | Panels, rows, inputs |
 | `text` | `#111827` | `#F3F4F6` | Primary text |
