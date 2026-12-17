@@ -67,6 +67,7 @@ pub struct Columns {
 /// Sizes of the native dialog windows.
 #[derive(Debug, Clone, Copy)]
 pub struct Dialogs {
+    #[allow(dead_code)]
     pub manual_url: Vec2,
     pub download: Vec2,
     /// Width of the file-extension field.

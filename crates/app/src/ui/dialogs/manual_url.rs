@@ -55,7 +55,8 @@ pub fn show(
             let response = ui.add(
                 egui::TextEdit::singleline(url)
                     .hint_text(&labels.placeholder)
-                    .desired_width(f32::INFINITY),
+                    .desired_width(f32::INFINITY)
+                    .min_size(egui::vec2(480.0, 0.0)),
             );
             if focus {
                 response.request_focus();

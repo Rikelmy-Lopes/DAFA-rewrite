@@ -1,4 +1,4 @@
-//! Native dialog windows and their actions.
+//! Dialog windows and their actions.
 
 use eframe::egui;
 
@@ -10,7 +10,7 @@ use crate::ui::dialogs::download::{self, DownloadDecision, DownloadLabels};
 use crate::ui::dialogs::manual_url::{self, ManualUrlDecision, ManualUrlLabels};
 use crate::viewmodel::ViewModel;
 
-/// Shows every open dialog in its own native window, above the webview.
+/// Shows every open dialog.
 pub fn show_overlays(
     view_model: &mut ViewModel,
     context: &egui::Context,
@@ -36,25 +36,28 @@ fn show_manual_dialog(
     let previous_url = view_model.manual_url_mut().clone();
     let invalid = view_model.manual_url_invalid();
     let mut decision = ManualUrlDecision::None;
-    let mut close_requested = false;
-    context.show_viewport_immediate(
-        egui::ViewportId::from_hash_of("manual-url-dialog"),
-        dialog_viewport(context, &labels.title, theme.metrics.dialogs.manual_url)
-            .with_resizable(false),
-        |ui, _class| {
-            close_requested = ui.input(|input| input.viewport().close_requested());
-            egui::Frame::central_panel(ui.style()).show(ui, |ui| {
-                decision = manual_url::show(
-                    ui,
-                    view_model.manual_url_mut(),
-                    labels,
-                    theme,
-                    focus,
-                    invalid,
-                );
-            });
-        },
-    );
+    let mut open = view_model.manual_url_dialog_open();
+
+    egui::Window::new(&labels.title)
+        .open(&mut open)
+        .resizable(false)
+        .collapsible(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(context, |ui| {
+            egui::Frame::new()
+                .fill(theme.palette.surface)
+                .inner_margin(theme.spacing.lg)
+                .show(ui, |ui| {
+                    decision = manual_url::show(
+                        ui,
+                        view_model.manual_url_mut(),
+                        labels,
+                        theme,
+                        focus,
+                        invalid,
+                    );
+                });
+        });
 
     if view_model.manual_url_mut().as_str() != previous_url.as_str() {
         view_model.clear_manual_url_invalid();
@@ -63,7 +66,7 @@ fn show_manual_dialog(
     match decision {
         ManualUrlDecision::Ok => view_model.submit_manual_url(),
         ManualUrlDecision::Cancel => view_model.cancel_manual_url(),
-        ManualUrlDecision::None if close_requested => view_model.cancel_manual_url(),
+        ManualUrlDecision::None if !open => view_model.cancel_manual_url(),
         ManualUrlDecision::None => {}
     }
 }
