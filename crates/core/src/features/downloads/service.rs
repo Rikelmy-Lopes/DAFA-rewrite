@@ -1047,14 +1047,27 @@ impl Shared {
         // segmented mode ignores this field because it derives offsets from
         // its own segments.
         let total = download.progress.total();
-        let resume_from = match total {
-            Some(total) if file_len <= total => file_len,
-            _ => 0,
+        let segmented = total.is_some()
+            && (if saved_segments.is_empty() {
+                split(total, download.segment_count).len()
+            } else {
+                saved_segments.len()
+            }) > 1
+            && (download.supports_ranges || saved_segments.len() > 1);
+        // Segmented parts are preallocated to their full size, so disk length
+        // is the total size rather than the completed byte count.
+        let resume_from = if segmented {
+            saved_segments.iter().map(|segment| segment.offset).sum()
+        } else {
+            match total {
+                Some(total) if file_len <= total => file_len,
+                _ => 0,
+            }
         };
         let elapsed = download.progress.elapsed();
         let speed = download.progress.speed();
         if download.progress.downloaded() != resume_from {
-            if let Err(error) = download.progress.record(resume_from, total, elapsed, speed) {
+            if let Err(error) = download.progress.reset(resume_from, total, elapsed, speed) {
                 tracing::warn!(
                     id = %id,
                     error = %format_error_chain(&error),
@@ -3775,5 +3788,23 @@ mod tests {
     #[tokio::test]
     async fn restart_resumes_legacy_segmented_download_without_range_support() {
         assert_restarted_segmented_download_resumes(false).await;
+    }
+
+    #[tokio::test]
+    async fn prepare_resumes_segmented_progress_from_saved_segment_offsets() {
+        let fixture = restored_segmented_fixture(true);
+        let id = fixture.service.downloads()[0].id;
+        {
+            let mut queue = fixture.service.shared.queue.lock().expect("lock");
+            queue.get_mut(id).expect("download").state = DownloadState::Running;
+        }
+
+        let (_run, request, _cancel) = fixture.service.shared.prepare(id).expect("prepare");
+
+        assert_eq!(request.resume_from, 9);
+        assert_eq!(
+            fixture.service.download(id).expect("download").downloaded,
+            9
+        );
     }
 }
