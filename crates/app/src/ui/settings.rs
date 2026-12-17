@@ -42,7 +42,7 @@ pub fn show(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) {
     let max_concurrent = view_model.translate("settings.max_concurrent");
     let speed = view_model.translate("settings.max_download_speed");
     let unlimited = view_model.translate("settings.speed.unlimited");
-    let segments = view_model.translate("settings.segments");
+    let segments = view_model.translate("settings.segment_count");
     let webview = view_model.translate("settings.webview");
     let log_label = view_model.translate("settings.log_level");
     let log_error = view_model.translate("settings.log_level.error");

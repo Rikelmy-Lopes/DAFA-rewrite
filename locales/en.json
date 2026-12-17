@@ -92,7 +92,6 @@
   "browser.webview_unavailable": "The embedded browser could not start.",
   "settings.max_concurrent": "Maximum concurrent downloads",
   "settings.speed.unlimited": "Unlimited",
-  "settings.segments": "Segments per download",
   "settings.webview": "Show embedded browser",
   "settings.save": "Save",
   "settings.saved": "Settings saved.",
