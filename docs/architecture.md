@@ -96,7 +96,7 @@ Added/Queued/Running/Paused/Failed -> Cancelled
 
 `Added` is not persisted. After a process restart, `Queued`, `Running` and `Pausing` become `Paused`; terminal states stay terminal. The scheduler is not persisted and does not start downloads on startup.
 
-`Completed` and `Cancelled` are terminal. Remove is a queue operation, not a state. Cancel keeps the partial `.part` and segment state for resume. Remove deletes the `.part` and segment state; removing a completed download deletes the final file. Progress is monotonic within a run and bounded by the total size.
+`Completed` and `Cancelled` are terminal. Remove is a queue operation, not a state. Cancel keeps the partial `.part` and segment state for resume. Remove deletes the `.part` and segment state; removing a completed download deletes the final file. Batch remove from list keeps completed destinations and deletes incomplete temporary data; batch delete files deletes the destination in every state plus all temporary data. Progress is monotonic within a run and bounded by the total size.
 
 Feature events include `DownloadQueued`, `DownloadStarted`, `DownloadProgress`, `DownloadPaused`, `DownloadResumed`, `DownloadCompleted`, `DownloadFailed`, `DownloadCancelled` and `QueueChanged`. `DownloadProgress` carries progress, elapsed time and current speed. These values are coalesced before they reach the UI; the UI does not need every transport chunk.
 

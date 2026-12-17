@@ -1,6 +1,6 @@
 //! Screen state, command dispatch and event polling for the interface.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -10,8 +10,8 @@ use dafa_core::dispatch::{Command, CommandError, CommandId, Dispatcher, EventSub
 use dafa_core::features::browser::history::{BrowserHistory, HistoryEntry};
 use dafa_core::features::browser::url::resolve_address;
 use dafa_core::features::downloads::commands::{
-    CancelDownload, EnqueueDownload, EnqueueMode, PauseDownload, RemoveDownload, ResumeDownload,
-    RetryDownload,
+    CancelDownload, EnqueueDownload, EnqueueMode, PauseDownload, RemoveDownload, RemoveDownloads,
+    RemoveFiles, ResumeDownload, RetryDownload,
 };
 use dafa_core::features::downloads::events::{DownloadCompleted, DownloadFailed, QueueChanged};
 use dafa_core::features::downloads::model::filename::{filename_from_url, FALLBACK_FILENAME};
@@ -348,6 +348,8 @@ pub struct ViewModel {
     folder_picker_open: bool,
     manual_url: ManualUrl,
     menu: Option<DownloadId>,
+    selected: HashSet<DownloadId>,
+    selection_dialog_open: bool,
     confirmation: Option<DownloadAction>,
     confirmation_anchor: Option<egui::Pos2>,
     outcomes: Receiver<CommandOutcome>,
@@ -415,6 +417,8 @@ impl ViewModel {
             folder_picker_open: false,
             manual_url: ManualUrl::default(),
             menu: None,
+            selected: HashSet::new(),
+            selection_dialog_open: false,
             confirmation: None,
             confirmation_anchor: None,
             outcomes,
@@ -540,6 +544,75 @@ impl ViewModel {
     /// Closes the action menu.
     pub fn close_download_menu(&mut self) {
         self.menu = None;
+    }
+
+    /// Returns whether one download is selected.
+    #[must_use]
+    pub fn is_selected(&self, id: DownloadId) -> bool {
+        self.selected.contains(&id)
+    }
+
+    /// Adds or removes one download from the selection.
+    pub fn toggle_selection(&mut self, id: DownloadId) {
+        if !self.selected.remove(&id) {
+            self.selected.insert(id);
+        }
+        if self.selected.is_empty() {
+            self.selection_dialog_open = false;
+        }
+    }
+
+    /// Returns whether at least one download is selected.
+    #[must_use]
+    pub fn has_selection(&self) -> bool {
+        !self.selected.is_empty()
+    }
+
+    /// Returns full destination paths for selected downloads in display order.
+    #[must_use]
+    pub fn selected_paths(&self) -> Vec<PathBuf> {
+        self.downloads
+            .iter()
+            .filter(|download| self.selected.contains(&download.id))
+            .map(|download| download.destination.clone())
+            .collect()
+    }
+
+    /// Opens the removal confirmation for the current selection.
+    pub fn open_selection_dialog(&mut self) {
+        if !self.has_selection() {
+            return;
+        }
+        self.confirmation = None;
+        self.confirmation_anchor = None;
+        self.selection_dialog_open = true;
+    }
+
+    /// Returns whether the selection removal dialog is open.
+    #[must_use]
+    pub fn selection_dialog_open(&self) -> bool {
+        self.selection_dialog_open
+    }
+
+    /// Closes the selection removal dialog.
+    pub fn dismiss_selection_dialog(&mut self) {
+        self.selection_dialog_open = false;
+    }
+
+    /// Removes every selected download with the chosen file policy.
+    pub fn confirm_selection(&mut self, files: RemoveFiles) {
+        self.selection_dialog_open = false;
+        let ids: Vec<DownloadId> = self
+            .downloads
+            .iter()
+            .filter(|download| self.selected.contains(&download.id))
+            .map(|download| download.id)
+            .collect();
+        self.selected.clear();
+        if ids.is_empty() {
+            return;
+        }
+        self.dispatch(Box::new(RemoveDownloads { ids, files }), None);
     }
 
     /// Returns the pending destructive confirmation.
@@ -1009,6 +1082,16 @@ impl ViewModel {
         let mut downloads = self.downloads_service.downloads();
         downloads.reverse();
         self.downloads = downloads;
+        let selectable: HashSet<DownloadId> = self
+            .downloads
+            .iter()
+            .filter(|download| download.state != DownloadState::Pausing)
+            .map(|download| download.id)
+            .collect();
+        self.selected.retain(|id| selectable.contains(id));
+        if self.selected.is_empty() {
+            self.selection_dialog_open = false;
+        }
     }
 
     fn perform_action(&mut self, action: DownloadAction) {

@@ -140,6 +140,21 @@ mod tests {
     }
 
     #[test]
+    fn download_selection_keys_resolve() {
+        let catalog = Catalog::english().expect("embedded catalog loads");
+
+        assert_eq!(catalog.translate("downloads.delete"), Ok("Delete"));
+        assert_eq!(
+            catalog.translate("downloads.delete_confirm.remove"),
+            Ok("Remove from list")
+        );
+        assert_eq!(
+            catalog.translate("downloads.delete_confirm.delete"),
+            Ok("Delete files")
+        );
+    }
+
+    #[test]
     fn missing_key_returns_a_typed_error() {
         let catalog = Catalog::english().expect("embedded catalog loads");
 

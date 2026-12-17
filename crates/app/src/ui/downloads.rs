@@ -1,5 +1,6 @@
 //! Downloads screen: queue rows, progress and lifecycle actions.
 
+use dafa_core::features::downloads::commands::RemoveFiles;
 use dafa_core::features::downloads::model::state::DownloadState;
 use dafa_core::features::downloads::service::DownloadView;
 use dafa_core::ids::DownloadId;
@@ -12,9 +13,10 @@ use crate::viewmodel::{DownloadAction, ViewModel};
 
 /// Renders the download queue.
 pub fn show(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) {
-    show_toolbar(ui, view_model);
+    show_toolbar(ui, view_model, theme);
     if view_model.downloads().is_empty() {
         show_empty(ui, view_model, theme);
+        show_selection_confirmation(ui, view_model, theme);
         return;
     }
 
@@ -26,9 +28,10 @@ pub fn show(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) {
     });
 
     show_confirmation(ui, view_model, theme);
+    show_selection_confirmation(ui, view_model, theme);
 }
 
-fn show_toolbar(ui: &mut egui::Ui, view_model: &mut ViewModel) {
+fn show_toolbar(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) {
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
@@ -36,6 +39,15 @@ fn show_toolbar(ui: &mut egui::Ui, view_model: &mut ViewModel) {
                 .clicked()
             {
                 view_model.open_manual_url_dialog();
+            }
+            if view_model.has_selection() {
+                let delete = egui::Button::new(
+                    RichText::new(view_model.translate("downloads.delete"))
+                        .color(theme.palette.danger),
+                );
+                if ui.add(delete).clicked() {
+                    view_model.open_selection_dialog();
+                }
             }
         });
     });
@@ -135,12 +147,21 @@ fn show_row_columns(
         show_speed(ui, theme, download);
         let columns = &theme.metrics.columns;
         let gap = ui.spacing().item_spacing.x;
+        let checkbox_width = ui.spacing().interact_size.y + gap;
         let name_width = name_width(available, columns);
-        let progress_width = (ui.available_width() - name_width - gap).max(columns.progress_min);
+        let progress_width = (ui.available_width() - name_width - gap * 2.0 - checkbox_width)
+            .max(columns.progress_min);
         show_progress(ui, view_model, download, progress_width);
         column(ui, name_width, |ui| {
             ui.add(egui::Label::new(RichText::new(&download.filename).strong()).truncate());
         });
+        let mut selected = view_model.is_selected(id);
+        let selectable = download.state != DownloadState::Pausing;
+        let response = ui.add_enabled(selectable, egui::Checkbox::new(&mut selected, ""));
+        if response.changed() {
+            view_model.toggle_selection(id);
+        }
+        response.on_hover_text(view_model.translate("downloads.select"));
     });
     trigger_rect
 }
@@ -517,6 +538,59 @@ fn show_confirmation(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Them
 fn confirmation_position(anchor: egui::Pos2, bounds: egui::Rect, gap: f32) -> egui::Pos2 {
     let max_y = (bounds.bottom() - 120.0).max(bounds.top());
     egui::pos2(anchor.x - gap, anchor.y.clamp(bounds.top(), max_y))
+}
+
+fn show_selection_confirmation(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) {
+    if !view_model.selection_dialog_open() {
+        return;
+    }
+    let paths = view_model.selected_paths();
+    let title = view_model.translate("downloads.delete_confirm.title");
+    let body = view_model.translate("downloads.delete_confirm.body");
+    let remove = view_model.translate("downloads.delete_confirm.remove");
+    let delete = view_model.translate("downloads.delete_confirm.delete");
+    let cancel = view_model.translate("dialog.cancel");
+    let mut open = true;
+
+    egui::Window::new(title)
+        .open(&mut open)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .fixed_size(egui::vec2(560.0, 400.0))
+        .collapsible(false)
+        .resizable(false)
+        .show(ui.ctx(), |ui| {
+            ui.label(body);
+            ui.add_space(theme.spacing.sm);
+            egui::ScrollArea::vertical()
+                .max_height(260.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for path in &paths {
+                        ui.add(
+                            egui::Label::new(RichText::new(path.display().to_string()).monospace())
+                                .wrap(),
+                        );
+                    }
+                });
+            ui.add_space(theme.spacing.md);
+            ui.horizontal(|ui| {
+                if ui.button(remove).clicked() {
+                    view_model.confirm_selection(RemoveFiles::KeepDestination);
+                }
+                let delete_button =
+                    egui::Button::new(RichText::new(delete).color(theme.palette.danger));
+                if ui.add(delete_button).clicked() {
+                    view_model.confirm_selection(RemoveFiles::DeleteDestination);
+                }
+                if ui.button(cancel).clicked() {
+                    view_model.dismiss_selection_dialog();
+                }
+            });
+        });
+
+    if !open {
+        view_model.dismiss_selection_dialog();
+    }
 }
 
 #[cfg(test)]

@@ -18,8 +18,8 @@ use crate::dispatch::{
 };
 use crate::features::downloads::bandwidth::BandwidthGovernor;
 use crate::features::downloads::commands::{
-    CancelDownload, EnqueueDownload, EnqueueMode, PauseDownload, RemoveDownload, ResumeDownload,
-    RetryDownload, SetDownloadBandwidthLimit,
+    CancelDownload, EnqueueDownload, EnqueueMode, PauseDownload, RemoveDownload, RemoveDownloads,
+    RemoveFiles, ResumeDownload, RetryDownload, SetDownloadBandwidthLimit,
 };
 use crate::features::downloads::error::DownloadError;
 use crate::features::downloads::events::{
@@ -45,6 +45,17 @@ use crate::ids::{DownloadId, IdSource};
 use crate::logging::{format_error_chain, redact_url};
 use crate::ports::fs::{StorageError, StoragePort};
 use crate::ports::net::HttpPort;
+
+/// File cleanup selected for one removal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemovalPolicy {
+    /// Existing row action: completed files are deleted, partial data is deleted.
+    Row,
+    /// Keep a completed destination; delete temporary data.
+    KeepDestination,
+    /// Delete the destination and temporary data.
+    DeleteDestination,
+}
 
 /// Ports and settings that the downloads service needs.
 pub struct DownloadsPorts {
@@ -475,6 +486,9 @@ impl DownloadsService {
         } else if let Some(remove) = any.downcast_ref::<RemoveDownload>() {
             self.remove(remove.id)?;
             Ok(())
+        } else if let Some(remove) = any.downcast_ref::<RemoveDownloads>() {
+            self.remove_selected(remove)?;
+            Ok(())
         } else if let Some(limit) = any.downcast_ref::<SetDownloadBandwidthLimit>() {
             self.set_bandwidth_limit(limit.id, limit.limit)?;
             Ok(())
@@ -754,6 +768,25 @@ impl DownloadsService {
     }
 
     fn remove(&self, id: DownloadId) -> Result<(), DownloadError> {
+        self.remove_with_policy(id, RemovalPolicy::Row)
+    }
+
+    fn remove_selected(&self, command: &RemoveDownloads) -> Result<(), DownloadError> {
+        let policy = match command.files {
+            RemoveFiles::KeepDestination => RemovalPolicy::KeepDestination,
+            RemoveFiles::DeleteDestination => RemovalPolicy::DeleteDestination,
+        };
+        for id in &command.ids {
+            self.remove_with_policy(*id, policy)?;
+        }
+        Ok(())
+    }
+
+    fn remove_with_policy(
+        &self,
+        id: DownloadId,
+        policy: RemovalPolicy,
+    ) -> Result<(), DownloadError> {
         let removed = {
             let Ok(mut queue) = self.shared.queue.lock() else {
                 return Err(DownloadError::Storage("queue lock poisoned".to_owned()));
@@ -777,17 +810,27 @@ impl DownloadsService {
         let Some(download) = removed else {
             return Err(DownloadError::NotFound(id));
         };
-        let partial = if download.state == DownloadState::Completed {
-            download.destination.clone()
-        } else {
-            download.part_path()
+        let delete_destination = match policy {
+            RemovalPolicy::Row => download.state == DownloadState::Completed,
+            RemovalPolicy::KeepDestination => false,
+            RemovalPolicy::DeleteDestination => true,
         };
-        if let Err(error) = self.shared.storage.delete(&partial) {
-            tracing::warn!(
-                id = %id,
-                path = %partial.display(),
-                error = %format_error_chain(&error),
-                "partial download could not be deleted"
+        let delete_partial = match policy {
+            RemovalPolicy::Row => download.state != DownloadState::Completed,
+            RemovalPolicy::KeepDestination | RemovalPolicy::DeleteDestination => true,
+        };
+        if delete_destination {
+            self.delete_file(
+                id,
+                &download.destination,
+                "destination file could not be deleted",
+            );
+        }
+        if delete_partial {
+            self.delete_file(
+                id,
+                &download.part_path(),
+                "partial download could not be deleted",
             );
         }
         if let Err(error) = self.shared.segments.delete(id) {
@@ -805,6 +848,18 @@ impl DownloadsService {
         self.shared.publish_queue_changed();
         start_ready(&self.shared);
         Ok(())
+    }
+
+    fn delete_file(&self, id: DownloadId, path: &Path, message: &'static str) {
+        if let Err(error) = self.shared.storage.delete(path) {
+            tracing::warn!(
+                id = %id,
+                path = %path.display(),
+                error = %format_error_chain(&error),
+                reason = message,
+                "download file could not be deleted"
+            );
+        }
     }
 
     fn set_bandwidth_limit(&self, id: DownloadId, limit: Option<u64>) -> Result<(), DownloadError> {
@@ -1472,6 +1527,7 @@ pub fn register_handlers(dispatcher: &Dispatcher, service: DownloadsService) {
         CancelDownload::ID,
         RetryDownload::ID,
         RemoveDownload::ID,
+        RemoveDownloads::ID,
         SetDownloadBandwidthLimit::ID,
     ] {
         dispatcher.register(id, Arc::clone(&handler));
@@ -1496,7 +1552,7 @@ impl CommandHandler for DownloadsHandlers {
 
 /// Returns every downloads command identifier.
 #[must_use]
-pub fn command_ids() -> [CommandId; 7] {
+pub fn command_ids() -> [CommandId; 8] {
     crate::features::downloads::commands::command_ids()
 }
 #[cfg(test)]
@@ -2809,6 +2865,118 @@ mod tests {
         assert!(fixture.storage.contents(&part_destination()).is_none());
         assert!(fixture.segments.deletes.load(Ordering::SeqCst) >= 1);
         assert!(drain(&mut events).contains(&"DownloadRemoved".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn remove_selected_keeping_destination_removes_completed_download_only() {
+        let fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 1);
+        fixture
+            .service
+            .apply(&enqueue("https://example.test/file.bin"))
+            .await
+            .expect("enqueue");
+        fixture.service.wait_for_idle().await;
+        let id = fixture.service.downloads()[0].id;
+
+        fixture
+            .service
+            .apply(&RemoveDownloads {
+                ids: vec![id],
+                files: RemoveFiles::KeepDestination,
+            })
+            .await
+            .expect("remove selected");
+
+        assert!(fixture.service.download(id).is_none());
+        assert_eq!(
+            fixture.storage.contents(&destination()),
+            Some(b"hello".to_vec())
+        );
+        assert!(fixture.segments.deletes.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[tokio::test]
+    async fn remove_selected_deleting_files_removes_destination_and_partial_data() {
+        let (signal, mut first_chunk) = mpsc::unbounded_channel();
+        let gate = Arc::new(Semaphore::new(0));
+        let fixture = fixture(
+            MemoryHttp::new(vec![b"hello".to_vec()]).gated(signal, Arc::clone(&gate)),
+            1,
+        );
+        fixture
+            .storage
+            .write_at(&destination(), 0, b"existing")
+            .expect("seed destination");
+        fixture
+            .service
+            .apply(&enqueue("https://example.test/file.bin"))
+            .await
+            .expect("enqueue");
+        first_chunk.recv().await.expect("first chunk");
+        let id = fixture.service.downloads()[0].id;
+
+        fixture
+            .service
+            .apply(&RemoveDownloads {
+                ids: vec![id],
+                files: RemoveFiles::DeleteDestination,
+            })
+            .await
+            .expect("remove selected");
+        gate.add_permits(1);
+        fixture.service.wait_for_idle().await;
+
+        assert!(fixture.service.download(id).is_none());
+        assert!(fixture.storage.contents(&destination()).is_none());
+        assert!(fixture.storage.contents(&part_destination()).is_none());
+        assert!(fixture.segments.deletes.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[tokio::test]
+    async fn remove_selected_deletes_every_listed_download() {
+        let fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 2);
+        fixture
+            .service
+            .apply(&EnqueueDownload {
+                filename: Some("first.bin".to_owned()),
+                ..enqueue("https://example.test/file.bin")
+            })
+            .await
+            .expect("first");
+        fixture
+            .service
+            .apply(&EnqueueDownload {
+                filename: Some("second.bin".to_owned()),
+                ..enqueue("https://example.test/other.bin")
+            })
+            .await
+            .expect("second");
+        fixture.service.wait_for_idle().await;
+        let ids: Vec<DownloadId> = fixture
+            .service
+            .downloads()
+            .iter()
+            .map(|download| download.id)
+            .collect();
+
+        fixture
+            .service
+            .apply(&RemoveDownloads {
+                ids,
+                files: RemoveFiles::DeleteDestination,
+            })
+            .await
+            .expect("remove selected");
+
+        assert!(fixture.service.downloads().is_empty());
+        assert!(fixture
+            .storage
+            .contents(&PathBuf::from("downloads").join("first.bin"))
+            .is_none());
+        assert!(fixture
+            .storage
+            .contents(&PathBuf::from("downloads").join("second.bin"))
+            .is_none());
     }
 
     #[tokio::test]
