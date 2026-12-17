@@ -969,14 +969,14 @@ impl Shared {
     }
 
     fn prepare(&self, id: DownloadId) -> Option<(RunId, TransferRequest, Arc<AtomicBool>)> {
-        let queue = match self.queue.lock() {
+        let mut queue = match self.queue.lock() {
             Ok(queue) => queue,
             Err(_) => {
                 tracing::warn!(id = %id, "download could not start: queue lock is poisoned");
                 return None;
             }
         };
-        let Some(download) = queue.get(id) else {
+        let Some(download) = queue.get_mut(id) else {
             tracing::warn!(id = %id, "download could not start: it is no longer queued");
             return None;
         };
@@ -1032,16 +1032,36 @@ impl Shared {
             plan.segments
         };
         let concurrency = Arc::new(SharedConcurrency::new(download.segment_count.max(1)));
+        // Single-stream resumes only from bytes verified on disk. Persisted
+        // progress can lag a hard kill or lead a shortened partial file, and
+        // segmented mode ignores this field because it derives offsets from
+        // its own segments.
+        let total = download.progress.total();
+        let resume_from = match total {
+            Some(total) if file_len <= total => file_len,
+            _ => 0,
+        };
+        let elapsed = download.progress.elapsed();
+        let speed = download.progress.speed();
+        if download.progress.downloaded() != resume_from {
+            if let Err(error) = download.progress.record(resume_from, total, elapsed, speed) {
+                tracing::warn!(
+                    id = %id,
+                    error = %format_error_chain(&error),
+                    "resume offset could not be recorded"
+                );
+            }
+        }
         let request = TransferRequest {
             id,
             url: download.source_url.clone(),
             destination: part,
-            total: download.progress.total(),
-            resume_from: download.progress.downloaded(),
+            total,
+            resume_from,
             segment_count: download.segment_count,
             supports_ranges: download.supports_ranges,
             saved_segments,
-            elapsed_base: download.progress.elapsed(),
+            elapsed_base: elapsed,
             concurrency: Arc::clone(&concurrency),
         };
         let run = RunId(self.next_run.fetch_add(1, Ordering::Relaxed) + 1);
@@ -3482,6 +3502,96 @@ mod tests {
         let view = fixture.service.download(id).expect("download");
         assert_eq!(view.state, DownloadState::Completed);
         assert_eq!(view.elapsed, time::Duration::seconds(9));
+    }
+
+    #[tokio::test]
+    async fn restored_stale_progress_resumes_from_partial_file_length() {
+        let fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 1);
+        let id = DownloadId::from_uuid(uuid::Uuid::from_u128(9));
+        let mut download = Download::new(
+            id,
+            Url::parse("https://example.test/file.bin").expect("url"),
+            destination(),
+            "file.bin".to_owned(),
+            1,
+            OffsetDateTime::from_unix_timestamp(900).expect("time"),
+        );
+        download.state = DownloadState::Running;
+        download
+            .progress
+            .record(0, Some(5), time::Duration::ZERO, 0)
+            .expect("progress");
+        let mut queue = Queue::new();
+        queue.add(download);
+        *fixture.state.queue.lock().expect("lock") = Some(queue);
+        fixture
+            .storage
+            .files
+            .lock()
+            .expect("lock")
+            .insert(part_destination(), b"hel".to_vec());
+
+        fixture.service.restore().expect("restore");
+        fixture
+            .service
+            .apply(&ResumeDownload { id })
+            .await
+            .expect("resume");
+        fixture.service.wait_for_idle().await;
+
+        assert_eq!(
+            fixture.http.requests.lock().expect("lock").last().cloned(),
+            Some(Some(ByteRange::new(3, 5)))
+        );
+        assert_eq!(
+            fixture.storage.contents(&destination()),
+            Some(b"hello".to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn restored_progress_ahead_of_partial_file_resumes_from_disk_length() {
+        let fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 1);
+        let id = DownloadId::from_uuid(uuid::Uuid::from_u128(10));
+        let mut download = Download::new(
+            id,
+            Url::parse("https://example.test/file.bin").expect("url"),
+            destination(),
+            "file.bin".to_owned(),
+            1,
+            OffsetDateTime::from_unix_timestamp(900).expect("time"),
+        );
+        download.state = DownloadState::Running;
+        download
+            .progress
+            .record(4, Some(5), time::Duration::ZERO, 0)
+            .expect("progress");
+        let mut queue = Queue::new();
+        queue.add(download);
+        *fixture.state.queue.lock().expect("lock") = Some(queue);
+        fixture
+            .storage
+            .files
+            .lock()
+            .expect("lock")
+            .insert(part_destination(), b"h".to_vec());
+
+        fixture.service.restore().expect("restore");
+        fixture
+            .service
+            .apply(&ResumeDownload { id })
+            .await
+            .expect("resume");
+        fixture.service.wait_for_idle().await;
+
+        assert_eq!(
+            fixture.http.requests.lock().expect("lock").last().cloned(),
+            Some(Some(ByteRange::new(1, 5)))
+        );
+        assert_eq!(
+            fixture.storage.contents(&destination()),
+            Some(b"hello".to_vec())
+        );
     }
 
     const RESTART_DATA: &[u8] = b"0123456789abcdef";
