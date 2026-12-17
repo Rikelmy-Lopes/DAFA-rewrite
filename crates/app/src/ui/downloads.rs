@@ -369,9 +369,14 @@ fn menu_icon_action(
     action: DownloadAction,
     enabled: bool,
 ) {
-    if enabled
-        && icon_button(ui, icon, &view_model.translate(tooltip_key), theme, enabled).clicked()
-    {
+    if !enabled {
+        return;
+    }
+    let response = icon_button(ui, icon, &view_model.translate(tooltip_key), theme, enabled);
+    if response.clicked() {
+        if action.confirmation().is_some() {
+            view_model.set_confirmation_anchor(response.rect.left_top());
+        }
         view_model.request_action(action);
         view_model.close_download_menu();
     }
@@ -472,36 +477,63 @@ fn show_confirmation(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Them
     let cancel = view_model.translate("dialog.cancel");
     let mut open = true;
 
-    egui::Window::new(title)
+    let mut window = egui::Window::new(title)
         .open(&mut open)
         .collapsible(false)
-        .resizable(false)
-        .show(ui.ctx(), |ui| {
-            ui.label(body);
-            ui.add_space(theme.spacing.md);
-            ui.horizontal(|ui| {
-                if ui
-                    .add(egui::Button::new(
-                        RichText::new(&confirm).color(theme.palette.danger),
-                    ))
-                    .clicked()
-                {
-                    view_model.confirm_action();
-                }
-                if ui.button(cancel).clicked() {
-                    view_model.dismiss_confirmation();
-                }
-            });
+        .resizable(false);
+    if let Some(anchor) = view_model.confirmation_anchor() {
+        window = window
+            .pivot(egui::Align2::RIGHT_TOP)
+            .fixed_pos(confirmation_position(
+                anchor,
+                ui.ctx().content_rect(),
+                theme.spacing.xs,
+            ));
+    }
+    window.show(ui.ctx(), |ui| {
+        ui.label(body);
+        ui.add_space(theme.spacing.md);
+        ui.horizontal(|ui| {
+            if ui
+                .add(egui::Button::new(
+                    RichText::new(&confirm).color(theme.palette.danger),
+                ))
+                .clicked()
+            {
+                view_model.confirm_action();
+            }
+            if ui.button(cancel).clicked() {
+                view_model.dismiss_confirmation();
+            }
         });
+    });
 
     if !open {
         view_model.dismiss_confirmation();
     }
 }
 
+/// Places the confirmation left of the pressed control, kept inside the screen.
+fn confirmation_position(anchor: egui::Pos2, bounds: egui::Rect, gap: f32) -> egui::Pos2 {
+    let max_y = (bounds.bottom() - 120.0).max(bounds.top());
+    egui::pos2(anchor.x - gap, anchor.y.clamp(bounds.top(), max_y))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn confirmation_anchors_left_of_control_and_stays_on_screen() {
+        let bounds = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(800.0, 600.0));
+        let anchor = egui::pos2(400.0, 200.0);
+        assert_eq!(
+            confirmation_position(anchor, bounds, 8.0),
+            egui::pos2(392.0, 200.0)
+        );
+        let low = egui::pos2(400.0, 590.0);
+        assert_eq!(confirmation_position(low, bounds, 8.0).y, 480.0);
+    }
 
     #[test]
     fn name_column_clamps_to_theme_bounds() {

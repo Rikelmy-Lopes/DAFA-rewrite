@@ -349,6 +349,7 @@ pub struct ViewModel {
     manual_url: ManualUrl,
     menu: Option<DownloadId>,
     confirmation: Option<DownloadAction>,
+    confirmation_anchor: Option<egui::Pos2>,
     outcomes: Receiver<CommandOutcome>,
     command_sender: tokio::sync::mpsc::UnboundedSender<(Box<dyn Command>, Option<&'static str>)>,
     toast: Option<Toast>,
@@ -415,6 +416,7 @@ impl ViewModel {
             manual_url: ManualUrl::default(),
             menu: None,
             confirmation: None,
+            confirmation_anchor: None,
             outcomes,
             command_sender,
             toast: None,
@@ -546,8 +548,20 @@ impl ViewModel {
         self.confirmation
     }
 
+    /// Returns the screen position of the control that opened the confirmation.
+    #[must_use]
+    pub fn confirmation_anchor(&self) -> Option<egui::Pos2> {
+        self.confirmation_anchor
+    }
+
+    /// Records where the confirmation dialog should be anchored.
+    pub fn set_confirmation_anchor(&mut self, anchor: egui::Pos2) {
+        self.confirmation_anchor = Some(anchor);
+    }
+
     /// Confirms the pending destructive action.
     pub fn confirm_action(&mut self) {
+        self.confirmation_anchor = None;
         if let Some(action) = self.confirmation.take() {
             self.perform_action(action);
         }
@@ -556,6 +570,7 @@ impl ViewModel {
     /// Dismisses the pending destructive action.
     pub fn dismiss_confirmation(&mut self) {
         self.confirmation = None;
+        self.confirmation_anchor = None;
     }
 
     /// Runs an action, asking first when it is destructive.
