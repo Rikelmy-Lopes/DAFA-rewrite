@@ -490,9 +490,14 @@ fn show_elapsed(ui: &mut egui::Ui, view_model: &ViewModel, theme: &Theme, downlo
 
 /// Renders the transfer rate immediately left of the elapsed time.
 fn show_speed(ui: &mut egui::Ui, theme: &Theme, download: &DownloadView) {
+    let text = if download.state == DownloadState::Running {
+        format_speed(download.speed)
+    } else {
+        "--".to_string()
+    };
+
     column(ui, theme.metrics.columns.speed, |ui| {
-        let speed = format_speed(download.speed);
-        ui.add(egui::Label::new(RichText::new(speed).color(theme.palette.muted)).truncate());
+        ui.add(egui::Label::new(RichText::new(text).color(theme.palette.muted)).truncate());
     });
 }
 
