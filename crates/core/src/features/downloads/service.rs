@@ -585,13 +585,14 @@ impl DownloadsService {
     }
 
     async fn enqueue(&self, command: &EnqueueDownload) -> Result<(), CommandError> {
-        let _enqueue = self.shared.enqueue_gate.lock().await;
         let url = parse_source(&command.url)?;
         let directory = command
             .directory
             .clone()
             .unwrap_or_else(|| self.shared.directory.clone());
         let occupied = self.occupied_paths().map_err(command_error)?;
+        // The HEAD runs outside the gate so one unresponsive server cannot stall
+        // every later enqueue. The gate is taken only for the queue mutation.
         let target = resolve_target(
             self.shared.http.as_ref(),
             &url,
@@ -609,12 +610,21 @@ impl DownloadsService {
             );
             CommandError::rejected(error.message_key(), error.to_string())
         })?;
+        let _enqueue = self.shared.enqueue_gate.lock().await;
+        // Re-read the queue because another enqueue may have finished while the
+        // HEAD was in flight.
+        let occupied = self.occupied_paths().map_err(command_error)?;
         let id = self.shared.ids.next_id();
         let filename = match command.filename.as_deref() {
             Some(requested) => {
                 resolve_available_filename(requested, &directory, &*self.shared.probe, &occupied)?
             }
-            None => target.filename,
+            None => resolve_available_filename(
+                &target.filename,
+                &directory,
+                &*self.shared.probe,
+                &occupied,
+            )?,
         };
         let destination = directory.join(&filename);
         let mut download = Download::new(
@@ -1728,6 +1738,8 @@ mod tests {
         requests: Mutex<Vec<Option<ByteRange>>>,
         signal: Option<mpsc::UnboundedSender<()>>,
         gate: Option<Arc<Semaphore>>,
+        blocked_heads: HashSet<String>,
+        head_started: Option<mpsc::UnboundedSender<String>>,
     }
 
     impl MemoryHttp {
@@ -1746,6 +1758,8 @@ mod tests {
                 requests: Mutex::new(Vec::new()),
                 signal: None,
                 gate: None,
+                blocked_heads: HashSet::new(),
+                head_started: None,
             }
         }
 
@@ -1765,6 +1779,12 @@ mod tests {
         fn gated(mut self, signal: mpsc::UnboundedSender<()>, gate: Arc<Semaphore>) -> Self {
             self.signal = Some(signal);
             self.gate = Some(gate);
+            self
+        }
+
+        fn blocking_head(mut self, url: &str, started: mpsc::UnboundedSender<String>) -> Self {
+            self.blocked_heads.insert(url.to_owned());
+            self.head_started = Some(started);
             self
         }
 
@@ -1789,7 +1809,18 @@ mod tests {
                 ),
                 supports_ranges: self.supports_ranges,
             };
-            Box::pin(async move { Ok(response) })
+            let blocked = self.blocked_heads.contains(url.as_str());
+            let started = self.head_started.clone();
+            let endpoint = url.to_string();
+            Box::pin(async move {
+                if blocked {
+                    if let Some(started) = started {
+                        let _ = started.send(endpoint);
+                    }
+                    std::future::pending::<()>().await;
+                }
+                Ok(response)
+            })
         }
 
         fn get(
@@ -1967,6 +1998,41 @@ mod tests {
         assert!(names.contains(&"DownloadStarted".to_owned()));
         assert!(names.contains(&"DownloadCompleted".to_owned()));
         assert!(names.contains(&"QueueChanged".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn stalled_head_does_not_block_other_enqueues() {
+        let (started, mut head_started) = mpsc::unbounded_channel();
+        let fixture = fixture(
+            MemoryHttp::new(vec![b"hello".to_vec()])
+                .blocking_head("https://example.test/slow.bin", started),
+            1,
+        );
+        let slow_service = fixture.service.clone();
+        let slow = tokio::spawn(async move {
+            slow_service
+                .apply(&enqueue("https://example.test/slow.bin"))
+                .await
+        });
+        let blocked = head_started.recv().await.expect("slow HEAD started");
+        assert_eq!(blocked, "https://example.test/slow.bin");
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            fixture
+                .service
+                .apply(&enqueue("https://example.test/fast.bin")),
+        )
+        .await;
+        slow.abort();
+
+        assert!(result.is_ok(), "second enqueue waited for the stalled HEAD");
+        result.expect("timeout").expect("enqueue");
+        assert!(fixture
+            .service
+            .downloads()
+            .iter()
+            .any(|view| view.filename == "fast.bin"));
     }
 
     #[tokio::test]
