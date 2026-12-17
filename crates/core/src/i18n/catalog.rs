@@ -152,6 +152,7 @@ mod tests {
             catalog.translate("downloads.delete_confirm.delete"),
             Ok("Delete files")
         );
+        assert_eq!(catalog.translate("downloads.select_all"), Ok("Select all"));
     }
 
     #[test]

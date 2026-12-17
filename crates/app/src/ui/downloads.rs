@@ -33,6 +33,17 @@ pub fn show(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) {
 
 fn show_toolbar(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) {
     ui.horizontal(|ui| {
+        let mut all_selected = view_model.all_selected();
+        let response = ui.add_enabled(
+            view_model.has_selectable_downloads(),
+            egui::Checkbox::new(
+                &mut all_selected,
+                view_model.translate("downloads.select_all"),
+            ),
+        );
+        if response.changed() {
+            view_model.toggle_all_selection();
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
                 .add(primary_button(view_model.translate("downloads.add")))

@@ -62,6 +62,7 @@
   "downloads.add": "Add download",
   "downloads.delete": "Delete",
   "downloads.select": "Select download",
+  "downloads.select_all": "Select all",
   "downloads.delete_confirm.title": "Delete downloads?",
   "downloads.delete_confirm.body": "Choose what happens to the selected downloads and their files.",
   "downloads.delete_confirm.remove": "Remove from list",

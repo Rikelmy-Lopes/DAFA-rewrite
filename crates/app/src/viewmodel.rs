@@ -41,6 +41,35 @@ const POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// Interval between progress refreshes while a download is running.
 const PROGRESS_REFRESH_INTERVAL: Duration = Duration::from_millis(1000);
 
+/// Collects selectable download ids; pausing rows cannot be selected.
+fn selectable_ids(
+    downloads: impl Iterator<Item = (DownloadId, DownloadState)>,
+) -> HashSet<DownloadId> {
+    downloads
+        .filter(|(_, state)| *state != DownloadState::Pausing)
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// Returns whether every selectable download is currently selected.
+fn all_selected(selected: &HashSet<DownloadId>, selectable: &HashSet<DownloadId>) -> bool {
+    !selectable.is_empty() && selectable.iter().all(|id| selected.contains(id))
+}
+
+/// Selects every selectable download, or clears them when all are selected.
+fn toggle_all(selected: &mut HashSet<DownloadId>, selectable: &HashSet<DownloadId>) {
+    if selectable.is_empty() {
+        return;
+    }
+    if all_selected(selected, selectable) {
+        for id in selectable {
+            selected.remove(id);
+        }
+    } else {
+        selected.extend(selectable.iter().copied());
+    }
+}
+
 /// Throttles live progress reads so the interface polls at most once per interval.
 struct ProgressPoll {
     interval: Duration,
@@ -568,6 +597,35 @@ impl ViewModel {
         !self.selected.is_empty()
     }
 
+    /// Returns whether every selectable download is selected.
+    #[must_use]
+    pub fn all_selected(&self) -> bool {
+        all_selected(&self.selected, &self.selectable_ids())
+    }
+
+    /// Returns whether any download can be selected.
+    #[must_use]
+    pub fn has_selectable_downloads(&self) -> bool {
+        !self.selectable_ids().is_empty()
+    }
+
+    /// Selects every selectable download, or deselects all of them.
+    pub fn toggle_all_selection(&mut self) {
+        let selectable = self.selectable_ids();
+        toggle_all(&mut self.selected, &selectable);
+        if self.selected.is_empty() {
+            self.selection_dialog_open = false;
+        }
+    }
+
+    fn selectable_ids(&self) -> HashSet<DownloadId> {
+        selectable_ids(
+            self.downloads
+                .iter()
+                .map(|download| (download.id, download.state)),
+        )
+    }
+
     /// Returns full destination paths for selected downloads in display order.
     #[must_use]
     pub fn selected_paths(&self) -> Vec<PathBuf> {
@@ -1082,12 +1140,7 @@ impl ViewModel {
         let mut downloads = self.downloads_service.downloads();
         downloads.reverse();
         self.downloads = downloads;
-        let selectable: HashSet<DownloadId> = self
-            .downloads
-            .iter()
-            .filter(|download| download.state != DownloadState::Pausing)
-            .map(|download| download.id)
-            .collect();
+        let selectable = self.selectable_ids();
         self.selected.retain(|id| selectable.contains(id));
         if self.selected.is_empty() {
             self.selection_dialog_open = false;
@@ -1328,5 +1381,46 @@ mod tests {
         assert!(DownloadAction::Cancel(id).confirmation().is_some());
         assert!(DownloadAction::Remove(id).confirmation().is_some());
         assert!(DownloadAction::Pause(id).confirmation().is_none());
+    }
+
+    #[test]
+    fn selectable_ids_excludes_pausing_downloads() {
+        let selectable = DownloadId::from_uuid(uuid::Uuid::from_u128(1));
+        let pausing = DownloadId::from_uuid(uuid::Uuid::from_u128(2));
+        let ids = selectable_ids(
+            [
+                (selectable, DownloadState::Running),
+                (pausing, DownloadState::Pausing),
+            ]
+            .into_iter(),
+        );
+
+        assert!(ids.contains(&selectable));
+        assert!(!ids.contains(&pausing));
+    }
+
+    #[test]
+    fn toggle_all_selects_every_selectable_download() {
+        let first = DownloadId::from_uuid(uuid::Uuid::from_u128(1));
+        let second = DownloadId::from_uuid(uuid::Uuid::from_u128(2));
+        let ids = HashSet::from([first, second]);
+        let mut selected = HashSet::from([first]);
+
+        toggle_all(&mut selected, &ids);
+
+        assert_eq!(selected, ids);
+    }
+
+    #[test]
+    fn toggle_all_clears_selection_when_every_download_is_selected() {
+        let ids = HashSet::from([
+            DownloadId::from_uuid(uuid::Uuid::from_u128(1)),
+            DownloadId::from_uuid(uuid::Uuid::from_u128(2)),
+        ]);
+        let mut selected = ids.clone();
+
+        toggle_all(&mut selected, &ids);
+
+        assert!(selected.is_empty());
     }
 }
