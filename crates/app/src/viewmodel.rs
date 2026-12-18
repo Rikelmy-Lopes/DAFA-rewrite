@@ -8,21 +8,14 @@ use std::time::{Duration, Instant};
 
 use dafa_core::dispatch::{Command, CommandError, CommandId, Dispatcher, EventSubscription};
 use dafa_core::features::browser::history::{BrowserHistory, HistoryEntry};
-use dafa_core::features::browser::url::resolve_address;
 use dafa_core::features::downloads::commands::{
-    CancelDownload, EnqueueDownload, EnqueueMode, PauseDownload, RemoveDownload, RemoveDownloads,
-    RemoveFiles, ResumeDownload, RetryDownload,
+    CancelDownload, EnqueueDownload, EnqueueMode, PauseDownload, RemoveDownload, ResumeDownload,
+    RetryDownload,
 };
-use dafa_core::features::downloads::events::{DownloadCompleted, DownloadFailed, QueueChanged};
 use dafa_core::features::downloads::model::filename::{filename_from_url, FALLBACK_FILENAME};
 use dafa_core::features::downloads::model::state::DownloadState;
 use dafa_core::features::downloads::service::{DownloadPreview, DownloadView, DownloadsService};
 use dafa_core::features::downloads::url::parse_source;
-use dafa_core::features::settings::commands::{
-    SetLogLevel, SetMaxConcurrentDownloads, SetMaxDownloadSpeed, SetSegmentCount, SetTheme,
-    SetWebviewEnabled,
-};
-use dafa_core::features::settings::events::{ConfigWarning, SettingsChanged};
 use dafa_core::features::settings::model::SettingsSnapshot;
 use dafa_core::i18n::Catalog;
 use dafa_core::ids::DownloadId;
@@ -32,8 +25,17 @@ use url::Url;
 
 use crate::open;
 
-/// Transient feedback lifetime.
-const TOAST_LIFETIME: Duration = Duration::from_secs(4);
+mod browser;
+mod confirmation;
+mod notifications;
+mod pending;
+mod polling;
+mod selection;
+mod settings;
+
+use browser::BrowserState;
+pub use notifications::{Toast, ToastKind};
+pub use pending::PendingDownload;
 
 /// Interval between UI polls while idle.
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -150,101 +152,6 @@ pub enum BrowserMessage {
     DownloadRequested(String),
 }
 
-/// One transient message shown in the navigation bar.
-#[derive(Debug, Clone)]
-pub struct Toast {
-    /// Catalog key of the message.
-    pub key: String,
-    /// Message severity.
-    pub kind: ToastKind,
-    shown_at: Instant,
-}
-
-/// Message severity for transient feedback.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ToastKind {
-    /// Positive outcome.
-    Success,
-    /// Failure or warning.
-    Error,
-}
-
-/// A captured link waiting for user confirmation.
-#[derive(Debug, Clone)]
-pub struct PendingDownload {
-    /// Source URL.
-    pub url: String,
-    /// Destination directory chosen by the user.
-    pub directory: PathBuf,
-    /// Editable file name without the extension.
-    pub file_name: String,
-    /// Editable extension without the leading dot.
-    pub extension: String,
-    /// Total size reported by the server.
-    pub size_bytes: Option<u64>,
-    /// Segment count selected for this download.
-    pub segment_count: u32,
-    resolving: bool,
-    focus: bool,
-    /// Identifies the preview request that owns the current state.
-    token: u64,
-}
-
-impl PendingDownload {
-    fn from_url(url: String, directory: PathBuf, token: u64, segment_count: u32) -> Self {
-        let (file_name, extension) = split_extension(&preview_name(&url));
-        Self {
-            url,
-            directory,
-            file_name,
-            extension,
-            size_bytes: None,
-            segment_count,
-            resolving: true,
-            focus: true,
-            token,
-        }
-    }
-
-    /// Returns whether the source metadata is still being resolved.
-    #[must_use]
-    pub fn is_resolving(&self) -> bool {
-        self.resolving
-    }
-
-    /// Replaces the editable file name.
-    pub fn set_file_name(&mut self, name: &str) {
-        self.file_name = name.to_owned();
-    }
-
-    /// Replaces the editable extension, dropping any leading dot.
-    pub fn set_extension(&mut self, extension: &str) {
-        self.extension = extension.trim().trim_start_matches('.').to_owned();
-    }
-
-    /// Returns the full filename the download would use.
-    #[must_use]
-    pub fn filename(&self) -> String {
-        if self.extension.is_empty() {
-            self.file_name.clone()
-        } else {
-            format!("{}.{}", self.file_name, self.extension)
-        }
-    }
-
-    fn apply_preview(&mut self, preview: &DownloadPreview) {
-        let (file_name, extension) = split_extension(&preview.filename);
-        self.file_name = file_name;
-        self.extension = extension;
-        self.size_bytes = preview.total_size;
-        self.resolving = false;
-    }
-
-    fn fail_preview(&mut self) {
-        self.resolving = false;
-    }
-}
-
 /// One action available on a download row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DownloadAction {
@@ -302,16 +209,6 @@ struct ManualUrl {
     url: String,
     focus: bool,
     invalid: bool,
-}
-
-/// Browser tab state.
-#[derive(Debug, Default)]
-struct BrowserState {
-    input: String,
-    current_url: String,
-    commands: Vec<BrowserCommand>,
-    failed: bool,
-    loading: bool,
 }
 
 /// Result of one dispatched command.
@@ -380,10 +277,8 @@ pub struct ViewModel {
     folder_picker_open: bool,
     manual_url: ManualUrl,
     menu: Option<DownloadId>,
-    selected: HashSet<DownloadId>,
-    selection_dialog_open: bool,
-    confirmation: Option<DownloadAction>,
-    confirmation_anchor: Option<egui::Pos2>,
+    selection: selection::Selection,
+    confirmation: confirmation::Confirmation,
     outcomes: Receiver<CommandOutcome>,
     command_sender: tokio::sync::mpsc::UnboundedSender<(Box<dyn Command>, Option<&'static str>)>,
     toast: Option<Toast>,
@@ -449,10 +344,8 @@ impl ViewModel {
             folder_picker_open: false,
             manual_url: ManualUrl::default(),
             menu: None,
-            selected: HashSet::new(),
-            selection_dialog_open: false,
-            confirmation: None,
-            confirmation_anchor: None,
+            selection: selection::Selection::default(),
+            confirmation: confirmation::Confirmation::default(),
             outcomes,
             command_sender,
             toast: None,
@@ -496,72 +389,6 @@ impl ViewModel {
         &self.downloads
     }
 
-    /// Returns the transient message, if any.
-    #[must_use]
-    pub fn toast(&self) -> Option<&Toast> {
-        self.toast.as_ref()
-    }
-
-    /// Returns the loaded configuration.
-    #[must_use]
-    pub fn current_config(&self) -> &SettingsSnapshot {
-        &self.current_config
-    }
-
-    /// Returns the editable configuration draft mutably.
-    pub fn draft_config_mut(&mut self) -> &mut SettingsSnapshot {
-        &mut self.draft_config
-    }
-
-    /// Discards draft edits.
-    pub fn reset_draft(&mut self) {
-        self.draft_config = self.current_config.clone();
-    }
-
-    /// Persists every draft field that changed.
-    pub fn save_settings(&mut self) {
-        let draft = self.draft_config.clone();
-        let current = self.current_config.clone();
-        let mut commands: Vec<Box<dyn Command>> = Vec::new();
-        if draft.theme != current.theme {
-            commands.push(Box::new(SetTheme { theme: draft.theme }));
-        }
-        if draft.webview_enabled != current.webview_enabled {
-            commands.push(Box::new(SetWebviewEnabled {
-                value: draft.webview_enabled,
-            }));
-        }
-        if draft.max_concurrent_downloads != current.max_concurrent_downloads {
-            commands.push(Box::new(SetMaxConcurrentDownloads {
-                value: draft.max_concurrent_downloads,
-            }));
-        }
-        if draft.max_download_speed != current.max_download_speed {
-            commands.push(Box::new(SetMaxDownloadSpeed {
-                value: draft.max_download_speed,
-            }));
-        }
-        if draft.segment_count != current.segment_count {
-            commands.push(Box::new(SetSegmentCount {
-                value: draft.segment_count,
-            }));
-        }
-        if draft.log_level != current.log_level {
-            commands.push(Box::new(SetLogLevel {
-                level: draft.log_level,
-            }));
-        }
-        if commands.is_empty() {
-            self.show_toast("settings.saved", ToastKind::Success);
-            return;
-        }
-        let last = commands.len() - 1;
-        for (index, command) in commands.into_iter().enumerate() {
-            let success_key = (index == last).then_some("settings.saved");
-            self.dispatch(command, success_key);
-        }
-    }
-
     /// Returns the id of the download whose menu is open.
     #[must_use]
     pub fn download_menu_open(&self) -> Option<DownloadId> {
@@ -576,146 +403,6 @@ impl ViewModel {
     /// Closes the action menu.
     pub fn close_download_menu(&mut self) {
         self.menu = None;
-    }
-
-    /// Returns whether one download is selected.
-    #[must_use]
-    pub fn is_selected(&self, id: DownloadId) -> bool {
-        self.selected.contains(&id)
-    }
-
-    /// Adds or removes one download from the selection.
-    pub fn toggle_selection(&mut self, id: DownloadId) {
-        if !self.selected.remove(&id) {
-            self.selected.insert(id);
-        }
-        if self.selected.is_empty() {
-            self.selection_dialog_open = false;
-        }
-    }
-
-    /// Returns whether at least one download is selected.
-    #[must_use]
-    pub fn has_selection(&self) -> bool {
-        !self.selected.is_empty()
-    }
-
-    /// Returns whether every selectable download is selected.
-    #[must_use]
-    pub fn all_selected(&self) -> bool {
-        all_selected(&self.selected, &self.selectable_ids())
-    }
-
-    /// Returns whether any download can be selected.
-    #[must_use]
-    pub fn has_selectable_downloads(&self) -> bool {
-        !self.selectable_ids().is_empty()
-    }
-
-    /// Selects every selectable download, or deselects all of them.
-    pub fn toggle_all_selection(&mut self) {
-        let selectable = self.selectable_ids();
-        toggle_all(&mut self.selected, &selectable);
-        if self.selected.is_empty() {
-            self.selection_dialog_open = false;
-        }
-    }
-
-    fn selectable_ids(&self) -> HashSet<DownloadId> {
-        selectable_ids(
-            self.downloads
-                .iter()
-                .map(|download| (download.id, download.state)),
-        )
-    }
-
-    /// Returns full destination paths for selected downloads in display order.
-    #[must_use]
-    pub fn selected_paths(&self) -> Vec<PathBuf> {
-        self.downloads
-            .iter()
-            .filter(|download| self.selected.contains(&download.id))
-            .map(|download| download.destination.clone())
-            .collect()
-    }
-
-    /// Opens the removal confirmation for the current selection.
-    pub fn open_selection_dialog(&mut self) {
-        if !self.has_selection() {
-            return;
-        }
-        self.confirmation = None;
-        self.confirmation_anchor = None;
-        self.selection_dialog_open = true;
-    }
-
-    /// Returns whether the selection removal dialog is open.
-    #[must_use]
-    pub fn selection_dialog_open(&self) -> bool {
-        self.selection_dialog_open
-    }
-
-    /// Closes the selection removal dialog.
-    pub fn dismiss_selection_dialog(&mut self) {
-        self.selection_dialog_open = false;
-    }
-
-    /// Removes every selected download with the chosen file policy.
-    pub fn confirm_selection(&mut self, files: RemoveFiles) {
-        self.selection_dialog_open = false;
-        let ids: Vec<DownloadId> = self
-            .downloads
-            .iter()
-            .filter(|download| self.selected.contains(&download.id))
-            .map(|download| download.id)
-            .collect();
-        self.selected.clear();
-        if ids.is_empty() {
-            return;
-        }
-        self.dispatch(Box::new(RemoveDownloads { ids, files }), None);
-    }
-
-    /// Returns the pending destructive confirmation.
-    #[must_use]
-    pub fn confirmation(&self) -> Option<DownloadAction> {
-        self.confirmation
-    }
-
-    /// Returns the screen position of the control that opened the confirmation.
-    #[must_use]
-    pub fn confirmation_anchor(&self) -> Option<egui::Pos2> {
-        self.confirmation_anchor
-    }
-
-    /// Records where the confirmation dialog should be anchored.
-    pub fn set_confirmation_anchor(&mut self, anchor: egui::Pos2) {
-        self.confirmation_anchor = Some(anchor);
-    }
-
-    /// Confirms the pending destructive action.
-    pub fn confirm_action(&mut self) {
-        self.confirmation_anchor = None;
-        if let Some(action) = self.confirmation.take() {
-            self.perform_action(action);
-        }
-    }
-
-    /// Dismisses the pending destructive action.
-    pub fn dismiss_confirmation(&mut self) {
-        self.confirmation = None;
-        self.confirmation_anchor = None;
-    }
-
-    /// Runs an action, asking first when it is destructive.
-    pub fn request_action(&mut self, action: DownloadAction) {
-        match action {
-            DownloadAction::OpenFile(_) | DownloadAction::OpenFolder(_) => {
-                self.perform_action(action);
-            }
-            _ if action.confirmation().is_some() => self.confirmation = Some(action),
-            _ => self.perform_action(action),
-        }
     }
 
     /// Opens the manual URL dialog.
@@ -848,122 +535,6 @@ impl ViewModel {
         });
     }
 
-    /// Returns the address field mutably.
-    pub fn browser_input_mut(&mut self) -> &mut String {
-        &mut self.browser.input
-    }
-
-    /// Returns the last loaded page URL.
-    #[must_use]
-    pub fn current_url(&self) -> &str {
-        &self.browser.current_url
-    }
-
-    /// Returns whether the embedded browser is enabled.
-    #[must_use]
-    pub fn webview_enabled(&self) -> bool {
-        self.current_config.webview_enabled
-    }
-
-    /// Returns whether the webview failed to start.
-    #[must_use]
-    pub fn webview_failed(&self) -> bool {
-        self.browser.failed
-    }
-
-    /// Returns whether the current page is loading.
-    #[must_use]
-    pub fn webview_loading(&self) -> bool {
-        self.browser.loading
-    }
-
-    /// Returns the visited pages, newest first.
-    #[must_use]
-    pub fn history_entries(&self) -> &[HistoryEntry] {
-        &self.history
-    }
-
-    /// Returns whether the history column is shown.
-    #[must_use]
-    pub fn history_open(&self) -> bool {
-        self.history_open
-    }
-
-    /// Shows or hides the history column.
-    pub fn toggle_history(&mut self) {
-        self.history_open = !self.history_open;
-    }
-
-    /// Returns the directory that holds the embedded browser profile.
-    #[must_use]
-    pub fn webview_data_dir(&self) -> &std::path::Path {
-        &self.webview_data_dir
-    }
-
-    /// Navigates to a visited page and closes the history column.
-    pub fn navigate_to(&mut self, url: &str) {
-        let Some(url) = resolve_address(url) else {
-            return;
-        };
-        self.browser.input = url.clone();
-        self.browser.commands.push(BrowserCommand::Navigate(url));
-        self.history_open = false;
-    }
-
-    /// Queues navigation to the address field.
-    pub fn navigate(&mut self) {
-        let Some(url) = resolve_address(&self.browser.input) else {
-            return;
-        };
-        self.browser.input = url.clone();
-        self.browser.commands.push(BrowserCommand::Navigate(url));
-    }
-
-    /// Queues a back navigation.
-    pub fn go_back(&mut self) {
-        self.browser.commands.push(BrowserCommand::Back);
-    }
-
-    /// Queues a forward navigation.
-    pub fn go_forward(&mut self) {
-        self.browser.commands.push(BrowserCommand::Forward);
-    }
-
-    /// Queues a reload.
-    pub fn reload(&mut self) {
-        self.browser.commands.push(BrowserCommand::Reload);
-    }
-
-    /// Queues a request to return focus to the parent window.
-    pub fn focus_parent(&mut self) {
-        self.browser.commands.push(BrowserCommand::FocusParent);
-    }
-
-    /// Opens the confirmation dialog for the current page URL.
-    pub fn download_current_page(&mut self) {
-        let url = self.browser.current_url.clone();
-        if url.is_empty() {
-            return;
-        }
-        self.push_pending(url);
-    }
-
-    /// Returns and clears pending webview commands.
-    pub fn take_browser_commands(&mut self) -> Vec<BrowserCommand> {
-        std::mem::take(&mut self.browser.commands)
-    }
-
-    /// Returns a sender for webview callbacks.
-    #[must_use]
-    pub fn browser_sender(&self) -> Sender<BrowserMessage> {
-        self.browser_sender.clone()
-    }
-
-    /// Marks the webview as unavailable after a creation or navigation failure.
-    pub fn report_webview_failure(&mut self) {
-        self.browser.failed = true;
-    }
-
     /// Refreshes snapshots from every background source.
     pub fn poll(&mut self) {
         self.poll_browser_messages();
@@ -986,168 +557,14 @@ impl ViewModel {
         self.downloads_service.flush()
     }
 
-    fn poll_browser_messages(&mut self) {
-        while let Ok(message) = self.browser_messages.try_recv() {
-            match message {
-                BrowserMessage::LoadStarted => self.browser.loading = true,
-                BrowserMessage::Loaded(url) => {
-                    self.browser.loading = false;
-                    self.browser.input.clone_from(&url);
-                    self.browser.current_url = url;
-                    self.record_visit();
-                    let url = self.browser.current_url.clone();
-                    self.browser.commands.push(BrowserCommand::FetchTitle(url));
-                }
-                BrowserMessage::Title { url, title } => {
-                    if self.history_service.update_title(&url, &title) {
-                        self.history = self.history_service.entries();
-                        self.persist_history();
-                    }
-                }
-                BrowserMessage::DownloadRequested(url) => self.push_pending(url),
-            }
-        }
-    }
-
-    fn record_visit(&mut self) {
-        let url = self.browser.current_url.clone();
-        if self.history_service.record(&url, None) {
-            self.history = self.history_service.entries();
-            self.persist_history();
-        }
-    }
-
-    fn persist_history(&self) {
-        let history = Arc::clone(&self.history_service);
-        self.runtime.spawn_blocking(move || {
-            if let Err(error) = history.persist() {
-                tracing::warn!(
-                    error = %format_error_chain(&error),
-                    "browser history could not be saved"
-                );
-            }
-        });
-    }
-
-    fn poll_events(&mut self) {
-        while let Some(event) = self.events.try_recv() {
-            let any = event.as_any();
-            if let Some(changed) = any.downcast_ref::<SettingsChanged>() {
-                self.apply_snapshot(changed.snapshot.clone());
-            } else if let Some(warning) = any.downcast_ref::<ConfigWarning>() {
-                self.show_toast(&warning.key, ToastKind::Error);
-            } else if let Some(failed) = any.downcast_ref::<DownloadFailed>() {
-                self.show_toast(&failed.message_key, ToastKind::Error);
-                self.refresh_downloads();
-            } else if any.downcast_ref::<DownloadCompleted>().is_some() {
-                self.show_toast("downloads.state.completed", ToastKind::Success);
-                self.refresh_downloads();
-            } else if any.downcast_ref::<QueueChanged>().is_some() {
-                self.refresh_downloads();
-            }
-        }
-    }
-
-    fn poll_progress(&mut self) {
-        let running = self.screen == Screen::Downloads
-            && self.downloads.iter().any(|download| {
-                matches!(
-                    download.state,
-                    DownloadState::Running | DownloadState::Pausing
-                )
-            });
-        if self.progress_poll.should_refresh(running, Instant::now()) {
-            self.refresh_downloads();
-        }
-    }
-
-    fn poll_outcomes(&mut self) {
-        while let Ok(outcome) = self.outcomes.try_recv() {
-            match outcome.result {
-                Ok(()) => {
-                    if let Some(key) = outcome.success_key {
-                        self.show_toast(key, ToastKind::Success);
-                    }
-                }
-                Err(error) => {
-                    tracing::error!(
-                        command = %outcome.command,
-                        error = %format_error_chain(&error),
-                        "command failed"
-                    );
-                    let key = command_error_key(&error).to_owned();
-                    self.show_toast(&key, ToastKind::Error);
-                }
-            }
-        }
-    }
-
-    fn poll_previews(&mut self) {
-        let mut failures: Vec<String> = Vec::new();
-        while let Ok(outcome) = self.preview_outcomes.try_recv() {
-            let Some(pending) = self
-                .pending
-                .iter_mut()
-                .find(|pending| pending.token == outcome.token)
-            else {
-                continue;
-            };
-            match outcome.result {
-                Ok(preview) => pending.apply_preview(&preview),
-                Err(error) => {
-                    tracing::warn!(
-                        error = %format_error_chain(&error),
-                        "download preview failed"
-                    );
-                    failures.push(command_error_key(&error).to_owned());
-                    pending.fail_preview();
-                }
-            }
-        }
-        for key in failures {
-            self.show_toast(&key, ToastKind::Error);
-        }
-    }
-
-    fn poll_folder_choices(&mut self) {
-        while let Ok((token, choice)) = self.folder_choices.try_recv() {
-            self.folder_picker_open = false;
-            let Some(directory) = choice else {
-                continue;
-            };
-            let belongs_to_pending = self
-                .pending
-                .front()
-                .is_some_and(|pending| pending.token == token);
-            if !belongs_to_pending {
-                continue;
-            }
-            let unchanged = match self.pending.front() {
-                Some(pending) => pending.directory == directory,
-                None => true,
-            };
-            if unchanged {
-                continue;
-            }
-            if let Some(pending) = self.pending.front_mut() {
-                pending.directory = directory;
-            }
-        }
-    }
-
-    fn apply_snapshot(&mut self, snapshot: SettingsSnapshot) {
-        self.current_config = snapshot.clone();
-        self.draft_config = snapshot;
-    }
-
     fn refresh_downloads(&mut self) {
         let mut downloads = self.downloads_service.downloads();
         downloads.reverse();
         self.downloads = downloads;
         let selectable = self.selectable_ids();
-        self.selected.retain(|id| selectable.contains(id));
-        if self.selected.is_empty() {
-            self.selection_dialog_open = false;
+        self.selection.selected.retain(|id| selectable.contains(id));
+        if self.selection.selected.is_empty() {
+            self.selection.dialog_open = false;
         }
     }
 
@@ -1187,57 +604,6 @@ impl ViewModel {
         let id = command.id();
         if self.command_sender.send((command, success_key)).is_err() {
             tracing::warn!(command = %id, "command queue receiver is closed");
-        }
-    }
-
-    fn push_pending(&mut self, url: String) {
-        if self.pending.iter().any(|pending| pending.url == url) {
-            return;
-        }
-        let token = self.next_preview_token();
-        self.pending.push_back(PendingDownload::from_url(
-            url,
-            self.downloads_dir.clone(),
-            token,
-            self.current_config.segment_count,
-        ));
-        self.request_preview(token);
-    }
-
-    fn next_preview_token(&mut self) -> u64 {
-        self.preview_tokens = self.preview_tokens.wrapping_add(1);
-        self.preview_tokens
-    }
-
-    fn request_preview(&self, token: u64) {
-        let Some(pending) = self.pending.iter().find(|pending| pending.token == token) else {
-            return;
-        };
-        let url = pending.url.clone();
-        let directory = pending.directory.clone();
-        let service = Arc::clone(&self.downloads_service);
-        let sender = self.preview_sender.clone();
-        self.runtime.spawn(async move {
-            let result = service.preview(&url, &directory).await;
-            let _ = sender.send(PreviewOutcome { token, result });
-        });
-    }
-
-    fn show_toast(&mut self, key: &str, kind: ToastKind) {
-        self.toast = Some(Toast {
-            key: key.to_owned(),
-            kind,
-            shown_at: Instant::now(),
-        });
-    }
-
-    fn expire_toast(&mut self) {
-        let expired = self
-            .toast
-            .as_ref()
-            .is_some_and(|toast| toast.shown_at.elapsed() > TOAST_LIFETIME);
-        if expired {
-            self.toast = None;
         }
     }
 }
