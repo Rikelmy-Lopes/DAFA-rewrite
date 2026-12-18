@@ -352,7 +352,13 @@ impl StoragePort for StdStorage {
         let file = fs::OpenOptions::new()
             .write(true)
             .open(path)
-            .map_err(|error| storage_error("open", path, &error))?;
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    StorageError::NotFound(path.display().to_string())
+                } else {
+                    storage_error("open", path, &error)
+                }
+            })?;
         file.set_len(size)
             .map_err(|error| storage_error("truncate", path, &error))
     }
@@ -459,6 +465,16 @@ mod tests {
         drop(writer);
 
         assert_eq!(std::fs::read(&path).expect("read"), b"abcdef");
+    }
+
+    #[test]
+    fn std_storage_truncate_reports_a_missing_file() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("absent.bin.part");
+
+        let result = StdStorage.truncate(&path, 0);
+
+        assert!(matches!(result, Err(StorageError::NotFound(_))));
     }
 
     #[test]

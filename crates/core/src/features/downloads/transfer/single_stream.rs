@@ -383,4 +383,26 @@ mod tests {
 
         assert!(matches!(result, Err(TransferError::Cancelled)));
     }
+
+    #[tokio::test]
+    async fn first_download_creates_a_missing_destination() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let destination = directory.path().join("file.bin.part");
+        let storage = crate::ports::fs::StdStorage;
+        let http = FakeHttp {
+            status: 200,
+            body: b"hello".to_vec(),
+            requested_range: std::sync::Mutex::new(None),
+        };
+        let cancel = AtomicBool::new(false);
+        let mut request = request(Some(5), 0);
+        request.destination = destination.clone();
+
+        let written = run(&http, &storage, &request, &cancel, None, &mut |_| {})
+            .await
+            .expect("transfer");
+
+        assert_eq!(written, 5);
+        assert_eq!(std::fs::read(&destination).expect("read"), b"hello");
+    }
 }
