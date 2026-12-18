@@ -132,7 +132,10 @@ impl DownloadsService {
             url,
             destination,
             filename,
-            self.shared.segment_count.load(Ordering::Relaxed),
+            command
+                .segment_count
+                .unwrap_or_else(|| self.shared.segment_count.load(Ordering::Relaxed))
+                .max(1),
             self.shared.clock.now(),
         );
         download.progress = Progress::new(target.total_size);
@@ -527,6 +530,24 @@ mod tests {
         assert_eq!(preview.filename, "file-1.bin");
         assert_eq!(preview.total_size, Some(5));
         assert!(fixture.service.downloads().is_empty());
+    }
+
+    #[tokio::test]
+    async fn segment_override_applies_only_to_one_download() {
+        let fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 1);
+        fixture.service.set_segment_count(6);
+        let mut first = enqueue("https://example.test/first.bin");
+        first.mode = EnqueueMode::Hold;
+        first.segment_count = Some(8);
+        let mut second = enqueue("https://example.test/second.bin");
+        second.mode = EnqueueMode::Hold;
+
+        fixture.service.apply(&first).await.expect("first");
+        fixture.service.apply(&second).await.expect("second");
+
+        let downloads = fixture.service.downloads();
+        assert_eq!(downloads[0].segments_max, 8);
+        assert_eq!(downloads[1].segments_max, 6);
     }
 
     #[tokio::test]

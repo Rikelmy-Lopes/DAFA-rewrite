@@ -171,7 +171,7 @@ impl Theme {
                 },
                 dialogs: Dialogs {
                     manual_url: Vec2::new(520.0, 220.0),
-                    download: Vec2::new(560.0, 340.0),
+                    download: Vec2::new(560.0, 400.0),
                     download_extension_width: 88.0,
                     download_name_min_width: 160.0,
                 },

@@ -74,14 +74,20 @@ pub fn show(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) {
             ui.end_row();
 
             ui.label(max_concurrent);
-            ui.add(
-                egui::DragValue::new(&mut draft.max_concurrent_downloads)
-                    .range(1..=MAX_CONCURRENT_LIMIT),
-            );
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::Slider::new(
+                        &mut draft.max_concurrent_downloads,
+                        1..=MAX_CONCURRENT_LIMIT,
+                    )
+                    .show_value(false),
+                );
+                ui.label(draft.max_concurrent_downloads.to_string());
+            });
             ui.end_row();
 
             ui.label(segments);
-            ui.add(egui::DragValue::new(&mut draft.segment_count).range(1..=SEGMENT_LIMIT));
+            segment_slider(ui, &mut draft.segment_count);
             ui.end_row();
 
             ui.label(speed);
@@ -141,6 +147,14 @@ pub fn show(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) {
     ui.label(
         RichText::new(view_model.translate("settings.runtime_hint")).color(theme.palette.muted),
     );
+}
+
+/// Shows the segment count control shared by Settings and the download dialog.
+pub(super) fn segment_slider(ui: &mut egui::Ui, count: &mut u32) {
+    ui.horizontal(|ui| {
+        ui.add(egui::Slider::new(count, 1..=SEGMENT_LIMIT).show_value(false));
+        ui.label(count.to_string());
+    });
 }
 
 fn log_level_label<'a>(level: LogLevel, options: &[(LogLevel, &'a String); 5]) -> &'a str {

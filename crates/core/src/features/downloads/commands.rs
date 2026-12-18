@@ -25,6 +25,8 @@ pub struct EnqueueDownload {
     pub directory: Option<PathBuf>,
     /// Final filename; resolved from the response when absent.
     pub filename: Option<String>,
+    /// Overrides the default segment count for this download only.
+    pub segment_count: Option<u32>,
     /// Whether the scheduler may start the transfer.
     pub mode: EnqueueMode,
 }
@@ -40,6 +42,7 @@ impl EnqueueDownload {
             url: url.into(),
             directory: None,
             filename: None,
+            segment_count: None,
             mode: EnqueueMode::Start,
         }
     }

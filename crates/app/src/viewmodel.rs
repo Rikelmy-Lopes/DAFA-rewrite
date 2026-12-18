@@ -182,6 +182,8 @@ pub struct PendingDownload {
     pub extension: String,
     /// Total size reported by the server.
     pub size_bytes: Option<u64>,
+    /// Segment count selected for this download.
+    pub segment_count: u32,
     resolving: bool,
     focus: bool,
     /// Identifies the preview request that owns the current state.
@@ -189,7 +191,7 @@ pub struct PendingDownload {
 }
 
 impl PendingDownload {
-    fn from_url(url: String, directory: PathBuf, token: u64) -> Self {
+    fn from_url(url: String, directory: PathBuf, token: u64, segment_count: u32) -> Self {
         let (file_name, extension) = split_extension(&preview_name(&url));
         Self {
             url,
@@ -197,6 +199,7 @@ impl PendingDownload {
             file_name,
             extension,
             size_bytes: None,
+            segment_count,
             resolving: true,
             focus: true,
             token,
@@ -790,6 +793,7 @@ impl ViewModel {
             url: pending.url.clone(),
             directory: Some(pending.directory.clone()),
             filename: Some(filename),
+            segment_count: Some(pending.segment_count),
             mode,
         };
         self.pending.pop_front();
@@ -1195,6 +1199,7 @@ impl ViewModel {
             url,
             self.downloads_dir.clone(),
             token,
+            self.current_config.segment_count,
         ));
         self.request_preview(token);
     }
@@ -1318,6 +1323,7 @@ mod tests {
             "https://example.test/file.bin".to_owned(),
             PathBuf::from("downloads"),
             1,
+            4,
         );
 
         pending.set_file_name("renamed");
@@ -1332,6 +1338,7 @@ mod tests {
             "https://example.test/file".to_owned(),
             PathBuf::from("downloads"),
             1,
+            4,
         );
 
         pending.set_file_name("renamed");

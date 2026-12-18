@@ -126,6 +126,7 @@ impl eframe::App for DafaApp {
             file_name: self.view_model.translate("download.dialog.file_name"),
             extension: self.view_model.translate("download.dialog.extension"),
             size: self.view_model.translate("download.dialog.size"),
+            segments: self.view_model.translate("settings.segment_count"),
             location: self.view_model.translate("download.dialog.location"),
             copy: self.view_model.translate("download.dialog.copy"),
             change_folder: self.view_model.translate("download.dialog.change_folder"),

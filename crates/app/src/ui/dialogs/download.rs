@@ -20,6 +20,8 @@ pub struct DownloadLabels {
     pub extension: String,
     /// Size field label.
     pub size: String,
+    /// Label for this download's segment count.
+    pub segments: String,
     /// Destination field label.
     pub location: String,
     /// Copy button label.
@@ -130,6 +132,26 @@ pub fn show(
                         &labels.size_unknown,
                     )));
                 }
+            });
+            ui.add_space(theme.spacing.xs);
+
+            field_label(ui, &labels.segments, theme);
+            ui.scope(|ui| {
+                // Reserve two digits so dragging past 9 doesn't resize the track.
+                let value_width = ui
+                    .painter()
+                    .layout_no_wrap(
+                        "88".into(),
+                        egui::TextStyle::Body.resolve(ui.style()),
+                        theme.palette.text,
+                    )
+                    .size()
+                    .x;
+                ui.spacing_mut().slider_width =
+                    (ui.available_width() - value_width - ui.spacing().item_spacing.x).max(0.0);
+                // The default rail matches the dialog surface.
+                ui.visuals_mut().widgets.inactive.bg_fill = theme.palette.muted;
+                crate::ui::settings::segment_slider(ui, &mut pending.segment_count);
             });
             ui.add_space(theme.spacing.xs);
 
