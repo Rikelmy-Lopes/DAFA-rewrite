@@ -1,0 +1,1136 @@
+//! Download command use cases and state transitions.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+use crate::dispatch::CommandError;
+use crate::features::downloads::commands::{
+    EnqueueDownload, EnqueueMode, RemoveDownloads, RemoveFiles,
+};
+use crate::features::downloads::error::DownloadError;
+use crate::features::downloads::events::{
+    DownloadCancelled, DownloadPaused, DownloadQueued, DownloadRemoved, DownloadResumed,
+};
+use crate::features::downloads::filename_resolver::{resolve_available_filename, resolve_target};
+use crate::features::downloads::model::download::Download;
+use crate::features::downloads::model::progress::Progress;
+use crate::features::downloads::model::state::{DownloadState, TransitionError};
+use crate::features::downloads::service::runner::{checkpoint_bytes, start_ready, Shared};
+use crate::features::downloads::service::{DownloadPreview, DownloadsService};
+use crate::features::downloads::url::parse_source;
+use crate::ids::DownloadId;
+use crate::logging::{format_error_chain, redact_url};
+
+/// File cleanup selected for one removal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemovalPolicy {
+    /// Existing row action: completed files are deleted, partial data is deleted.
+    Row,
+    /// Keep a completed destination; delete temporary data.
+    KeepDestination,
+    /// Delete the destination and temporary data.
+    DeleteDestination,
+}
+
+impl DownloadsService {
+    /// Returns every destination and incomplete path currently owned by the
+    /// queue.
+    fn occupied_paths(&self) -> Result<HashSet<PathBuf>, DownloadError> {
+        let Ok(queue) = self.shared.queue.lock() else {
+            return Err(DownloadError::Storage("queue lock poisoned".to_owned()));
+        };
+        Ok(queue
+            .ordered()
+            .iter()
+            .flat_map(|download| [download.destination.clone(), download.part_path()])
+            .collect())
+    }
+
+    /// Resolves the filename and size a link would use without queueing it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed [`CommandError`] when the URL is invalid or the server
+    /// metadata cannot be read.
+    pub async fn preview(
+        &self,
+        url: &str,
+        directory: &Path,
+    ) -> Result<DownloadPreview, CommandError> {
+        let url = parse_source(url)?;
+        let occupied = self.occupied_paths().map_err(command_error)?;
+        let target = resolve_target(
+            self.shared.http.as_ref(),
+            &url,
+            directory,
+            self.shared.probe.as_ref(),
+            &occupied,
+        )
+        .await
+        .map_err(|error| {
+            tracing::warn!(
+                url = %redact_url(&url),
+                directory = %directory.display(),
+                error = %format_error_chain(&error),
+                "download preview could not be resolved"
+            );
+            CommandError::rejected(error.message_key(), error.to_string())
+        })?;
+        Ok(DownloadPreview {
+            filename: target.filename,
+            total_size: target.total_size,
+        })
+    }
+
+    pub(super) async fn enqueue(&self, command: &EnqueueDownload) -> Result<(), CommandError> {
+        let url = parse_source(&command.url)?;
+        let directory = command
+            .directory
+            .clone()
+            .unwrap_or_else(|| self.shared.directory.clone());
+        let occupied = self.occupied_paths().map_err(command_error)?;
+        // The HEAD runs outside the gate so one unresponsive server cannot stall
+        // every later enqueue. The gate is taken only for the queue mutation.
+        let target = resolve_target(
+            self.shared.http.as_ref(),
+            &url,
+            &directory,
+            self.shared.probe.as_ref(),
+            &occupied,
+        )
+        .await
+        .map_err(|error| {
+            tracing::warn!(
+                url = %redact_url(&url),
+                directory = %directory.display(),
+                error = %format_error_chain(&error),
+                "download was rejected because its destination could not be resolved"
+            );
+            CommandError::rejected(error.message_key(), error.to_string())
+        })?;
+        let _enqueue = self.shared.enqueue_gate.lock().await;
+        // Re-read the queue because another enqueue may have finished while the
+        // HEAD was in flight.
+        let occupied = self.occupied_paths().map_err(command_error)?;
+        let id = self.shared.ids.next_id();
+        let filename = match command.filename.as_deref() {
+            Some(requested) => {
+                resolve_available_filename(requested, &directory, &*self.shared.probe, &occupied)?
+            }
+            None => resolve_available_filename(
+                &target.filename,
+                &directory,
+                &*self.shared.probe,
+                &occupied,
+            )?,
+        };
+        let destination = directory.join(&filename);
+        let mut download = Download::new(
+            id,
+            url,
+            destination,
+            filename,
+            self.shared.segment_count.load(Ordering::Relaxed),
+            self.shared.clock.now(),
+        );
+        download.progress = Progress::new(target.total_size);
+        download.supports_ranges = target.supports_ranges;
+        if command.mode == EnqueueMode::Start {
+            if let Err(error) =
+                download.transition_to(DownloadState::Queued, self.shared.clock.now())
+            {
+                return Err(command_error(DownloadError::InvalidTransition(error)));
+            }
+        }
+        tracing::info!(
+            id = %id,
+            url = %redact_url(&download.source_url),
+            filename = %download.filename,
+            destination = %download.destination.display(),
+            state = ?download.state,
+            "download enqueued"
+        );
+        {
+            let Ok(mut queue) = self.shared.queue.lock() else {
+                return Err(DownloadError::Storage("queue lock poisoned".to_owned()).into());
+            };
+            queue.add(download);
+            self.shared.save_queue(&queue).map_err(command_error)?;
+        }
+        self.shared.publish(Arc::new(DownloadQueued { id }));
+        self.shared.publish_queue_changed();
+        if command.mode == EnqueueMode::Start {
+            start_ready(&self.shared);
+        }
+        Ok(())
+    }
+
+    pub(super) fn pause(&self, id: DownloadId) -> Result<(), DownloadError> {
+        {
+            let Ok(mut queue) = self.shared.queue.lock() else {
+                return Err(DownloadError::Storage("queue lock poisoned".to_owned()));
+            };
+            let now = self.shared.clock.now();
+            let Some(download) = queue.get_mut(id) else {
+                return Err(DownloadError::NotFound(id));
+            };
+            let previous = download.state;
+            let next = match previous {
+                DownloadState::Running => DownloadState::Pausing,
+                DownloadState::Queued => DownloadState::Paused,
+                _ => {
+                    return Err(DownloadError::InvalidTransition(TransitionError {
+                        from: previous,
+                        to: DownloadState::Paused,
+                    }));
+                }
+            };
+            download.transition_to(next, now)?;
+            if next == DownloadState::Pausing {
+                self.shared.request_cancel(id);
+            } else {
+                self.shared.publish(Arc::new(DownloadPaused { id }));
+            }
+            if let Err(error) = self.shared.save_queue(&queue) {
+                tracing::warn!(
+                    id = %id,
+                    state = ?next,
+                    error = %format_error_chain(&error),
+                    "download state could not be saved"
+                );
+            }
+        }
+        self.shared.publish_queue_changed();
+        tracing::info!(id = %id, "download paused");
+        Ok(())
+    }
+
+    pub(super) fn resume(&self, id: DownloadId) -> Result<(), DownloadError> {
+        self.transition(id, DownloadState::Queued, |shared, _download, _previous| {
+            shared.publish(Arc::new(DownloadResumed { id }));
+        })?;
+        tracing::info!(id = %id, "download resumed");
+        start_ready(&self.shared);
+        Ok(())
+    }
+
+    pub(super) fn cancel(&self, id: DownloadId, publish: bool) -> Result<(), DownloadError> {
+        self.transition(
+            id,
+            DownloadState::Cancelled,
+            |shared, _download, _previous| {
+                shared.request_cancel(id);
+                if publish {
+                    shared.publish(Arc::new(DownloadCancelled { id }));
+                }
+            },
+        )?;
+        tracing::info!(id = %id, cancelled_by_user = publish, "download cancelled");
+        Ok(())
+    }
+
+    pub(super) fn retry(&self, id: DownloadId) -> Result<(), DownloadError> {
+        self.transition(id, DownloadState::Queued, |shared, download, _previous| {
+            let checkpoint = checkpoint_bytes(shared, download);
+            let total = download.progress.total();
+            let elapsed = download.progress.elapsed();
+            let speed = download.progress.speed();
+            if let Err(error) = download.progress.reset(checkpoint, total, elapsed, speed) {
+                tracing::warn!(
+                    id = %id,
+                    error = %format_error_chain(&error),
+                    "retry progress could not be reset"
+                );
+            }
+            download.last_error = None;
+            shared.forget_cancel(id);
+            shared.publish(Arc::new(DownloadQueued { id }));
+        })?;
+        tracing::info!(id = %id, "download queued for retry from its saved offset");
+        start_ready(&self.shared);
+        Ok(())
+    }
+
+    pub(super) fn remove(&self, id: DownloadId) -> Result<(), DownloadError> {
+        self.remove_with_policy(id, RemovalPolicy::Row)
+    }
+
+    pub(super) fn remove_selected(&self, command: &RemoveDownloads) -> Result<(), DownloadError> {
+        let policy = match command.files {
+            RemoveFiles::KeepDestination => RemovalPolicy::KeepDestination,
+            RemoveFiles::DeleteDestination => RemovalPolicy::DeleteDestination,
+        };
+        for id in &command.ids {
+            self.remove_with_policy(*id, policy)?;
+        }
+        Ok(())
+    }
+
+    fn remove_with_policy(
+        &self,
+        id: DownloadId,
+        policy: RemovalPolicy,
+    ) -> Result<(), DownloadError> {
+        let removed = {
+            let Ok(mut queue) = self.shared.queue.lock() else {
+                return Err(DownloadError::Storage("queue lock poisoned".to_owned()));
+            };
+            let Some(download) = queue.get(id) else {
+                return Err(DownloadError::NotFound(id));
+            };
+            if download.state == DownloadState::Pausing {
+                return Err(DownloadError::InvalidTransition(TransitionError {
+                    from: DownloadState::Pausing,
+                    to: DownloadState::Cancelled,
+                }));
+            }
+            self.shared.request_cancel(id);
+            let removed = queue.remove(id);
+            if removed.is_some() {
+                self.shared.save_queue(&queue)?;
+            }
+            removed
+        };
+        let Some(download) = removed else {
+            return Err(DownloadError::NotFound(id));
+        };
+        let delete_destination = match policy {
+            RemovalPolicy::Row => download.state == DownloadState::Completed,
+            RemovalPolicy::KeepDestination => false,
+            RemovalPolicy::DeleteDestination => true,
+        };
+        let delete_partial = match policy {
+            RemovalPolicy::Row => download.state != DownloadState::Completed,
+            RemovalPolicy::KeepDestination | RemovalPolicy::DeleteDestination => true,
+        };
+        if delete_destination {
+            self.delete_file(
+                id,
+                &download.destination,
+                "destination file could not be deleted",
+            );
+        }
+        if delete_partial {
+            self.delete_file(
+                id,
+                &download.part_path(),
+                "partial download could not be deleted",
+            );
+        }
+        if let Err(error) = self.shared.segments.delete(id) {
+            tracing::warn!(
+                id = %id,
+                error = %format_error_chain(&error),
+                "segment state could not be deleted"
+            );
+        }
+        self.shared.forget_cancel(id);
+        self.shared.forget_activity(id);
+        self.shared.bandwidth.unregister(id);
+        tracing::info!(id = %id, "download removed");
+        self.shared.publish(Arc::new(DownloadRemoved { id }));
+        self.shared.publish_queue_changed();
+        start_ready(&self.shared);
+        Ok(())
+    }
+
+    pub(super) fn delete_file(&self, id: DownloadId, path: &Path, message: &'static str) {
+        if let Err(error) = self.shared.storage.delete(path) {
+            tracing::warn!(
+                id = %id,
+                path = %path.display(),
+                error = %format_error_chain(&error),
+                reason = message,
+                "download file could not be deleted"
+            );
+        }
+    }
+
+    pub(super) fn set_bandwidth_limit(
+        &self,
+        id: DownloadId,
+        limit: Option<u64>,
+    ) -> Result<(), DownloadError> {
+        if limit == Some(0) {
+            return Err(DownloadError::InvalidValue(
+                "a per-download bandwidth limit must be positive".to_owned(),
+            ));
+        }
+        let Ok(mut queue) = self.shared.queue.lock() else {
+            return Err(DownloadError::Storage("queue lock poisoned".to_owned()));
+        };
+        let Some(download) = queue.get_mut(id) else {
+            return Err(DownloadError::NotFound(id));
+        };
+        let running = download.state == DownloadState::Running;
+        download.bandwidth_limit = limit;
+        download.updated_at = self.shared.clock.now();
+        if running {
+            self.shared.bandwidth.set_download_limit(id, limit);
+        }
+        self.shared.save_queue(&queue)
+    }
+
+    pub(super) fn transition(
+        &self,
+        id: DownloadId,
+        next: DownloadState,
+        after: impl FnOnce(&Shared, &mut Download, DownloadState),
+    ) -> Result<(), DownloadError> {
+        let updated = {
+            let Ok(mut queue) = self.shared.queue.lock() else {
+                return Err(DownloadError::Storage("queue lock poisoned".to_owned()));
+            };
+            let now = self.shared.clock.now();
+            let Some(download) = queue.get_mut(id) else {
+                return Err(DownloadError::NotFound(id));
+            };
+            let previous = download.state;
+            download.transition_to(next, now)?;
+            after(&self.shared, download, previous);
+            if let Err(error) = self.shared.save_queue(&queue) {
+                tracing::warn!(
+                    id = %id,
+                    state = ?next,
+                    error = %format_error_chain(&error),
+                    "download state could not be saved"
+                );
+            }
+            true
+        };
+        if updated {
+            self.shared.publish_queue_changed();
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn command_error(error: DownloadError) -> CommandError {
+    match &error {
+        DownloadError::NotFound(_) => {
+            CommandError::rejected(error.message_key(), error.to_string())
+        }
+        DownloadError::InvalidTransition(_) | DownloadError::InvalidValue(_) => {
+            CommandError::rejected(error.message_key(), error.to_string())
+        }
+        _ => CommandError::handler(error.message_key(), error.to_string()),
+    }
+}
+
+impl From<DownloadError> for CommandError {
+    fn from(error: DownloadError) -> Self {
+        command_error(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::{mpsc, Semaphore};
+
+    use super::*;
+    use crate::features::downloads::commands::{
+        CancelDownload, PauseDownload, RemoveDownload, ResumeDownload, RetryDownload,
+        SetDownloadBandwidthLimit,
+    };
+    use crate::features::downloads::service::test_support::*;
+    use crate::ports::fs::StoragePort;
+
+    #[tokio::test]
+    async fn enqueue_resolves_filename_queues_and_completes() {
+        let fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 1);
+        let mut events = fixture.events.subscribe();
+
+        fixture
+            .service
+            .apply(&enqueue("https://example.test/file.bin"))
+            .await
+            .expect("enqueue");
+
+        let running = fixture.service.downloads();
+        assert_eq!(running.len(), 1);
+        assert_eq!(running[0].filename, "file.bin");
+        assert_eq!(running[0].state, DownloadState::Running);
+        assert!(fixture.state.saves.load(Ordering::SeqCst) >= 2);
+
+        fixture.service.wait_for_idle().await;
+
+        let view = &fixture.service.downloads()[0];
+        assert_eq!(view.state, DownloadState::Completed);
+        assert_eq!(view.file_path(), destination());
+        assert_eq!(view.downloaded, 5);
+        assert_eq!(view.total, Some(5));
+        assert_eq!(
+            fixture.storage.contents(&destination()),
+            Some(b"hello".to_vec())
+        );
+        assert!(fixture.storage.contents(&part_destination()).is_none());
+        let names = drain(&mut events);
+        assert!(names.contains(&"DownloadQueued".to_owned()));
+        assert!(names.contains(&"DownloadStarted".to_owned()));
+        assert!(names.contains(&"DownloadCompleted".to_owned()));
+        assert!(names.contains(&"QueueChanged".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn stalled_head_does_not_block_other_enqueues() {
+        let (started, mut head_started) = mpsc::unbounded_channel();
+        let fixture = fixture(
+            MemoryHttp::new(vec![b"hello".to_vec()])
+                .blocking_head("https://example.test/slow.bin", started),
+            1,
+        );
+        let slow_service = fixture.service.clone();
+        let slow = tokio::spawn(async move {
+            slow_service
+                .apply(&enqueue("https://example.test/slow.bin"))
+                .await
+        });
+        let blocked = head_started.recv().await.expect("slow HEAD started");
+        assert_eq!(blocked, "https://example.test/slow.bin");
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            fixture
+                .service
+                .apply(&enqueue("https://example.test/fast.bin")),
+        )
+        .await;
+        slow.abort();
+
+        assert!(result.is_ok(), "second enqueue waited for the stalled HEAD");
+        result.expect("timeout").expect("enqueue");
+        assert!(fixture
+            .service
+            .downloads()
+            .iter()
+            .any(|view| view.filename == "fast.bin"));
+    }
+
+    #[tokio::test]
+    async fn preview_reports_the_resolved_filename_and_size_without_queueing() {
+        let fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 1);
+        fixture
+            .probe
+            .existing
+            .lock()
+            .expect("lock")
+            .insert(PathBuf::from("chosen").join("file.bin"));
+
+        let preview = fixture
+            .service
+            .preview("https://example.test/file.bin", Path::new("chosen"))
+            .await
+            .expect("preview");
+
+        assert_eq!(preview.filename, "file-1.bin");
+        assert_eq!(preview.total_size, Some(5));
+        assert!(fixture.service.downloads().is_empty());
+    }
+
+    #[tokio::test]
+    async fn hold_mode_adds_the_entry_in_added_without_starting() {
+        let fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 1);
+        let mut events = fixture.events.subscribe();
+        let mut command = enqueue("https://example.test/file.bin");
+        command.mode = EnqueueMode::Hold;
+
+        fixture.service.apply(&command).await.expect("enqueue");
+        fixture.service.wait_for_idle().await;
+
+        let downloads = fixture.service.downloads();
+        assert_eq!(downloads[0].state, DownloadState::Added);
+        assert_eq!(downloads[0].file_path(), part_destination());
+        assert_eq!(fixture.storage.contents(&destination()), None);
+        assert!(fixture.storage.contents(&part_destination()).is_none());
+        let names = drain(&mut events);
+        assert!(!names.contains(&"DownloadStarted".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn resume_starts_an_added_download() {
+        let fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 1);
+        let mut command = enqueue("https://example.test/file.bin");
+        command.mode = EnqueueMode::Hold;
+        fixture.service.apply(&command).await.expect("enqueue");
+        let id = fixture.service.downloads()[0].id;
+        assert_eq!(
+            fixture.service.download(id).map(|view| view.state),
+            Some(DownloadState::Added)
+        );
+
+        fixture
+            .service
+            .apply(&ResumeDownload { id })
+            .await
+            .expect("resume");
+        fixture.service.wait_for_idle().await;
+
+        let view = fixture.service.download(id).expect("download");
+        assert_eq!(view.state, DownloadState::Completed);
+        assert_eq!(
+            fixture.storage.contents(&destination()),
+            Some(b"hello".to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_queued_downloads_receive_distinct_destinations() {
+        let fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 1);
+        let mut command = enqueue("https://example.test/file.bin");
+        command.mode = EnqueueMode::Hold;
+
+        fixture
+            .service
+            .apply(&command)
+            .await
+            .expect("first enqueue");
+        fixture
+            .service
+            .apply(&command)
+            .await
+            .expect("second enqueue");
+
+        let downloads = fixture.service.downloads();
+        assert_eq!(downloads.len(), 2);
+        assert_eq!(downloads[0].filename, "file.bin");
+        assert_eq!(downloads[0].destination, destination());
+        assert_eq!(downloads[1].filename, "file-1.bin");
+        assert_eq!(
+            downloads[1].destination,
+            PathBuf::from("downloads").join("file-1.bin")
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_explicit_filenames_avoid_queued_destinations() {
+        let fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 1);
+        let mut command = enqueue("https://example.test/file.bin");
+        command.mode = EnqueueMode::Hold;
+        command.filename = Some("renamed.bin".to_owned());
+
+        fixture
+            .service
+            .apply(&command)
+            .await
+            .expect("first enqueue");
+        fixture
+            .service
+            .apply(&command)
+            .await
+            .expect("second enqueue");
+
+        let downloads = fixture.service.downloads();
+        assert_eq!(downloads[0].filename, "renamed.bin");
+        assert_eq!(downloads[1].filename, "renamed-1.bin");
+    }
+
+    #[tokio::test]
+    async fn explicit_directory_and_filename_override_the_resolved_target() {
+        let fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 1);
+        let expected = PathBuf::from("chosen").join("renamed.bin");
+        let mut command = enqueue("https://example.test/file.bin");
+        command.directory = Some(PathBuf::from("chosen"));
+        command.filename = Some("renamed.bin".to_owned());
+
+        fixture.service.apply(&command).await.expect("enqueue");
+        fixture.service.wait_for_idle().await;
+
+        assert_eq!(fixture.service.downloads()[0].destination, expected);
+        assert_eq!(fixture.storage.contents(&expected), Some(b"hello".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn explicit_filename_also_avoids_an_existing_part_file() {
+        let fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 1);
+        fixture
+            .probe
+            .existing
+            .lock()
+            .expect("lock")
+            .insert(PathBuf::from("chosen").join("renamed.bin.part"));
+        let mut command = enqueue("https://example.test/file.bin");
+        command.directory = Some(PathBuf::from("chosen"));
+        command.filename = Some("renamed.bin".to_owned());
+
+        fixture.service.apply(&command).await.expect("enqueue");
+        fixture.service.wait_for_idle().await;
+
+        let view = &fixture.service.downloads()[0];
+        assert_eq!(view.filename, "renamed-1.bin");
+        assert_eq!(view.destination, PathBuf::from("chosen/renamed-1.bin"));
+        assert_eq!(
+            fixture
+                .storage
+                .contents(&PathBuf::from("chosen/renamed-1.bin")),
+            Some(b"hello".to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn preview_rejects_malformed_links() {
+        let fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 1);
+
+        let result = fixture
+            .service
+            .preview("not a url", Path::new("downloads"))
+            .await;
+
+        assert!(matches!(result, Err(CommandError::Rejected { .. })));
+    }
+
+    #[tokio::test]
+    async fn enqueue_rejects_unsupported_scheme_and_malformed_urls() {
+        let fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 1);
+
+        let scheme = fixture
+            .service
+            .apply(&enqueue("ftp://example.test/file.bin"))
+            .await;
+        let malformed = fixture.service.apply(&enqueue("not a url")).await;
+
+        assert!(matches!(scheme, Err(CommandError::Rejected { .. })));
+        assert!(matches!(malformed, Err(CommandError::Rejected { .. })));
+        assert!(fixture.service.downloads().is_empty());
+    }
+
+    #[tokio::test]
+    async fn pause_keeps_partial_data_and_state_for_resume() {
+        let (signal, mut first_chunk) = mpsc::unbounded_channel();
+        let gate = Arc::new(Semaphore::new(0));
+        let fixture = fixture(
+            MemoryHttp::new(vec![b"hello".to_vec(), b"world".to_vec()])
+                .gated(signal, Arc::clone(&gate)),
+            1,
+        );
+        fixture
+            .service
+            .apply(&enqueue("https://example.test/file.bin"))
+            .await
+            .expect("enqueue");
+        first_chunk.recv().await.expect("first chunk");
+        let id = fixture.service.downloads()[0].id;
+
+        fixture
+            .service
+            .apply(&PauseDownload { id })
+            .await
+            .expect("pause");
+        assert_eq!(
+            fixture.service.download(id).map(|view| view.state),
+            Some(DownloadState::Pausing)
+        );
+
+        gate.add_permits(1);
+        fixture.service.wait_for_idle().await;
+
+        let view = fixture.service.download(id).expect("download");
+        assert_eq!(view.state, DownloadState::Paused);
+        assert!(view.last_error.is_none());
+        assert_eq!(view.downloaded, 5);
+        assert!(fixture.storage.contents(&part_destination()).is_some());
+        assert!(fixture.storage.contents(&destination()).is_none());
+    }
+
+    #[tokio::test]
+    async fn pausing_rejects_resume_cancel_and_remove() {
+        let (signal, mut first_chunk) = mpsc::unbounded_channel();
+        let gate = Arc::new(Semaphore::new(0));
+        let fixture = fixture(
+            MemoryHttp::new(vec![b"hello".to_vec(), b"world".to_vec()])
+                .gated(signal, Arc::clone(&gate)),
+            1,
+        );
+        fixture
+            .service
+            .apply(&enqueue("https://example.test/file.bin"))
+            .await
+            .expect("enqueue");
+        first_chunk.recv().await.expect("first chunk");
+        let id = fixture.service.downloads()[0].id;
+        fixture
+            .service
+            .apply(&PauseDownload { id })
+            .await
+            .expect("pause");
+
+        let resume = fixture.service.apply(&ResumeDownload { id }).await;
+        let cancel = fixture.service.apply(&CancelDownload { id }).await;
+        let remove = fixture.service.apply(&RemoveDownload { id }).await;
+
+        assert!(matches!(resume, Err(CommandError::Rejected { .. })));
+        assert!(matches!(cancel, Err(CommandError::Rejected { .. })));
+        assert!(matches!(remove, Err(CommandError::Rejected { .. })));
+        assert_eq!(
+            fixture.service.download(id).map(|view| view.state),
+            Some(DownloadState::Pausing)
+        );
+
+        gate.add_permits(1);
+        fixture.service.wait_for_idle().await;
+        assert_eq!(
+            fixture.service.download(id).map(|view| view.state),
+            Some(DownloadState::Paused)
+        );
+    }
+
+    #[tokio::test]
+    async fn queued_pause_goes_directly_to_paused() {
+        let (signal, mut first_chunk) = mpsc::unbounded_channel();
+        let gate = Arc::new(Semaphore::new(0));
+        let fixture = fixture(
+            MemoryHttp::new(vec![b"hello".to_vec(), b"world".to_vec()])
+                .gated(signal, Arc::clone(&gate)),
+            1,
+        );
+        fixture
+            .service
+            .apply(&enqueue("https://example.test/file.bin"))
+            .await
+            .expect("first");
+        first_chunk.recv().await.expect("first chunk");
+        fixture
+            .service
+            .apply(&enqueue("https://example.test/second.bin"))
+            .await
+            .expect("second");
+        let id = fixture.service.downloads()[1].id;
+
+        fixture
+            .service
+            .apply(&PauseDownload { id })
+            .await
+            .expect("pause");
+
+        assert_eq!(
+            fixture.service.download(id).map(|view| view.state),
+            Some(DownloadState::Paused)
+        );
+
+        gate.add_permits(1);
+        fixture.service.wait_for_idle().await;
+        assert_eq!(
+            fixture.service.download(id).map(|view| view.state),
+            Some(DownloadState::Paused)
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_moves_paused_to_queued_and_completes() {
+        let (signal, mut first_chunk) = mpsc::unbounded_channel();
+        let gate = Arc::new(Semaphore::new(0));
+        let fixture = fixture(
+            MemoryHttp::new(vec![b"hello".to_vec(), b"world".to_vec()])
+                .gated(signal, Arc::clone(&gate)),
+            1,
+        );
+        fixture
+            .service
+            .apply(&enqueue("https://example.test/file.bin"))
+            .await
+            .expect("enqueue");
+        first_chunk.recv().await.expect("first chunk");
+        let id = fixture.service.downloads()[0].id;
+        fixture
+            .service
+            .apply(&PauseDownload { id })
+            .await
+            .expect("pause");
+        gate.add_permits(1);
+        fixture.service.wait_for_idle().await;
+
+        fixture
+            .service
+            .apply(&ResumeDownload { id })
+            .await
+            .expect("resume");
+        fixture.service.wait_for_idle().await;
+
+        let view = fixture.service.download(id).expect("download");
+        assert_eq!(view.state, DownloadState::Completed);
+        assert_eq!(view.file_path(), destination());
+        assert_eq!(
+            fixture.storage.contents(&destination()),
+            Some(b"helloworld".to_vec())
+        );
+        assert!(fixture.storage.contents(&part_destination()).is_none());
+    }
+
+    #[tokio::test]
+    async fn cancel_is_terminal_and_keeps_partial_data() {
+        let (signal, mut first_chunk) = mpsc::unbounded_channel();
+        let gate = Arc::new(Semaphore::new(0));
+        let fixture = fixture(
+            MemoryHttp::new(vec![b"hello".to_vec()]).gated(signal, Arc::clone(&gate)),
+            1,
+        );
+        fixture
+            .service
+            .apply(&enqueue("https://example.test/file.bin"))
+            .await
+            .expect("enqueue");
+        first_chunk.recv().await.expect("first chunk");
+        let id = fixture.service.downloads()[0].id;
+
+        fixture
+            .service
+            .apply(&CancelDownload { id })
+            .await
+            .expect("cancel");
+        gate.add_permits(1);
+        fixture.service.wait_for_idle().await;
+
+        let view = fixture.service.download(id).expect("download");
+        assert_eq!(view.state, DownloadState::Cancelled);
+        assert!(fixture.storage.contents(&part_destination()).is_some());
+        assert!(fixture.storage.contents(&destination()).is_none());
+    }
+
+    #[tokio::test]
+    async fn retry_after_failure_queues_again_and_clears_the_error() {
+        let fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 1);
+        fixture.http.fail_with(404);
+        fixture
+            .service
+            .apply(&enqueue("https://example.test/file.bin"))
+            .await
+            .expect("enqueue");
+        fixture.service.wait_for_idle().await;
+        let id = fixture.service.downloads()[0].id;
+        let failed = fixture.service.download(id).expect("download");
+        assert_eq!(failed.state, DownloadState::Failed);
+        assert!(failed.last_error.is_some());
+
+        fixture.http.succeed();
+        fixture
+            .service
+            .apply(&RetryDownload { id })
+            .await
+            .expect("retry");
+        fixture.service.wait_for_idle().await;
+
+        let view = fixture.service.download(id).expect("download");
+        assert_eq!(view.state, DownloadState::Completed);
+        assert!(view.last_error.is_none());
+    }
+
+    #[tokio::test]
+    async fn remove_deletes_partial_data_and_segment_state() {
+        let (signal, mut first_chunk) = mpsc::unbounded_channel();
+        let gate = Arc::new(Semaphore::new(0));
+        let fixture = fixture(
+            MemoryHttp::new(vec![b"hello".to_vec()]).gated(signal, Arc::clone(&gate)),
+            1,
+        );
+        let mut events = fixture.events.subscribe();
+        fixture
+            .service
+            .apply(&enqueue("https://example.test/file.bin"))
+            .await
+            .expect("enqueue");
+        first_chunk.recv().await.expect("first chunk");
+        let id = fixture.service.downloads()[0].id;
+
+        fixture
+            .service
+            .apply(&RemoveDownload { id })
+            .await
+            .expect("remove");
+        gate.add_permits(1);
+        fixture.service.wait_for_idle().await;
+
+        assert!(fixture.service.download(id).is_none());
+        assert!(fixture.storage.contents(&destination()).is_none());
+        assert!(fixture.storage.contents(&part_destination()).is_none());
+        assert!(fixture.segments.deletes.load(Ordering::SeqCst) >= 1);
+        assert!(drain(&mut events).contains(&"DownloadRemoved".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn remove_selected_keeping_destination_removes_completed_download_only() {
+        let fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 1);
+        fixture
+            .service
+            .apply(&enqueue("https://example.test/file.bin"))
+            .await
+            .expect("enqueue");
+        fixture.service.wait_for_idle().await;
+        let id = fixture.service.downloads()[0].id;
+
+        fixture
+            .service
+            .apply(&RemoveDownloads {
+                ids: vec![id],
+                files: RemoveFiles::KeepDestination,
+            })
+            .await
+            .expect("remove selected");
+
+        assert!(fixture.service.download(id).is_none());
+        assert_eq!(
+            fixture.storage.contents(&destination()),
+            Some(b"hello".to_vec())
+        );
+        assert!(fixture.segments.deletes.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[tokio::test]
+    async fn remove_selected_deleting_files_removes_destination_and_partial_data() {
+        let (signal, mut first_chunk) = mpsc::unbounded_channel();
+        let gate = Arc::new(Semaphore::new(0));
+        let fixture = fixture(
+            MemoryHttp::new(vec![b"hello".to_vec()]).gated(signal, Arc::clone(&gate)),
+            1,
+        );
+        fixture
+            .storage
+            .write_at(&destination(), 0, b"existing")
+            .expect("seed destination");
+        fixture
+            .service
+            .apply(&enqueue("https://example.test/file.bin"))
+            .await
+            .expect("enqueue");
+        first_chunk.recv().await.expect("first chunk");
+        let id = fixture.service.downloads()[0].id;
+
+        fixture
+            .service
+            .apply(&RemoveDownloads {
+                ids: vec![id],
+                files: RemoveFiles::DeleteDestination,
+            })
+            .await
+            .expect("remove selected");
+        gate.add_permits(1);
+        fixture.service.wait_for_idle().await;
+
+        assert!(fixture.service.download(id).is_none());
+        assert!(fixture.storage.contents(&destination()).is_none());
+        assert!(fixture.storage.contents(&part_destination()).is_none());
+        assert!(fixture.segments.deletes.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[tokio::test]
+    async fn remove_selected_deletes_every_listed_download() {
+        let fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 2);
+        fixture
+            .service
+            .apply(&EnqueueDownload {
+                filename: Some("first.bin".to_owned()),
+                ..enqueue("https://example.test/file.bin")
+            })
+            .await
+            .expect("first");
+        fixture
+            .service
+            .apply(&EnqueueDownload {
+                filename: Some("second.bin".to_owned()),
+                ..enqueue("https://example.test/other.bin")
+            })
+            .await
+            .expect("second");
+        fixture.service.wait_for_idle().await;
+        let ids: Vec<DownloadId> = fixture
+            .service
+            .downloads()
+            .iter()
+            .map(|download| download.id)
+            .collect();
+
+        fixture
+            .service
+            .apply(&RemoveDownloads {
+                ids,
+                files: RemoveFiles::DeleteDestination,
+            })
+            .await
+            .expect("remove selected");
+
+        assert!(fixture.service.downloads().is_empty());
+        assert!(fixture
+            .storage
+            .contents(&PathBuf::from("downloads").join("first.bin"))
+            .is_none());
+        assert!(fixture
+            .storage
+            .contents(&PathBuf::from("downloads").join("second.bin"))
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn invalid_commands_return_typed_errors_without_state_change() {
+        let fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 1);
+        fixture
+            .service
+            .apply(&enqueue("https://example.test/file.bin"))
+            .await
+            .expect("enqueue");
+        fixture.service.wait_for_idle().await;
+        let id = fixture.service.downloads()[0].id;
+
+        let missing = fixture
+            .service
+            .apply(&PauseDownload {
+                id: DownloadId::from_uuid(uuid::Uuid::from_u128(99)),
+            })
+            .await;
+        let illegal = fixture.service.apply(&PauseDownload { id }).await;
+
+        assert!(matches!(missing, Err(CommandError::Rejected { .. })));
+        assert!(matches!(illegal, Err(CommandError::Rejected { .. })));
+        assert_eq!(
+            fixture.service.download(id).map(|view| view.state),
+            Some(DownloadState::Completed)
+        );
+    }
+
+    #[tokio::test]
+    async fn per_download_bandwidth_limit_is_stored() {
+        let fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 1);
+        fixture
+            .service
+            .apply(&enqueue("https://example.test/file.bin"))
+            .await
+            .expect("enqueue");
+        fixture.service.wait_for_idle().await;
+        let id = fixture.service.downloads()[0].id;
+
+        fixture
+            .service
+            .apply(&SetDownloadBandwidthLimit {
+                id,
+                limit: Some(100),
+            })
+            .await
+            .expect("limit");
+
+        assert_eq!(
+            fixture
+                .service
+                .download(id)
+                .map(|view| view.bandwidth_limit),
+            Some(Some(100))
+        );
+    }
+
+    #[tokio::test]
+    async fn zero_per_download_bandwidth_limit_is_rejected() {
+        let fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 1);
+        fixture
+            .service
+            .apply(&enqueue("https://example.test/file.bin"))
+            .await
+            .expect("enqueue");
+        fixture.service.wait_for_idle().await;
+        let id = fixture.service.downloads()[0].id;
+
+        let result = fixture
+            .service
+            .apply(&SetDownloadBandwidthLimit { id, limit: Some(0) })
+            .await;
+
+        assert!(matches!(result, Err(CommandError::Rejected { .. })));
+    }
+}
