@@ -1,5 +1,7 @@
 //! `reqwest` implementation of the HTTP port.
 
+use std::time::Duration;
+
 use bytes::Bytes;
 use reqwest::header::{ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, RANGE};
 use reqwest::StatusCode;
@@ -9,6 +11,15 @@ use crate::logging::{format_error_chain, redact_url};
 use crate::ports::net::{
     ByteRange, HeadResponse, HttpError, HttpFuture, HttpPort, HttpResponse, ResponseBody,
 };
+
+/// Upper bound for establishing a connection.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Upper bound for waiting on response headers and for each body read.
+///
+/// There is deliberately no total request timeout: a healthy download may take
+/// hours, but a stalled read must fail so its slot is released.
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// HTTP adapter backed by `reqwest`.
 #[derive(Debug, Clone)]
@@ -24,6 +35,8 @@ impl ReqwestHttp {
     /// Returns [`HttpError::Transport`] when the client cannot be built.
     pub fn new() -> Result<Self, HttpError> {
         let client = reqwest::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(READ_TIMEOUT)
             .build()
             .map_err(|error| HttpError::Transport(format_error_chain(&error)))?;
         Ok(Self { client })
@@ -96,12 +109,33 @@ impl HttpPort for ReqwestHttp {
                 .and_then(|value| value.to_str().ok())
                 .and_then(parse_content_range_total)
                 .or_else(|| header_u64(response.headers(), CONTENT_LENGTH));
-            let body: Box<dyn ResponseBody> = Box::new(ReqwestBody { response });
+            let body: Box<dyn ResponseBody> = Box::new(TimedBody {
+                inner: ReqwestBody { response },
+            });
             Ok(HttpResponse {
                 status,
                 total_size,
                 body,
             })
+        })
+    }
+}
+
+/// Wraps a response body so a stalled read fails instead of hanging forever.
+struct TimedBody<B> {
+    inner: B,
+}
+
+impl<B: ResponseBody> ResponseBody for TimedBody<B> {
+    fn next_chunk(&mut self) -> HttpFuture<'_, Result<Option<Bytes>, HttpError>> {
+        Box::pin(async move {
+            match tokio::time::timeout(READ_TIMEOUT, self.inner.next_chunk()).await {
+                Ok(result) => result,
+                Err(_) => Err(HttpError::Interrupted(format!(
+                    "response body read timed out after {}s",
+                    READ_TIMEOUT.as_secs()
+                ))),
+            }
         })
     }
 }
@@ -170,5 +204,22 @@ mod tests {
         assert!(is_transfer_status(206));
         assert!(!is_transfer_status(416));
         assert!(!is_transfer_status(404));
+    }
+
+    struct StalledBody;
+
+    impl ResponseBody for StalledBody {
+        fn next_chunk(&mut self) -> HttpFuture<'_, Result<Option<Bytes>, HttpError>> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_body_read_times_out() {
+        let mut body = TimedBody { inner: StalledBody };
+
+        let result = body.next_chunk().await;
+
+        assert!(matches!(result, Err(HttpError::Interrupted(_))));
     }
 }

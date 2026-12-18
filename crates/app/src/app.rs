@@ -141,6 +141,7 @@ impl eframe::App for DafaApp {
             placeholder: self.view_model.translate("download.url_dialog.placeholder"),
             ok: self.view_model.translate("download.url_dialog.ok"),
             cancel: self.view_model.translate("dialog.cancel"),
+            invalid: self.view_model.translate("download.url_dialog.invalid"),
         };
 
         self.navigation(ui, &theme);

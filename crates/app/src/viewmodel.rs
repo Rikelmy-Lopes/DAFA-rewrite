@@ -1,6 +1,6 @@
 //! Screen state, command dispatch and event polling for the interface.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -10,13 +10,14 @@ use dafa_core::dispatch::{Command, CommandError, CommandId, Dispatcher, EventSub
 use dafa_core::features::browser::history::{BrowserHistory, HistoryEntry};
 use dafa_core::features::browser::url::resolve_address;
 use dafa_core::features::downloads::commands::{
-    CancelDownload, EnqueueDownload, EnqueueMode, PauseDownload, RemoveDownload, ResumeDownload,
-    RetryDownload,
+    CancelDownload, EnqueueDownload, EnqueueMode, PauseDownload, RemoveDownload, RemoveDownloads,
+    RemoveFiles, ResumeDownload, RetryDownload,
 };
 use dafa_core::features::downloads::events::{DownloadCompleted, DownloadFailed, QueueChanged};
 use dafa_core::features::downloads::model::filename::{filename_from_url, FALLBACK_FILENAME};
 use dafa_core::features::downloads::model::state::DownloadState;
 use dafa_core::features::downloads::service::{DownloadPreview, DownloadView, DownloadsService};
+use dafa_core::features::downloads::url::parse_source;
 use dafa_core::features::settings::commands::{
     SetLogLevel, SetMaxConcurrentDownloads, SetMaxDownloadSpeed, SetSegmentCount, SetTheme,
     SetWebviewEnabled,
@@ -35,10 +36,39 @@ use crate::open;
 const TOAST_LIFETIME: Duration = Duration::from_secs(4);
 
 /// Interval between UI polls while idle.
-const POLL_INTERVAL: Duration = Duration::from_millis(150);
+const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Interval between progress refreshes while a download is running.
 const PROGRESS_REFRESH_INTERVAL: Duration = Duration::from_millis(1000);
+
+/// Collects selectable download ids; pausing rows cannot be selected.
+fn selectable_ids(
+    downloads: impl Iterator<Item = (DownloadId, DownloadState)>,
+) -> HashSet<DownloadId> {
+    downloads
+        .filter(|(_, state)| *state != DownloadState::Pausing)
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// Returns whether every selectable download is currently selected.
+fn all_selected(selected: &HashSet<DownloadId>, selectable: &HashSet<DownloadId>) -> bool {
+    !selectable.is_empty() && selectable.iter().all(|id| selected.contains(id))
+}
+
+/// Selects every selectable download, or clears them when all are selected.
+fn toggle_all(selected: &mut HashSet<DownloadId>, selectable: &HashSet<DownloadId>) {
+    if selectable.is_empty() {
+        return;
+    }
+    if all_selected(selected, selectable) {
+        for id in selectable {
+            selected.remove(id);
+        }
+    } else {
+        selected.extend(selectable.iter().copied());
+    }
+}
 
 /// Throttles live progress reads so the interface polls at most once per interval.
 struct ProgressPoll {
@@ -268,6 +298,7 @@ struct ManualUrl {
     open: bool,
     url: String,
     focus: bool,
+    invalid: bool,
 }
 
 /// Browser tab state.
@@ -346,7 +377,10 @@ pub struct ViewModel {
     folder_picker_open: bool,
     manual_url: ManualUrl,
     menu: Option<DownloadId>,
+    selected: HashSet<DownloadId>,
+    selection_dialog_open: bool,
     confirmation: Option<DownloadAction>,
+    confirmation_anchor: Option<egui::Pos2>,
     outcomes: Receiver<CommandOutcome>,
     command_sender: tokio::sync::mpsc::UnboundedSender<(Box<dyn Command>, Option<&'static str>)>,
     toast: Option<Toast>,
@@ -412,7 +446,10 @@ impl ViewModel {
             folder_picker_open: false,
             manual_url: ManualUrl::default(),
             menu: None,
+            selected: HashSet::new(),
+            selection_dialog_open: false,
             confirmation: None,
+            confirmation_anchor: None,
             outcomes,
             command_sender,
             toast: None,
@@ -538,14 +575,124 @@ impl ViewModel {
         self.menu = None;
     }
 
+    /// Returns whether one download is selected.
+    #[must_use]
+    pub fn is_selected(&self, id: DownloadId) -> bool {
+        self.selected.contains(&id)
+    }
+
+    /// Adds or removes one download from the selection.
+    pub fn toggle_selection(&mut self, id: DownloadId) {
+        if !self.selected.remove(&id) {
+            self.selected.insert(id);
+        }
+        if self.selected.is_empty() {
+            self.selection_dialog_open = false;
+        }
+    }
+
+    /// Returns whether at least one download is selected.
+    #[must_use]
+    pub fn has_selection(&self) -> bool {
+        !self.selected.is_empty()
+    }
+
+    /// Returns whether every selectable download is selected.
+    #[must_use]
+    pub fn all_selected(&self) -> bool {
+        all_selected(&self.selected, &self.selectable_ids())
+    }
+
+    /// Returns whether any download can be selected.
+    #[must_use]
+    pub fn has_selectable_downloads(&self) -> bool {
+        !self.selectable_ids().is_empty()
+    }
+
+    /// Selects every selectable download, or deselects all of them.
+    pub fn toggle_all_selection(&mut self) {
+        let selectable = self.selectable_ids();
+        toggle_all(&mut self.selected, &selectable);
+        if self.selected.is_empty() {
+            self.selection_dialog_open = false;
+        }
+    }
+
+    fn selectable_ids(&self) -> HashSet<DownloadId> {
+        selectable_ids(
+            self.downloads
+                .iter()
+                .map(|download| (download.id, download.state)),
+        )
+    }
+
+    /// Returns full destination paths for selected downloads in display order.
+    #[must_use]
+    pub fn selected_paths(&self) -> Vec<PathBuf> {
+        self.downloads
+            .iter()
+            .filter(|download| self.selected.contains(&download.id))
+            .map(|download| download.destination.clone())
+            .collect()
+    }
+
+    /// Opens the removal confirmation for the current selection.
+    pub fn open_selection_dialog(&mut self) {
+        if !self.has_selection() {
+            return;
+        }
+        self.confirmation = None;
+        self.confirmation_anchor = None;
+        self.selection_dialog_open = true;
+    }
+
+    /// Returns whether the selection removal dialog is open.
+    #[must_use]
+    pub fn selection_dialog_open(&self) -> bool {
+        self.selection_dialog_open
+    }
+
+    /// Closes the selection removal dialog.
+    pub fn dismiss_selection_dialog(&mut self) {
+        self.selection_dialog_open = false;
+    }
+
+    /// Removes every selected download with the chosen file policy.
+    pub fn confirm_selection(&mut self, files: RemoveFiles) {
+        self.selection_dialog_open = false;
+        let ids: Vec<DownloadId> = self
+            .downloads
+            .iter()
+            .filter(|download| self.selected.contains(&download.id))
+            .map(|download| download.id)
+            .collect();
+        self.selected.clear();
+        if ids.is_empty() {
+            return;
+        }
+        self.dispatch(Box::new(RemoveDownloads { ids, files }), None);
+    }
+
     /// Returns the pending destructive confirmation.
     #[must_use]
     pub fn confirmation(&self) -> Option<DownloadAction> {
         self.confirmation
     }
 
+    /// Returns the screen position of the control that opened the confirmation.
+    #[must_use]
+    pub fn confirmation_anchor(&self) -> Option<egui::Pos2> {
+        self.confirmation_anchor
+    }
+
+    /// Records where the confirmation dialog should be anchored.
+    pub fn set_confirmation_anchor(&mut self, anchor: egui::Pos2) {
+        self.confirmation_anchor = Some(anchor);
+    }
+
     /// Confirms the pending destructive action.
     pub fn confirm_action(&mut self) {
+        self.confirmation_anchor = None;
         if let Some(action) = self.confirmation.take() {
             self.perform_action(action);
         }
@@ -554,6 +701,7 @@ impl ViewModel {
     /// Dismisses the pending destructive action.
     pub fn dismiss_confirmation(&mut self) {
         self.confirmation = None;
+        self.confirmation_anchor = None;
     }
 
     /// Runs an action, asking first when it is destructive.
@@ -572,6 +720,7 @@ impl ViewModel {
         self.manual_url.open = true;
         self.manual_url.url.clear();
         self.manual_url.focus = true;
+        self.manual_url.invalid = false;
     }
 
     /// Returns whether the manual URL dialog is open.
@@ -590,19 +739,33 @@ impl ViewModel {
         std::mem::take(&mut self.manual_url.focus)
     }
 
+    /// Returns whether the last manual URL submission was rejected.
+    #[must_use]
+    pub fn manual_url_invalid(&self) -> bool {
+        self.manual_url.invalid
+    }
+
+    /// Clears the validation state after the URL text is edited.
+    pub fn clear_manual_url_invalid(&mut self) {
+        self.manual_url.invalid = false;
+    }
+
     /// Moves the entered URL into the confirmation dialog.
     pub fn submit_manual_url(&mut self) {
-        let url = self.manual_url.url.trim().to_owned();
-        if url.is_empty() {
+        let url = self.manual_url.url.trim();
+        if parse_source(url).is_err() {
+            self.manual_url.invalid = true;
             return;
         }
         self.manual_url.open = false;
-        self.push_pending(url);
+        self.manual_url.invalid = false;
+        self.push_pending(url.to_owned());
     }
 
     /// Closes the manual URL dialog without queueing.
     pub fn cancel_manual_url(&mut self) {
         self.manual_url.open = false;
+        self.manual_url.invalid = false;
     }
 
     /// Returns the captured link waiting for confirmation.
@@ -977,6 +1140,11 @@ impl ViewModel {
         let mut downloads = self.downloads_service.downloads();
         downloads.reverse();
         self.downloads = downloads;
+        let selectable = self.selectable_ids();
+        self.selected.retain(|id| selectable.contains(id));
+        if self.selected.is_empty() {
+            self.selection_dialog_open = false;
+        }
     }
 
     fn perform_action(&mut self, action: DownloadAction) {
@@ -1213,5 +1381,46 @@ mod tests {
         assert!(DownloadAction::Cancel(id).confirmation().is_some());
         assert!(DownloadAction::Remove(id).confirmation().is_some());
         assert!(DownloadAction::Pause(id).confirmation().is_none());
+    }
+
+    #[test]
+    fn selectable_ids_excludes_pausing_downloads() {
+        let selectable = DownloadId::from_uuid(uuid::Uuid::from_u128(1));
+        let pausing = DownloadId::from_uuid(uuid::Uuid::from_u128(2));
+        let ids = selectable_ids(
+            [
+                (selectable, DownloadState::Running),
+                (pausing, DownloadState::Pausing),
+            ]
+            .into_iter(),
+        );
+
+        assert!(ids.contains(&selectable));
+        assert!(!ids.contains(&pausing));
+    }
+
+    #[test]
+    fn toggle_all_selects_every_selectable_download() {
+        let first = DownloadId::from_uuid(uuid::Uuid::from_u128(1));
+        let second = DownloadId::from_uuid(uuid::Uuid::from_u128(2));
+        let ids = HashSet::from([first, second]);
+        let mut selected = HashSet::from([first]);
+
+        toggle_all(&mut selected, &ids);
+
+        assert_eq!(selected, ids);
+    }
+
+    #[test]
+    fn toggle_all_clears_selection_when_every_download_is_selected() {
+        let ids = HashSet::from([
+            DownloadId::from_uuid(uuid::Uuid::from_u128(1)),
+            DownloadId::from_uuid(uuid::Uuid::from_u128(2)),
+        ]);
+        let mut selected = ids.clone();
+
+        toggle_all(&mut selected, &ids);
+
+        assert!(selected.is_empty());
     }
 }

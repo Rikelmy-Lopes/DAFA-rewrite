@@ -1,9 +1,10 @@
 //! Sequential transfer for responses without usable ranges.
 
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::features::downloads::transfer::{cancellable, Pacing, TransferError, TransferRequest};
-use crate::ports::fs::StoragePort;
+use crate::ports::fs::{StorageError, StoragePort};
 use crate::ports::net::{ByteRange, HttpPort};
 
 /// Downloads a response body sequentially.
@@ -30,6 +31,10 @@ pub async fn run(
     let destination = &request.destination;
     let total = request.total;
     let resume_from = request.resume_from;
+    if resume_from > 0 && total == Some(resume_from) {
+        storage.sync(destination)?;
+        return Ok(resume_from);
+    }
     let range = (resume_from > 0)
         .then(|| total.map(|total| ByteRange::new(resume_from, total)))
         .flatten();
@@ -37,10 +42,8 @@ pub async fn run(
     let mut offset = resume_from;
     match response.status {
         200 => {
-            if resume_from > 0 {
-                storage.truncate(destination, 0)?;
-                offset = 0;
-            }
+            clear_destination(storage, destination)?;
+            offset = 0;
         }
         206 => {}
         416 => {
@@ -80,6 +83,16 @@ pub async fn run(
     Ok(offset)
 }
 
+/// Empties an existing destination; a missing file is already empty.
+///
+/// The adapter opens without creating, and the first append creates the file.
+fn clear_destination(storage: &dyn StoragePort, destination: &Path) -> Result<(), TransferError> {
+    match storage.truncate(destination, 0) {
+        Ok(()) | Err(StorageError::NotFound(_)) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -102,6 +115,7 @@ mod tests {
             supports_ranges: false,
             saved_segments: Vec::new(),
             elapsed_base: time::Duration::ZERO,
+            concurrency: Arc::new(crate::features::downloads::transfer::SharedConcurrency::new(4)),
         }
     }
 
@@ -295,6 +309,38 @@ mod tests {
             &http,
             storage.as_ref(),
             &request(Some(3), 2),
+            &cancel,
+            None,
+            &mut |_| {},
+        )
+        .await
+        .expect("transfer");
+
+        assert_eq!(
+            storage.contents(Path::new("file.bin")),
+            Some(b"new".to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn response_from_zero_clears_existing_partial_file() {
+        let storage = Arc::new(MemoryStorage::default());
+        storage
+            .files
+            .lock()
+            .expect("lock")
+            .insert(PathBuf::from("file.bin"), b"old".to_vec());
+        let http = FakeHttp {
+            status: 200,
+            body: b"new".to_vec(),
+            requested_range: std::sync::Mutex::new(None),
+        };
+        let cancel = AtomicBool::new(false);
+
+        run(
+            &http,
+            storage.as_ref(),
+            &request(Some(3), 0),
             &cancel,
             None,
             &mut |_| {},

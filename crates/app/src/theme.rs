@@ -60,11 +60,14 @@ pub struct Columns {
     pub speed: f32,
     /// Width of the state column.
     pub state: f32,
+    /// Width of the segment activity column.
+    pub segments: f32,
 }
 
 /// Sizes of the native dialog windows.
 #[derive(Debug, Clone, Copy)]
 pub struct Dialogs {
+    #[allow(dead_code)]
     pub manual_url: Vec2,
     pub download: Vec2,
     /// Width of the file-extension field.
@@ -164,6 +167,7 @@ impl Theme {
                     elapsed: 120.0,
                     speed: 120.0,
                     state: 90.0,
+                    segments: 64.0,
                 },
                 dialogs: Dialogs {
                     manual_url: Vec2::new(520.0, 220.0),

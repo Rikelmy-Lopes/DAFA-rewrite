@@ -140,6 +140,22 @@ mod tests {
     }
 
     #[test]
+    fn download_selection_keys_resolve() {
+        let catalog = Catalog::english().expect("embedded catalog loads");
+
+        assert_eq!(catalog.translate("downloads.delete"), Ok("Delete"));
+        assert_eq!(
+            catalog.translate("downloads.delete_confirm.remove"),
+            Ok("Remove from list")
+        );
+        assert_eq!(
+            catalog.translate("downloads.delete_confirm.delete"),
+            Ok("Delete files")
+        );
+        assert_eq!(catalog.translate("downloads.select_all"), Ok("Select all"));
+    }
+
+    #[test]
     fn missing_key_returns_a_typed_error() {
         let catalog = Catalog::english().expect("embedded catalog loads");
 
@@ -186,6 +202,11 @@ mod tests {
             "download.dialog.loading",
             "download.dialog.size_unknown",
             "download.dialog.added",
+            "download.url_dialog.title",
+            "download.url_dialog.url",
+            "download.url_dialog.placeholder",
+            "download.url_dialog.ok",
+            "download.url_dialog.invalid",
         ] {
             assert!(catalog.translate(key).is_ok(), "missing key: {key}");
         }
@@ -196,6 +217,7 @@ mod tests {
         let catalog = Catalog::english().expect("embedded catalog loads");
 
         assert!(catalog.translate("downloads.menu.start").is_ok());
+        assert!(catalog.translate("downloads.segments").is_ok());
     }
 
     #[test]

@@ -18,6 +18,8 @@ pub struct ManualUrlLabels {
     pub ok: String,
     /// Dismiss button label.
     pub cancel: String,
+    /// Validation error shown below the URL field.
+    pub invalid: String,
 }
 
 /// What the user chose in the dialog.
@@ -38,6 +40,7 @@ pub fn show(
     labels: &ManualUrlLabels,
     theme: &Theme,
     focus: bool,
+    invalid: bool,
 ) -> ManualUrlDecision {
     let mut decision = ManualUrlDecision::None;
     egui::Frame::new()
@@ -52,13 +55,21 @@ pub fn show(
             let response = ui.add(
                 egui::TextEdit::singleline(url)
                     .hint_text(&labels.placeholder)
-                    .desired_width(f32::INFINITY),
+                    .desired_width(f32::INFINITY)
+                    .min_size(egui::vec2(480.0, 0.0)),
             );
             if focus {
                 response.request_focus();
             }
             if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
                 decision = ManualUrlDecision::Ok;
+            }
+            if invalid {
+                ui.label(
+                    RichText::new(&labels.invalid)
+                        .small()
+                        .color(theme.palette.danger),
+                );
             }
             ui.add_space(theme.spacing.md);
 

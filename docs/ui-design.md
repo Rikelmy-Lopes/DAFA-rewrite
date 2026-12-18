@@ -13,7 +13,7 @@ Interface principles for the egui front end. Every screen in the app crate follo
 
 The UI has exactly three tabs: Downloads, Browser and Settings. The tab bar is persistent and one tab is active at a time. The active tab shows its screen and no other screen's content.
 
-- **Downloads** — the queue, each download's state and the actions available on it: pause, resume, retry, cancel and remove. Cancel keeps the partial `.part` and segment state for resume; remove deletes them. Remove is destructive and requires confirmation. A `Pausing` download disables its pause, resume, cancel and remove actions until it becomes `Paused` or `Completed`.
+- **Downloads** — the queue, each download's state and the actions available on it: pause, resume, retry, cancel and remove. Cancel keeps the partial `.part` and segment state for resume; remove deletes them. Remove is destructive and requires confirmation. Each row has a selection checkbox; selecting downloads shows a Delete button left of Add download. Its confirmation lists every selected destination path and offers Remove from list and Delete files. Remove from list keeps completed destination files and deletes temporary data of incomplete downloads; Delete files also deletes destination files in any state. A `Pausing` download disables its pause, resume, cancel and remove actions until it becomes `Paused` or `Completed`.
 - **Browser** — navigation controls, URL input and link capture for the download queue.
 - **Settings** — user preferences, with save as the only primary action.
 
@@ -35,6 +35,7 @@ Each download in the Downloads screen shows its elapsed time and current downloa
 
 - Elapsed time is the time since the download started, excluding time while paused. It stops while the download is paused and resumes from the same value. A newly queued download shows `--` until it starts; a resumed download keeps its elapsed time while queued. An added download shows `--` until it starts. It does not reset on retry, which resumes from the last checkpoint.
 - Speed is the current transfer rate, shown with the same size formatter as the downloaded amount, followed by `/s`. It shows `--` while no data is transferred, such as when queued, paused or between chunks.
+- Segment activity shows `running/max`, the number of segment tasks downloading now over the download's configured maximum segments. The maximum stays at the configured value when HTTP 429 responses lower the active concurrency limit.
 - Values update from the same coalesced progress events as the bar. They are GUI views of core data; build them when the GUI is created, not before.
 
 ## Update cadence and formatting

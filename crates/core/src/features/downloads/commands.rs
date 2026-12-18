@@ -165,6 +165,39 @@ impl Command for RemoveDownload {
     }
 }
 
+/// File policy for removing selected downloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoveFiles {
+    /// Keep a completed destination; delete temporary data of incomplete downloads.
+    KeepDestination,
+    /// Delete the destination and every temporary file.
+    DeleteDestination,
+}
+
+/// Removes selected downloads with an explicit file policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoveDownloads {
+    /// Downloads to remove.
+    pub ids: Vec<DownloadId>,
+    /// What happens to their files.
+    pub files: RemoveFiles,
+}
+
+impl RemoveDownloads {
+    /// Stable command identifier.
+    pub const ID: CommandId = CommandId::new("downloads.remove_selected");
+}
+
+impl Command for RemoveDownloads {
+    fn id(&self) -> CommandId {
+        Self::ID
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
 /// Changes the optional per-download bandwidth limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SetDownloadBandwidthLimit {
@@ -191,7 +224,7 @@ impl Command for SetDownloadBandwidthLimit {
 
 /// Returns every download command identifier.
 #[must_use]
-pub fn command_ids() -> [CommandId; 7] {
+pub fn command_ids() -> [CommandId; 8] {
     [
         EnqueueDownload::ID,
         PauseDownload::ID,
@@ -199,6 +232,7 @@ pub fn command_ids() -> [CommandId; 7] {
         CancelDownload::ID,
         RetryDownload::ID,
         RemoveDownload::ID,
+        RemoveDownloads::ID,
         SetDownloadBandwidthLimit::ID,
     ]
 }
@@ -220,5 +254,6 @@ mod tests {
             SetDownloadBandwidthLimit::ID.as_str(),
             "downloads.set_bandwidth_limit"
         );
+        assert_eq!(RemoveDownloads::ID.as_str(), "downloads.remove_selected");
     }
 }
