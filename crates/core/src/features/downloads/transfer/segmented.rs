@@ -341,6 +341,7 @@ async fn download_segment(
     checkpoint: &Checkpoint,
     pacing: Option<&dyn Pacing>,
 ) -> Result<SegmentOutcome, TransferError> {
+    let mut writer = endpoint.storage.writer(endpoint.destination)?;
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err(TransferError::Cancelled);
@@ -390,9 +391,7 @@ async fn download_segment(
             if let Some(pacing) = pacing {
                 cancellable(pacing.pace(endpoint.id, length), cancel).await?;
             }
-            endpoint
-                .storage
-                .write_at(endpoint.destination, segment.file_offset(), &chunk)?;
+            writer.write_at(segment.file_offset(), &chunk)?;
             if !segment.advance(length) {
                 return Err(TransferError::Http(HttpError::Body(
                     "segment write exceeded its range".to_owned(),
@@ -474,6 +473,13 @@ mod tests {
         fn preallocate(&self, _path: &Path, size: u64) -> Result<(), StorageError> {
             self.data.lock().expect("lock").resize(size as usize, 0);
             Ok(())
+        }
+
+        fn writer(
+            &self,
+            path: &Path,
+        ) -> Result<Box<dyn crate::ports::fs::OffsetWriter + '_>, StorageError> {
+            Ok(Box::new(crate::ports::fs::PortWriter::new(self, path)))
         }
 
         fn write_at(&self, _path: &Path, offset: u64, data: &[u8]) -> Result<(), StorageError> {

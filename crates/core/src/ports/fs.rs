@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
@@ -181,6 +181,16 @@ pub enum StorageError {
     AlreadyExists(String),
 }
 
+/// Offset writes against one file that stays open.
+pub trait OffsetWriter: Send {
+    /// Writes `data` at `offset`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Io`] when the write fails.
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<(), StorageError>;
+}
+
 /// Byte-level storage used by transfers.
 pub trait StoragePort: Send + Sync {
     /// Creates a file and sets its length to `size` before transfer.
@@ -189,6 +199,13 @@ pub trait StoragePort: Send + Sync {
     ///
     /// Returns [`StorageError::Io`] when the file cannot be created.
     fn preallocate(&self, path: &Path, size: u64) -> Result<(), StorageError>;
+
+    /// Opens a writer that keeps the file handle open across writes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Io`] when the file cannot be opened.
+    fn writer(&self, path: &Path) -> Result<Box<dyn OffsetWriter + '_>, StorageError>;
 
     /// Writes `data` at `offset`.
     ///
@@ -245,6 +262,42 @@ pub trait StoragePort: Send + Sync {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StdStorage;
 
+/// Writer that keeps one [`fs::File`] open for every chunk.
+struct StdWriter {
+    file: fs::File,
+    path: PathBuf,
+}
+
+impl OffsetWriter for StdWriter {
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<(), StorageError> {
+        write_all_at(&self.file, data, offset)
+            .map_err(|error| storage_error("write_at", &self.path, &error))
+    }
+}
+
+/// Fallback writer for adapters that keep no open file handle.
+pub struct PortWriter<'a> {
+    storage: &'a dyn StoragePort,
+    path: PathBuf,
+}
+
+impl<'a> PortWriter<'a> {
+    /// Builds a writer that forwards each write to `storage`.
+    #[must_use]
+    pub fn new(storage: &'a dyn StoragePort, path: &Path) -> Self {
+        Self {
+            storage,
+            path: path.to_path_buf(),
+        }
+    }
+}
+
+impl OffsetWriter for PortWriter<'_> {
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<(), StorageError> {
+        self.storage.write_at(&self.path, offset, data)
+    }
+}
+
 impl StoragePort for StdStorage {
     fn preallocate(&self, path: &Path, size: u64) -> Result<(), StorageError> {
         let file = fs::OpenOptions::new()
@@ -255,6 +308,17 @@ impl StoragePort for StdStorage {
             .map_err(|error| storage_error("open", path, &error))?;
         file.set_len(size)
             .map_err(|error| storage_error("set_len", path, &error))
+    }
+
+    fn writer(&self, path: &Path) -> Result<Box<dyn OffsetWriter + '_>, StorageError> {
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .map_err(|error| storage_error("open", path, &error))?;
+        Ok(Box::new(StdWriter {
+            file,
+            path: path.to_path_buf(),
+        }))
     }
 
     fn write_at(&self, path: &Path, offset: u64, data: &[u8]) -> Result<(), StorageError> {
@@ -380,6 +444,21 @@ mod tests {
 
         assert!(message.contains("list_dir"));
         assert!(message.contains(&path.display().to_string()));
+    }
+
+    #[test]
+    fn std_writer_writes_offsets_through_one_handle() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("download.bin");
+        let storage = StdStorage;
+        storage.preallocate(&path, 6).expect("preallocate");
+        let mut writer = storage.writer(&path).expect("writer");
+
+        writer.write_at(3, b"def").expect("second range");
+        writer.write_at(0, b"abc").expect("first range");
+        drop(writer);
+
+        assert_eq!(std::fs::read(&path).expect("read"), b"abcdef");
     }
 
     #[test]

@@ -1667,6 +1667,13 @@ mod tests {
             Ok(())
         }
 
+        fn writer(
+            &self,
+            path: &Path,
+        ) -> Result<Box<dyn crate::ports::fs::OffsetWriter + '_>, StorageError> {
+            Ok(Box::new(crate::ports::fs::PortWriter::new(self, path)))
+        }
+
         fn write_at(&self, path: &Path, offset: u64, data: &[u8]) -> Result<(), StorageError> {
             if *self.fail_writes.lock().expect("lock") {
                 return Err(StorageError::Io("disk full".to_owned()));

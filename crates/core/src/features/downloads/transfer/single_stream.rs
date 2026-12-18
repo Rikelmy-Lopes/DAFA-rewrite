@@ -140,6 +140,13 @@ mod tests {
             Ok(())
         }
 
+        fn writer(
+            &self,
+            path: &Path,
+        ) -> Result<Box<dyn crate::ports::fs::OffsetWriter + '_>, StorageError> {
+            Ok(Box::new(crate::ports::fs::PortWriter::new(self, path)))
+        }
+
         fn write_at(&self, path: &Path, offset: u64, data: &[u8]) -> Result<(), StorageError> {
             let mut files = self.files.lock().expect("lock");
             let buffer = files.entry(path.to_path_buf()).or_default();
