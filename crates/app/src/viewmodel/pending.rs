@@ -83,6 +83,12 @@ impl PendingDownload {
     pub(super) fn fail_preview(&mut self) {
         self.resolving = false;
     }
+
+    /// Copies dialog edits while keeping the one-shot focus flag owned by the view model.
+    pub(super) fn absorb_edits(&mut self, mut edited: Self) {
+        edited.focus = self.focus;
+        *self = edited;
+    }
 }
 
 impl ViewModel {

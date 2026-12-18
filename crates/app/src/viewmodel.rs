@@ -508,7 +508,7 @@ impl ViewModel {
     pub fn update_pending_download(&mut self, pending: PendingDownload) {
         if let Some(current) = self.pending.front_mut() {
             if current.token == pending.token {
-                *current = pending;
+                current.absorb_edits(pending);
             }
         }
     }
@@ -696,6 +696,24 @@ mod tests {
         pending.set_extension(".rar");
 
         assert_eq!(pending.filename(), "renamed.rar");
+    }
+
+    #[test]
+    fn dialog_edits_do_not_restore_a_consumed_focus_request() {
+        let mut current = PendingDownload::from_url(
+            "https://example.test/file.bin".to_owned(),
+            PathBuf::from("downloads"),
+            1,
+            4,
+        );
+        let mut stale_copy = current.clone();
+        stale_copy.set_extension("rar");
+        current.focus = false;
+
+        current.absorb_edits(stale_copy);
+
+        assert_eq!(current.filename(), "file.rar");
+        assert!(!current.focus);
     }
 
     #[test]
