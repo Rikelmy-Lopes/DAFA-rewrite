@@ -44,9 +44,6 @@ impl ViewModel {
     /// Runs an action, asking first when it is destructive.
     pub fn request_action(&mut self, action: DownloadAction) {
         match action {
-            DownloadAction::OpenFile(_) | DownloadAction::OpenFolder(_) => {
-                self.perform_action(action);
-            }
             _ if action.confirmation().is_some() => self.confirmation.action = Some(action),
             _ => self.perform_action(action),
         }

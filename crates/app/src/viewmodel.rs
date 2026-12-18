@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use dafa_core::dispatch::{Command, CommandError, CommandId, Dispatcher, EventSubscription};
 use dafa_core::features::browser::history::{BrowserHistory, HistoryEntry};
 use dafa_core::features::downloads::commands::{
-    CancelDownload, EnqueueDownload, EnqueueMode, PauseDownload, RemoveDownload, ResumeDownload,
-    RetryDownload,
+    CancelDownload, EnqueueDownload, EnqueueMode, PauseDownload, RemoveDownloads, RemoveFiles,
+    ResumeDownload, RetryDownload,
 };
 use dafa_core::features::downloads::model::filename::{filename_from_url, FALLBACK_FILENAME};
 use dafa_core::features::downloads::model::state::DownloadState;
@@ -165,6 +165,8 @@ pub enum DownloadAction {
     Cancel(DownloadId),
     /// Remove a download and delete its data.
     Remove(DownloadId),
+    /// Remove a download and delete its destination file.
+    DeleteFiles(DownloadId),
     /// Open the completed file.
     OpenFile(DownloadId),
     /// Reveal the completed file in the file manager.
@@ -185,6 +187,11 @@ impl DownloadAction {
                 "downloads.remove_confirm.title",
                 "downloads.remove_confirm.body",
                 "downloads.remove_confirm.confirm",
+            )),
+            Self::DeleteFiles(_) => Some((
+                "downloads.delete_confirm.title",
+                "downloads.delete_confirm.single_body",
+                "downloads.delete_confirm.delete",
             )),
             Self::Pause(_)
             | Self::Resume(_)
@@ -574,7 +581,20 @@ impl ViewModel {
             DownloadAction::Resume(id) => self.dispatch(Box::new(ResumeDownload { id }), None),
             DownloadAction::Retry(id) => self.dispatch(Box::new(RetryDownload { id }), None),
             DownloadAction::Cancel(id) => self.dispatch(Box::new(CancelDownload { id }), None),
-            DownloadAction::Remove(id) => self.dispatch(Box::new(RemoveDownload { id }), None),
+            DownloadAction::Remove(id) => self.dispatch(
+                Box::new(RemoveDownloads {
+                    ids: vec![id],
+                    files: RemoveFiles::KeepDestination,
+                }),
+                None,
+            ),
+            DownloadAction::DeleteFiles(id) => self.dispatch(
+                Box::new(RemoveDownloads {
+                    ids: vec![id],
+                    files: RemoveFiles::DeleteDestination,
+                }),
+                None,
+            ),
             DownloadAction::OpenFile(id) => self.open_download(id, false),
             DownloadAction::OpenFolder(id) => self.open_download(id, true),
         }
