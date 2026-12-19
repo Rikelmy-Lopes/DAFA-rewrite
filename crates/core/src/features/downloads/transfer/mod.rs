@@ -5,6 +5,7 @@ pub mod segmented;
 pub mod single_stream;
 
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
@@ -22,6 +23,36 @@ use crate::ports::net::HttpError;
 pub trait Pacing: Send + Sync {
     /// Waits until `bytes` may be transferred for one download.
     fn pace<'a>(&'a self, id: DownloadId, bytes: u64) -> BoxFuture<'a, ()>;
+
+    /// Waits for permission to transfer a nonzero portion of the requested bytes.
+    fn grant<'a>(&'a self, id: DownloadId, requested: NonZeroUsize) -> BoxFuture<'a, NonZeroUsize> {
+        Box::pin(async move {
+            self.pace(id, u64::try_from(requested.get()).unwrap_or(u64::MAX))
+                .await;
+            requested
+        })
+    }
+}
+
+async fn granted_length(
+    pacing: Option<&dyn Pacing>,
+    id: DownloadId,
+    length: NonZeroUsize,
+    cancel: &AtomicBool,
+) -> Result<usize, TransferError> {
+    let granted = match pacing {
+        Some(pacing) => cancellable(pacing.grant(id, length), cancel).await?.get(),
+        None => length.get(),
+    };
+    if granted > length.get() {
+        return Err(TransferError::Http(HttpError::Body(
+            "pacer granted more bytes than requested".to_owned(),
+        )));
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(TransferError::Cancelled);
+    }
+    Ok(granted)
 }
 
 /// Live transfer progress reported by the engine.

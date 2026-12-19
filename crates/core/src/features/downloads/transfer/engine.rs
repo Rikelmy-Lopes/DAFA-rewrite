@@ -408,14 +408,14 @@ impl TransferEngine {
                         };
                         downloaded = downloaded.saturating_add(length);
                         let now = self.clock.now();
-                        let speed = meter.record(now, downloaded);
+                        let speed = meter.record(now, downloaded.saturating_sub(baseline));
                         if coalescer.push(now, ()).is_some() {
                             self.publish_progress(request, downloaded, started_at, speed, listener);
                         }
                     }
                     _ = ticker.tick() => {
                         let now = self.clock.now();
-                        let speed = meter.record(now, downloaded);
+                        let speed = meter.record(now, downloaded.saturating_sub(baseline));
                         if coalescer.push(now, ()).is_some() {
                             self.publish_progress(request, downloaded, started_at, speed, listener);
                         }
@@ -426,7 +426,7 @@ impl TransferEngine {
         let (result, ()) = tokio::join!(run, pump);
         let _ = result?;
         self.storage.sync(&request.destination)?;
-        let speed = meter.record(self.clock.now(), total);
+        let speed = meter.record(self.clock.now(), total.saturating_sub(baseline));
         self.publish_progress(request, total, started_at, speed, listener);
         Ok(TransferOutcome {
             downloaded: total,
