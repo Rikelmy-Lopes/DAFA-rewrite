@@ -255,6 +255,7 @@ pub(super) struct MemoryHttp {
     pub(super) chunks: Vec<Vec<u8>>,
     pub(super) data: Vec<u8>,
     pub(super) status: AtomicU16,
+    pub(super) get_error: Mutex<Option<HttpError>>,
     pub(super) interrupt: AtomicUsize,
     pub(super) rate_limit_once: AtomicBool,
     pub(super) requests: Mutex<Vec<Option<ByteRange>>>,
@@ -275,6 +276,7 @@ impl MemoryHttp {
             chunks,
             data,
             status: AtomicU16::new(200),
+            get_error: Mutex::new(None),
             interrupt: AtomicUsize::new(0),
             rate_limit_once: AtomicBool::new(false),
             requests: Mutex::new(Vec::new()),
@@ -355,6 +357,9 @@ impl HttpPort for MemoryHttp {
         range: Option<ByteRange>,
     ) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
         self.requests.lock().expect("lock").push(range);
+        if let Some(error) = self.get_error.lock().expect("lock").clone() {
+            return Box::pin(async { Err(error) });
+        }
         if range.is_some() && self.rate_limit_once.swap(false, Ordering::SeqCst) {
             return Box::pin(async { Err(HttpError::Status(429)) });
         }

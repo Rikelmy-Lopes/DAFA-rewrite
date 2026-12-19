@@ -117,7 +117,8 @@ mod tests {
     use crate::features::downloads::model::segment::SegmentStatus;
     use crate::features::downloads::model::state::DownloadState;
     use crate::features::downloads::service::test_support::*;
-    use crate::ports::net::ByteRange;
+    use crate::i18n::catalog::Catalog;
+    use crate::ports::net::{ByteRange, HttpError};
 
     #[tokio::test]
     async fn interrupted_body_resumes_without_restarting_the_download() {
@@ -469,6 +470,35 @@ mod tests {
         assert_eq!(report.restored, 1);
         assert_eq!(fixture.service.downloads()[0].state, DownloadState::Paused);
         fixture
+    }
+
+    #[tokio::test]
+    async fn resuming_a_segmented_download_preserves_the_checkpoint_when_served_html() {
+        let fixture = restored_segmented_fixture(true);
+        let id = fixture.service.downloads()[0].id;
+        let part = fixture.storage.contents(&part_destination());
+        let saved = fixture.segments.load(id).expect("load segments");
+        *fixture.http.get_error.lock().expect("lock") = Some(HttpError::UnexpectedHtml);
+
+        fixture
+            .service
+            .apply(&ResumeDownload { id })
+            .await
+            .expect("resume");
+        fixture.service.wait_for_idle().await;
+
+        let view = fixture.service.download(id).expect("download");
+        assert_eq!(view.state, DownloadState::Failed);
+        let key = view.last_error.as_deref().expect("failure reason");
+        assert_eq!(key, "errors.download.unexpected_html");
+        Catalog::english()
+            .expect("catalog")
+            .translate(key)
+            .expect("translated failure reason");
+        assert_eq!(view.downloaded, 9);
+        assert_eq!(fixture.storage.contents(&part_destination()), part);
+        assert_eq!(fixture.segments.load(id).expect("load segments"), saved);
+        assert!(fixture.storage.contents(&destination()).is_none());
     }
 
     async fn assert_restarted_segmented_download_resumes(supports_ranges: bool) {

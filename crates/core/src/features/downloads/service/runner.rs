@@ -27,7 +27,7 @@ use crate::features::downloads::transfer::{
 use crate::ids::{DownloadId, IdSource};
 use crate::logging::{format_error_chain, redact_url};
 use crate::ports::fs::{StorageError, StoragePort};
-use crate::ports::net::HttpPort;
+use crate::ports::net::{HttpError, HttpPort};
 
 pub(super) struct Shared {
     pub(super) queue: Mutex<Queue>,
@@ -655,6 +655,7 @@ fn transfer_error_key(error: &TransferError) -> &'static str {
     match error {
         TransferError::Storage(_) => "errors.download.storage",
         TransferError::Cancelled => "errors.download.cancelled",
+        TransferError::Http(HttpError::UnexpectedHtml) => "errors.download.unexpected_html",
         TransferError::Http(_) => "errors.download.transfer",
     }
 }

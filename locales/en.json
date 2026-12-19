@@ -1,6 +1,7 @@
 {
   "errors.download.invalid_transition": "This action is not allowed in the current download state.",
   "errors.download.transfer": "The download failed while transferring data.",
+  "errors.download.unexpected_html": "The server returned a web page instead of the file. Open the original download page to get a fresh link.",
   "errors.download.storage": "The download failed while writing to disk.",
   "errors.download.cancelled": "The download was cancelled.",
   "errors.download.not_found": "The download does not exist.",

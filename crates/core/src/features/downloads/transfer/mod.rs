@@ -203,7 +203,9 @@ impl TransferError {
         match self {
             Self::Http(HttpError::Transport(_) | HttpError::Interrupted(_)) => true,
             Self::Http(HttpError::Status(status)) => *status >= 500 || *status == 429,
-            Self::Http(HttpError::Body(_)) | Self::Storage(_) | Self::Cancelled => false,
+            Self::Http(HttpError::Body(_) | HttpError::UnexpectedHtml)
+            | Self::Storage(_)
+            | Self::Cancelled => false,
         }
     }
 }
