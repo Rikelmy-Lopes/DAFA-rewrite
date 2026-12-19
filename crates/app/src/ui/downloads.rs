@@ -284,10 +284,22 @@ fn show_menu_popup(
                                 action,
                                 DownloadAction::OpenFile(_) | DownloadAction::OpenFolder(_)
                             ));
-                    if ui
-                        .add_enabled(enabled, egui::Button::new(view_model.translate(key)))
-                        .clicked()
-                    {
+                    let text = view_model.translate(key);
+                    let response = ui.add_enabled(
+                        enabled,
+                        egui::Label::new(text).sense(egui::Sense::click()).extend(),
+                    );
+                    if response.hovered() && enabled {
+                        ui.painter().rect_filled(
+                            response
+                                .rect
+                                .expand2(egui::vec2(theme.spacing.sm, theme.spacing.xs)),
+                            theme.shape.corner as f32,
+                            theme.palette.accent.gamma_multiply(0.15),
+                        );
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if response.clicked() {
                         if action.confirmation().is_some() {
                             view_model.set_confirmation_anchor(ui.min_rect().left_top());
                         }
