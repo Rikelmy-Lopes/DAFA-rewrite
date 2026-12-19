@@ -87,12 +87,14 @@ fn show_row(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme, downlo
     let openable = download.state == DownloadState::Completed;
 
     let mut row_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+    let hovered = response.contains_pointer();
+    let hover_fill = if hovered {
+        theme.palette.surface + egui::Color32::from_gray(15)
+    } else {
+        theme.palette.surface
+    };
     egui::Frame::new()
-        .fill(if response.hovered() {
-            ui.visuals().widgets.hovered.weak_bg_fill
-        } else {
-            theme.palette.surface
-        })
+        .fill(hover_fill)
         .stroke(egui::Stroke::new(theme.shape.border, theme.palette.border))
         .corner_radius(egui::CornerRadius::same(theme.shape.corner))
         .inner_margin(theme.spacing.md)
