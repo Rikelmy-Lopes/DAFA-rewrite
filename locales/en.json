@@ -84,7 +84,7 @@
   "downloads.menu.open": "Open file",
   "downloads.menu.reveal": "Show in folder",
   "downloads.cancel_confirm.title": "Cancel download?",
-  "downloads.cancel_confirm.body": "Partial data is kept so the download can be resumed later.",
+  "downloads.cancel_confirm.body": "It cannot be resumed later",
   "downloads.cancel_confirm.confirm": "Cancel download",
   "downloads.remove_confirm.title": "Remove download?",
   "downloads.remove_confirm.body": "Remove this download from the list? Completed files are kept; partial download data is deleted.",

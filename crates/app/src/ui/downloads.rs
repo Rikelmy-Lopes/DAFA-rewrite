@@ -193,12 +193,13 @@ fn toggle_action(
     id: DownloadId,
 ) -> Option<(RowIcon, &'static str, DownloadAction, bool)> {
     match state {
-        DownloadState::Added | DownloadState::Cancelled => Some((
+        DownloadState::Added => Some((
             RowIcon::Play,
             "downloads.menu.start",
             DownloadAction::Resume(id),
             true,
         )),
+        DownloadState::Cancelled => None,
         DownloadState::Queued | DownloadState::Running => Some((
             RowIcon::Pause,
             "downloads.menu.pause",
@@ -278,6 +279,8 @@ fn show_menu_popup(
                         );
                     let enabled = enabled
                         && (download.state != DownloadState::Completed
+                            || !matches!(action, DownloadAction::Cancel(_)))
+                        && (download.state != DownloadState::Cancelled
                             || !matches!(action, DownloadAction::Cancel(_)))
                         && (download.state == DownloadState::Completed
                             || !matches!(
