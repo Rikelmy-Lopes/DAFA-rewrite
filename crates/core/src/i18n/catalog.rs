@@ -129,6 +129,15 @@ mod tests {
     }
 
     #[test]
+    fn library_logs_label_resolves() {
+        let catalog = Catalog::english().expect("embedded catalog loads");
+        assert_eq!(
+            catalog.translate("settings.show_library_logs"),
+            Ok("Show library logs")
+        );
+    }
+
+    #[test]
     fn browser_history_keys_resolve() {
         let catalog = Catalog::english().expect("embedded catalog loads");
 

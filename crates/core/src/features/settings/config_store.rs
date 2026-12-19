@@ -122,6 +122,12 @@ pub fn parse_config(text: &str) -> ConfigLoad {
             &mut warnings,
         ),
         log_level: take(&mut map, "log_level", &defaults.log_level, &mut warnings),
+        show_library_logs: take(
+            &mut map,
+            "show_library_logs",
+            &defaults.show_library_logs,
+            &mut warnings,
+        ),
     };
     let config = enforce_positive_fields(config, &defaults, &mut warnings);
     ConfigLoad { config, warnings }
@@ -282,6 +288,42 @@ mod tests {
 
         assert_eq!(load.config.log_level, LogLevel::Debug);
         assert_eq!(load.warnings.len(), 0);
+    }
+
+    #[test]
+    fn library_visibility_round_trips_and_legacy_config_defaults_to_false() {
+        let file_system = Arc::new(RecordingFileSystem::default());
+        file_system.files.lock().expect("lock").insert(
+            PathBuf::from("config.json"),
+            r#"{"log_level":"debug"}"#.to_owned(),
+        );
+        let store = store(file_system);
+        let legacy = store.load().expect("legacy config");
+        assert!(!legacy.config.show_library_logs);
+        assert!(legacy.warnings.is_empty());
+        let config = Config {
+            show_library_logs: true,
+            ..legacy.config
+        };
+        store.save(&config).expect("save");
+        assert_eq!(store.load().expect("reload").config, config);
+    }
+
+    #[test]
+    fn invalid_library_visibility_falls_back_with_warning() {
+        let file_system = Arc::new(RecordingFileSystem::default());
+        file_system.files.lock().expect("lock").insert(
+            PathBuf::from("config.json"),
+            r#"{"show_library_logs":"yes"}"#.to_owned(),
+        );
+        let load = store(file_system).load().expect("load");
+        assert!(!load.config.show_library_logs);
+        assert_eq!(
+            load.warnings,
+            vec![ConfigWarningKind::InvalidField(
+                "show_library_logs".to_owned()
+            )]
+        );
     }
 
     #[test]

@@ -191,8 +191,9 @@ Initial config schema:
 | `segment_count` | positive integer | `4` | Segments per download when segmentation is available |
 | `webview_enabled` | boolean | `true` | Embedded browser visibility |
 | `log_level` | `error` \| `warn` \| `info` \| `debug` \| `trace` | `info` | Minimum log level, configurable in Settings |
+| `show_library_logs` | boolean | `false` | Include dependency logs at the configured level |
 
-The config adapter owns defaults, validation and migration. A missing file is created with defaults. A malformed file falls back to defaults, logs a warning and informs the user. An invalid known field falls back to that field's default; unknown fields are ignored. Unsupported versions are logged and fall back to defaults. Saves are atomic: write a temporary file in the same directory, flush it, then rename it into place. The log level, global download speed limit and concurrency limit apply changes made in Settings immediately. The segment count applies to downloads enqueued after the save; existing downloads keep the count assigned when they were enqueued.
+The config adapter owns defaults, validation and migration. A missing file is created with defaults. A malformed file falls back to defaults, logs a warning and informs the user. An invalid known field falls back to that field's default; unknown fields are ignored. Unsupported versions are logged and fall back to defaults. Saves are atomic: write a temporary file in the same directory, flush it, then rename it into place. The logging settings, global download speed limit and concurrency limit apply changes made in Settings immediately. The segment count applies to downloads enqueued after the save; existing downloads keep the count assigned when they were enqueued.
 
 The transport uses segments when the server supports ranges and reports the total file size, or when multiple saved segments exist from an earlier run; otherwise it falls back to a single stream. There is no separate segment-worker limit. A running download may use up to its stored `segment_count` segments, set when it was enqueued. Changing the setting affects new downloads only; `max_concurrent_downloads` limits running downloads. Transfers without an individual limit share the global bandwidth budget; each download with a limit uses that limit instead. Per-download bandwidth limits are optional settings on a download, not global config fields. The global limit is applied at runtime, so a change takes effect on running transfers immediately.
 
@@ -222,9 +223,9 @@ A segmented download writes one JSON state file per download. The file holds eve
 
 Release builds write daily files under the logs directory and create the directory when it is missing. Debug builds write only to the terminal and create no application log files. If the log directory or file writer cannot be prepared, the release logger falls back to the terminal and the application keeps working. Log files use daily rotation and retain a bounded number of files; the oldest are deleted.
 
-The configured `log_level` starts the logger and applies immediately when changed in Settings. A reload layer updates the running subscriber; the logger is never reinitialized and no second subscriber is installed. The same filter applies to the release file and the debug terminal.
+The configured logging settings start the logger and apply immediately when changed in Settings. A reload layer updates the running subscriber; the logger is never reinitialized and no second subscriber is installed. The same filter applies to the release file and the debug terminal.
 
-The filter sets the configured level for application modules and caps noisy third-party modules, such as `naga`, `wgpu_core`, `winit` and `wry`, at warning level or stricter. Their warnings and errors still appear; their `debug` and `trace` internals do not flood the log.
+By default, the filter accepts only the `dafa` and `dafa_core` target namespaces at the configured level. When `show_library_logs` is enabled, all targets are accepted at that level.
 
 Entries include timestamp, level, module target, file and line, action context and a message. Errors include their full source chain, the download ID where one exists, the destination path for filesystem failures, and the redacted endpoint for network failures. Record download queue, start, progress checkpoints, pause, resume, completion, failure and cancellation, plus config and webview lifecycle problems.
 

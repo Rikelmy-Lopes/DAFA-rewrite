@@ -42,6 +42,7 @@
   "settings.segment_count": "Segments per download",
   "settings.webview_enabled": "Show embedded browser",
   "settings.log_level": "Log level",
+  "settings.show_library_logs": "Show library logs",
   "settings.theme.system": "System",
   "settings.theme.light": "Light",
   "settings.theme.dark": "Dark",

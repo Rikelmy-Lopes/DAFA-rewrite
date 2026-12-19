@@ -156,7 +156,11 @@ pub fn bootstrap() -> Result<Bootstrap, ComposeError> {
         paths.config_file(),
     ));
     let initial_config = config_store.load()?.config;
-    let logging = Arc::new(start(&paths.logs_dir(), initial_config.log_level)?);
+    let logging = Arc::new(start(
+        &paths.logs_dir(),
+        initial_config.log_level,
+        initial_config.show_library_logs,
+    )?);
     tracing::info!(
         level = initial_config.log_level.as_str(),
         logs = %paths.logs_dir().display(),

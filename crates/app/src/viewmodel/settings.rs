@@ -2,8 +2,8 @@
 
 use dafa_core::dispatch::Command;
 use dafa_core::features::settings::commands::{
-    SetLogLevel, SetMaxConcurrentDownloads, SetMaxDownloadSpeed, SetSegmentCount, SetTheme,
-    SetWebviewEnabled,
+    SetLogLevel, SetMaxConcurrentDownloads, SetMaxDownloadSpeed, SetSegmentCount,
+    SetShowLibraryLogs, SetTheme, SetWebviewEnabled,
 };
 use dafa_core::features::settings::model::SettingsSnapshot;
 
@@ -57,6 +57,11 @@ impl ViewModel {
         if draft.log_level != current.log_level {
             commands.push(Box::new(SetLogLevel {
                 level: draft.log_level,
+            }));
+        }
+        if draft.show_library_logs != current.show_library_logs {
+            commands.push(Box::new(SetShowLibraryLogs {
+                value: draft.show_library_logs,
             }));
         }
         if commands.is_empty() {
