@@ -7,6 +7,7 @@ use dafa_core::features::downloads::commands::EnqueueMode;
 use crate::app::viewport::dialog_viewport;
 use crate::theme::Theme;
 use crate::ui::dialogs::download::{self, DownloadDecision, DownloadLabels};
+use crate::ui::dialogs::file_finder;
 use crate::ui::dialogs::manual_url::{self, ManualUrlDecision, ManualUrlLabels};
 use crate::viewmodel::ViewModel;
 
@@ -18,6 +19,9 @@ pub fn show_overlays(
     download_labels: &DownloadLabels,
     manual_labels: &ManualUrlLabels,
 ) {
+    if view_model.file_finder_open() {
+        file_finder::show(view_model, context);
+    }
     if view_model.manual_url_dialog_open() {
         show_manual_dialog(view_model, context, theme, manual_labels);
     }

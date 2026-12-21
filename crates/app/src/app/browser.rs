@@ -28,8 +28,8 @@ pub fn sync_webview(
                 context.request_repaint();
             }
         }
-        if !enabled {
-            *webview = None;
+        if !enabled && webview.take().is_some() {
+            view_model.reset_file_scan();
         }
         return;
     }
@@ -47,6 +47,7 @@ pub fn sync_webview(
             &initial,
             view_model.webview_data_dir(),
             view_model.browser_sender(),
+            view_model.file_scan_input(),
         ) {
             Ok(created) => *webview = Some(created),
             Err(error) => {
@@ -60,14 +61,19 @@ pub fn sync_webview(
     let commands = view_model.take_browser_commands();
     apply_browser_commands(webview, commands);
     if let Some(webview) = webview {
-        match webview.show(rect, scale) {
+        let result = if view_model.file_finder_open() {
+            webview.hide()
+        } else {
+            webview.show(rect, scale)
+        };
+        match result {
             Ok(repaint) => {
                 if repaint {
                     context.request_repaint();
                 }
             }
             Err(error) => {
-                tracing::error!(%error, "webview could not be shown");
+                tracing::error!(%error, "webview bounds could not be updated");
             }
         }
     }
@@ -85,6 +91,7 @@ pub fn apply_browser_commands(webview: &mut Option<BrowserWebView>, commands: Ve
             BrowserCommand::Forward => webview.forward(),
             BrowserCommand::Reload => webview.reload(),
             BrowserCommand::FetchTitle(url) => webview.fetch_title(&url),
+            BrowserCommand::FindFiles { scan, settings } => webview.find_files(scan, settings),
             BrowserCommand::FocusParent => {
                 webview.focus_parent();
                 Ok(())

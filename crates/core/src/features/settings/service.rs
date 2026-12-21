@@ -6,8 +6,8 @@ use crate::dispatch::{
     BoxFuture, Command, CommandError, CommandHandler, CommandId, Dispatcher, Event, EventBus,
 };
 use crate::features::settings::commands::{
-    SetLocale, SetLogLevel, SetMaxConcurrentDownloads, SetMaxDownloadSpeed, SetSegmentCount,
-    SetShowLibraryLogs, SetTheme, SetWebviewEnabled,
+    SetFileFinder, SetLocale, SetLogLevel, SetMaxConcurrentDownloads, SetMaxDownloadSpeed,
+    SetSegmentCount, SetShowLibraryLogs, SetTheme, SetWebviewEnabled,
 };
 use crate::features::settings::events::{ConfigWarning, SettingsChanged};
 use crate::features::settings::model::{Config, ConfigError, SettingsSnapshot};
@@ -223,6 +223,9 @@ fn apply_to_config(
     } else if let Some(command) = any.downcast_ref::<SetWebviewEnabled>() {
         config.webview_enabled = command.value;
         Ok(ConfigChanges::default())
+    } else if let Some(command) = any.downcast_ref::<SetFileFinder>() {
+        config.file_finder = command.value;
+        Ok(ConfigChanges::default())
     } else if let Some(command) = any.downcast_ref::<SetLogLevel>() {
         config.log_level = command.level;
         Ok(ConfigChanges {
@@ -260,16 +263,7 @@ fn config_write_error(error: ConfigError) -> CommandError {
 /// Registers every settings command with the dispatcher.
 pub fn register_handlers(dispatcher: &Dispatcher, service: Arc<SettingsService>) {
     let handler: Arc<dyn CommandHandler> = Arc::new(SettingsHandlers { service });
-    for id in [
-        SetLocale::ID,
-        SetTheme::ID,
-        SetMaxConcurrentDownloads::ID,
-        SetMaxDownloadSpeed::ID,
-        SetSegmentCount::ID,
-        SetWebviewEnabled::ID,
-        SetLogLevel::ID,
-        SetShowLibraryLogs::ID,
-    ] {
+    for id in command_ids() {
         dispatcher.register(id, Arc::clone(&handler));
     }
 }
@@ -289,7 +283,7 @@ impl CommandHandler for SettingsHandlers {
 
 /// Returns every settings command identifier.
 #[must_use]
-pub fn command_ids() -> [CommandId; 8] {
+pub fn command_ids() -> [CommandId; 9] {
     [
         SetLocale::ID,
         SetTheme::ID,
@@ -297,6 +291,7 @@ pub fn command_ids() -> [CommandId; 8] {
         SetMaxDownloadSpeed::ID,
         SetSegmentCount::ID,
         SetWebviewEnabled::ID,
+        SetFileFinder::ID,
         SetLogLevel::ID,
         SetShowLibraryLogs::ID,
     ]
@@ -305,10 +300,11 @@ pub fn command_ids() -> [CommandId; 8] {
 #[cfg(test)]
 mod tests {
     use std::any::Any;
+    use std::num::NonZeroU32;
     use std::sync::Mutex;
 
     use super::*;
-    use crate::features::settings::model::{LogLevel, Theme};
+    use crate::features::settings::model::{FileFinderSettings, LogLevel, Theme};
     use crate::features::settings::ports::ConfigWarningKind;
     #[derive(Debug, Default)]
     struct MemoryStore {
@@ -431,6 +427,39 @@ mod tests {
         );
         assert_eq!(*store.saves.lock().expect("lock"), 1);
         assert!(events.iter().any(|event| event.name() == "SettingsChanged"));
+    }
+
+    #[tokio::test]
+    async fn file_finder_command_persists_preferences_and_emits_the_snapshot() {
+        let (service, store, _, _, _, _) = service();
+        let preferences = FileFinderSettings {
+            images: false,
+            depth: NonZeroU32::new(3).expect("positive depth"),
+        };
+
+        let events = service
+            .apply(&SetFileFinder { value: preferences })
+            .await
+            .expect("apply succeeds");
+
+        assert_eq!(
+            store
+                .config
+                .lock()
+                .expect("lock")
+                .as_ref()
+                .map(|c| c.file_finder),
+            Some(preferences)
+        );
+        assert_eq!(
+            events.iter().find_map(|event| {
+                event
+                    .as_any()
+                    .downcast_ref::<SettingsChanged>()
+                    .map(|changed| changed.snapshot.file_finder)
+            }),
+            Some(preferences)
+        );
     }
 
     #[tokio::test]

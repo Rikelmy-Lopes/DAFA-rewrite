@@ -121,6 +121,12 @@ pub fn parse_config(text: &str) -> ConfigLoad {
             &defaults.webview_enabled,
             &mut warnings,
         ),
+        file_finder: take(
+            &mut map,
+            "file_finder",
+            &defaults.file_finder,
+            &mut warnings,
+        ),
         log_level: take(&mut map, "log_level", &defaults.log_level, &mut warnings),
         show_library_logs: take(
             &mut map,
@@ -185,8 +191,9 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
-    use crate::features::settings::model::{LogLevel, Theme};
+    use crate::features::settings::model::{FileFinderSettings, LogLevel, Theme};
     use crate::ports::fs::FsError;
+    use std::num::NonZeroU32;
 
     #[derive(Debug, Default)]
     struct RecordingFileSystem {
@@ -307,6 +314,53 @@ mod tests {
         };
         store.save(&config).expect("save");
         assert_eq!(store.load().expect("reload").config, config);
+    }
+
+    #[test]
+    fn file_finder_preferences_round_trip_and_default_for_legacy_config() {
+        let file_system = Arc::new(RecordingFileSystem::default());
+        file_system
+            .files
+            .lock()
+            .expect("lock")
+            .insert(PathBuf::from("config.json"), r#"{"version":1}"#.to_owned());
+        let store = store(file_system);
+        let legacy = store.load().expect("legacy config");
+        assert!(legacy.config.file_finder.images);
+        assert_eq!(legacy.config.file_finder.depth.get(), 2);
+        assert!(legacy.warnings.is_empty());
+
+        let preferences = FileFinderSettings {
+            images: false,
+            depth: NonZeroU32::new(5).expect("positive depth"),
+        };
+        let config = Config {
+            file_finder: preferences,
+            ..legacy.config
+        };
+        store.save(&config).expect("save");
+
+        assert_eq!(
+            store.load().expect("reload").config.file_finder,
+            preferences
+        );
+    }
+
+    #[test]
+    fn zero_file_finder_depth_falls_back_with_warning() {
+        let file_system = Arc::new(RecordingFileSystem::default());
+        file_system.files.lock().expect("lock").insert(
+            PathBuf::from("config.json"),
+            r#"{"file_finder":{"depth":0}}"#.to_owned(),
+        );
+
+        let load = store(file_system).load().expect("load");
+
+        assert_eq!(load.config.file_finder, FileFinderSettings::default());
+        assert_eq!(
+            load.warnings,
+            vec![ConfigWarningKind::InvalidField("file_finder".to_owned())]
+        );
     }
 
     #[test]

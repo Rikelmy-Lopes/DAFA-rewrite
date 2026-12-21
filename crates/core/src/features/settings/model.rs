@@ -1,5 +1,7 @@
 //! Configuration model and validation.
 
+use std::num::NonZeroU32;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -78,6 +80,25 @@ pub enum ConfigError {
     UnsupportedVersion(u32),
 }
 
+/// Filters and frame depth for the browser file finder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FileFinderSettings {
+    /// Whether to look for images.
+    pub images: bool,
+    /// Number of document levels to scan, including the main page.
+    pub depth: NonZeroU32,
+}
+
+impl Default for FileFinderSettings {
+    fn default() -> Self {
+        Self {
+            images: true,
+            depth: NonZeroU32::MIN.saturating_add(1),
+        }
+    }
+}
+
 /// Persisted user configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -96,6 +117,9 @@ pub struct Config {
     pub segment_count: u32,
     /// Whether the embedded browser is shown.
     pub webview_enabled: bool,
+    /// Browser file finder preferences.
+    #[serde(default)]
+    pub file_finder: FileFinderSettings,
     /// Minimum log level.
     pub log_level: LogLevel,
     /// Whether dependency logs are included.
@@ -113,6 +137,7 @@ impl Default for Config {
             max_download_speed: default_max_download_speed(),
             segment_count: default_segment_count(),
             webview_enabled: default_webview_enabled(),
+            file_finder: FileFinderSettings::default(),
             log_level: LogLevel::default(),
             show_library_logs: default_show_library_logs(),
         }
@@ -152,6 +177,7 @@ impl Config {
             max_download_speed: self.max_download_speed,
             segment_count: self.segment_count,
             webview_enabled: self.webview_enabled,
+            file_finder: self.file_finder,
             log_level: self.log_level,
             show_library_logs: self.show_library_logs,
         }
@@ -173,6 +199,8 @@ pub struct SettingsSnapshot {
     pub segment_count: u32,
     /// Whether the embedded browser is shown.
     pub webview_enabled: bool,
+    /// Browser file finder preferences.
+    pub file_finder: FileFinderSettings,
     /// Minimum log level.
     pub log_level: LogLevel,
     /// Whether dependency logs are included.
@@ -236,6 +264,10 @@ mod tests {
             max_download_speed: 1024,
             segment_count: 8,
             webview_enabled: false,
+            file_finder: FileFinderSettings {
+                images: false,
+                depth: NonZeroU32::MIN,
+            },
             log_level: LogLevel::Trace,
             show_library_logs: true,
         };

@@ -14,7 +14,7 @@ pub fn show(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) -> Opt
     let back = view_model.translate("browser.back");
     let forward = view_model.translate("browser.forward");
     let reload = view_model.translate("browser.reload");
-    let capture = view_model.translate("browser.capture");
+    let find_files = view_model.file_finder_label();
     let history = view_model.translate("browser.history");
     let placeholder = view_model.translate("browser.url.placeholder");
 
@@ -36,8 +36,12 @@ pub fn show(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) -> Opt
         }
         ui.add_space(theme.spacing.xs);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.add(primary_button(capture)).clicked() {
-                view_model.download_current_page();
+            let available = view_model.webview_enabled() && !view_model.webview_failed();
+            if ui
+                .add_enabled(available, primary_button(find_files))
+                .clicked()
+            {
+                view_model.open_file_finder();
             }
             let field = egui::TextEdit::singleline(view_model.browser_input_mut())
                 .hint_text(placeholder)

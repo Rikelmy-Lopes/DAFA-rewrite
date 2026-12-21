@@ -3,7 +3,7 @@
 use std::any::Any;
 
 use crate::dispatch::{Command, CommandId};
-use crate::features::settings::model::Theme;
+use crate::features::settings::model::{FileFinderSettings, Theme};
 
 /// Changes the interface language.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,6 +128,28 @@ impl SetWebviewEnabled {
 }
 
 impl Command for SetWebviewEnabled {
+    fn id(&self) -> CommandId {
+        Self::ID
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Saves the browser file finder filters and scan depth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetFileFinder {
+    /// New file finder preferences.
+    pub value: FileFinderSettings,
+}
+
+impl SetFileFinder {
+    /// Stable command identifier.
+    pub const ID: CommandId = CommandId::new("settings.set_file_finder");
+}
+
+impl Command for SetFileFinder {
     fn id(&self) -> CommandId {
         Self::ID
     }

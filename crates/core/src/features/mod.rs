@@ -5,4 +5,5 @@
 
 pub mod browser;
 pub mod downloads;
+pub mod file_finder;
 pub mod settings;

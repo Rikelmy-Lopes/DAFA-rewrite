@@ -1,14 +1,21 @@
 //! Embedded wry browser owned by the UI thread.
 
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+mod windows_frames;
+
 use std::cell::Cell;
 use std::path::Path;
 use std::sync::mpsc::Sender;
 
+use dafa_core::features::file_finder::FILE_FINDER_SCRIPT;
+use dafa_core::features::settings::model::FileFinderSettings;
 use eframe::egui;
+use tokio::sync::mpsc::UnboundedSender;
 use wry::dpi::{PhysicalPosition, PhysicalSize};
 use wry::{PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder};
 
-use crate::viewmodel::BrowserMessage;
+use crate::viewmodel::{BrowserMessage, ScanInput};
 
 /// Horizontal offset that keeps a collapsed webview outside the parent client area.
 const HIDDEN_X: i32 = -100_000;
@@ -38,16 +45,22 @@ impl BrowserWebView {
         initial_url: &str,
         data_dir: &Path,
         messages: Sender<BrowserMessage>,
+        scan_input: UnboundedSender<ScanInput>,
     ) -> Result<Self, String> {
         let download_messages = messages.clone();
         let view_messages = messages.clone();
         let bounds = bounds(rect, scale);
         let mut context = WebContext::new(Some(data_dir.to_path_buf()));
+        #[cfg(target_os = "windows")]
+        let frame_input = scan_input.clone();
+        let frame_scan = include_str!("webview/frame_scan.js");
+        let script = format!(
+            "(() => {{\n{FILE_FINDER_SCRIPT}\n{frame_scan}\ninstallFrameScanner(fileFinder);\n}})();"
+        );
         let builder = WebViewBuilder::new_with_web_context(&mut context)
-            .with_url(if initial_url.is_empty() {
-                DEFAULT_URL
-            } else {
-                initial_url
+            .with_initialization_script_for_main_only(script, false)
+            .with_ipc_handler(move |request| {
+                let _ = scan_input.send(ScanInput::Message(request.into_body()));
             })
             .with_bounds(bounds)
             .with_focused(false)
@@ -66,6 +79,16 @@ impl BrowserWebView {
         let view = builder
             .build_as_child(frame)
             .map_err(|error| error.to_string())?;
+        #[cfg(target_os = "windows")]
+        if let Err(error) = windows_frames::subscribe(&view, frame_input) {
+            tracing::warn!(%error, "webview frame scanning is unavailable");
+        }
+        view.load_url(if initial_url.is_empty() {
+            DEFAULT_URL
+        } else {
+            initial_url
+        })
+        .map_err(|error| error.to_string())?;
         Ok(Self {
             view,
             _context: context,
@@ -110,11 +133,11 @@ impl BrowserWebView {
             .get()
             .or_else(|| self.view.bounds().ok())
             .unwrap_or_default();
-        self.on_screen.set(false);
-        self.last_bounds.set(None);
         self.view
             .set_bounds(offscreen_bounds(current))
             .map_err(|error| error.to_string())?;
+        self.on_screen.set(false);
+        self.last_bounds.set(None);
         Ok(true)
     }
 
@@ -135,6 +158,14 @@ impl BrowserWebView {
     /// Returns the platform error text when the address is rejected.
     pub fn navigate(&self, url: &str) -> Result<(), String> {
         self.view.load_url(url).map_err(|error| error.to_string())
+    }
+
+    /// Starts an asynchronous scan in the current document.
+    pub fn find_files(&self, scan: u32, settings: FileFinderSettings) -> Result<(), String> {
+        let options = serde_json::to_string(&settings).map_err(|error| error.to_string())?;
+        self.view
+            .evaluate_script(&format!("window.__dafaFindFiles?.({scan}, {options});"))
+            .map_err(|error| error.to_string())
     }
 
     /// Reads the document title of the loaded page.

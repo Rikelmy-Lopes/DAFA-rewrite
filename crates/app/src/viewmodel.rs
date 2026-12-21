@@ -26,6 +26,8 @@ use url::Url;
 use crate::open;
 
 mod browser;
+mod file_finder;
+pub(crate) use file_finder::ScanInput;
 mod confirmation;
 mod downloads;
 mod notifications;
@@ -133,12 +135,19 @@ pub enum BrowserCommand {
     Reload,
     /// Read the document title of a loaded page.
     FetchTitle(String),
+    /// Scan the current page using the chosen file filters.
+    FindFiles {
+        /// Scan identifier used to reject stale replies.
+        scan: u32,
+        /// Enabled file types and frame depth.
+        settings: dafa_core::features::settings::model::FileFinderSettings,
+    },
     /// Return keyboard focus to the parent window.
     FocusParent,
 }
 
 /// Messages reported by webview callbacks.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum BrowserMessage {
     /// A page started loading.
     LoadStarted,
@@ -153,6 +162,10 @@ pub enum BrowserMessage {
     },
     /// The page started a download.
     DownloadRequested(String),
+    /// A document reported new file candidates.
+    FilesChanged(u32),
+    /// The active scan completed or timed out.
+    FileScanFinished(u32, dafa_core::features::file_finder::ScanResults),
 }
 
 /// One action available on a download row.
@@ -313,6 +326,12 @@ impl ViewModel {
                 }
             }
         });
+        let browser = BrowserState::new(
+            deps.history,
+            deps.webview_data_dir,
+            deps.snapshot.file_finder,
+            &deps.runtime,
+        );
         let mut view_model = Self {
             screen: Screen::Downloads,
             runtime: deps.runtime,
@@ -322,7 +341,7 @@ impl ViewModel {
             downloads: DownloadsState::new(downloads),
             downloads_dir: deps.downloads_dir,
             settings: SettingsState::new(deps.snapshot),
-            browser: BrowserState::new(deps.history, deps.webview_data_dir),
+            browser,
             pending: VecDeque::new(),
             preview_sender,
             preview_outcomes,

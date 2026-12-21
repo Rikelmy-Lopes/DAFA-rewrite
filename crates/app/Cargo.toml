@@ -25,5 +25,9 @@ uuid.workspace = true
 wry.workspace = true
 rfd.workspace = true
 
+[target.'cfg(target_os = "windows")'.dependencies]
+webview2-com = "0.39"
+windows-core = "0.62"
+
 [lints]
 workspace = true

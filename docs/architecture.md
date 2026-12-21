@@ -39,6 +39,7 @@ dafa/
 │   │       └── features/
 │   │           ├── browser/
 │   │           ├── downloads/
+│   │           ├── file_finder/
 │   │           └── settings/
 │   └── app/
 │       └── src/
@@ -191,6 +192,7 @@ Initial config schema:
 | `segment_count` | positive integer | `4` | Segments per download when segmentation is available |
 | `webview_enabled` | boolean | `true` | Embedded browser visibility |
 | `log_level` | `error` \| `warn` \| `info` \| `debug` \| `trace` | `info` | Minimum log level, configurable in Settings |
+| `file_finder` | Object with boolean `images` and positive integer `depth` | `{"images":true,"depth":2}` | File filters and frame depth, configurable in Find files |
 | `show_library_logs` | boolean | `false` | Include dependency logs at the configured level |
 
 The config adapter owns defaults, validation and migration. A missing file is created with defaults. A malformed file falls back to defaults, logs a warning and informs the user. An invalid known field falls back to that field's default; unknown fields are ignored. Unsupported versions are logged and fall back to defaults. Saves are atomic: write a temporary file in the same directory, flush it, then rename it into place. The logging settings, global download speed limit and concurrency limit apply changes made in Settings immediately. The segment count applies to downloads enqueued after the save; existing downloads keep the count assigned when they were enqueued.

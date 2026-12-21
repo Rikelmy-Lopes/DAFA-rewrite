@@ -1,7 +1,9 @@
 //! Browser navigation, history and webview messages.
 
+use super::file_finder::FileFinder;
 use super::{BrowserCommand, BrowserHistory, BrowserMessage, HistoryEntry, ViewModel};
 use dafa_core::features::browser::url::resolve_address;
+use dafa_core::features::settings::model::FileFinderSettings;
 use dafa_core::logging::format_error_chain;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
@@ -13,6 +15,7 @@ pub(super) struct BrowserState {
     pub(super) commands: Vec<BrowserCommand>,
     pub(super) failed: bool,
     pub(super) loading: bool,
+    pub(super) finder: FileFinder,
     history_service: Arc<BrowserHistory>,
     history: Vec<HistoryEntry>,
     history_open: bool,
@@ -22,7 +25,12 @@ pub(super) struct BrowserState {
 }
 
 impl BrowserState {
-    pub(super) fn new(history_service: Arc<BrowserHistory>, webview_data_dir: PathBuf) -> Self {
+    pub(super) fn new(
+        history_service: Arc<BrowserHistory>,
+        webview_data_dir: PathBuf,
+        settings: FileFinderSettings,
+        runtime: &tokio::runtime::Handle,
+    ) -> Self {
         let (sender, messages) = mpsc::channel();
         Self {
             input: String::new(),
@@ -30,6 +38,7 @@ impl BrowserState {
             commands: Vec::new(),
             failed: false,
             loading: false,
+            finder: FileFinder::new(settings, runtime, sender.clone()),
             history: history_service.entries(),
             history_service,
             history_open: false,
@@ -99,7 +108,7 @@ impl ViewModel {
             return;
         };
         self.browser.input = url.clone();
-        self.browser.commands.push(BrowserCommand::Navigate(url));
+        self.queue_navigation(BrowserCommand::Navigate(url));
         self.browser.history_open = false;
     }
 
@@ -109,36 +118,33 @@ impl ViewModel {
             return;
         };
         self.browser.input = url.clone();
-        self.browser.commands.push(BrowserCommand::Navigate(url));
+        self.queue_navigation(BrowserCommand::Navigate(url));
     }
 
     /// Queues a back navigation.
     pub fn go_back(&mut self) {
-        self.browser.commands.push(BrowserCommand::Back);
+        self.queue_navigation(BrowserCommand::Back);
     }
 
     /// Queues a forward navigation.
     pub fn go_forward(&mut self) {
-        self.browser.commands.push(BrowserCommand::Forward);
+        self.queue_navigation(BrowserCommand::Forward);
     }
 
     /// Queues a reload.
     pub fn reload(&mut self) {
-        self.browser.commands.push(BrowserCommand::Reload);
+        self.queue_navigation(BrowserCommand::Reload);
+    }
+
+    fn queue_navigation(&mut self, command: BrowserCommand) {
+        self.browser.finder.reset();
+        self.browser.finder.refresh_now();
+        self.browser.commands.push(command);
     }
 
     /// Queues a request to return focus to the parent window.
     pub fn focus_parent(&mut self) {
         self.browser.commands.push(BrowserCommand::FocusParent);
-    }
-
-    /// Opens the confirmation dialog for the current page URL.
-    pub fn download_current_page(&mut self) {
-        let url = self.browser.current_url.clone();
-        if url.is_empty() {
-            return;
-        }
-        self.push_pending(url);
     }
 
     /// Returns and clears pending webview commands.
@@ -160,7 +166,10 @@ impl ViewModel {
     pub(super) fn poll_browser_messages(&mut self) {
         while let Ok(message) = self.browser.messages.try_recv() {
             match message {
-                BrowserMessage::LoadStarted => self.browser.loading = true,
+                BrowserMessage::LoadStarted => {
+                    self.browser.loading = true;
+                    self.browser.finder.reset();
+                }
                 BrowserMessage::Loaded(url) => {
                     self.browser.loading = false;
                     self.browser.input.clone_from(&url);
@@ -168,6 +177,7 @@ impl ViewModel {
                     self.record_visit();
                     let url = self.browser.current_url.clone();
                     self.browser.commands.push(BrowserCommand::FetchTitle(url));
+                    self.browser.finder.refresh_now();
                 }
                 BrowserMessage::Title { url, title } => {
                     if self.browser.history_service.update_title(&url, &title) {
@@ -176,6 +186,15 @@ impl ViewModel {
                     }
                 }
                 BrowserMessage::DownloadRequested(url) => self.push_pending(url),
+                BrowserMessage::FilesChanged(depth) => self.browser.finder.document_changed(depth),
+                BrowserMessage::FileScanFinished(scan, results) => {
+                    self.browser.finder.apply_results(scan, results);
+                }
+            }
+        }
+        if self.webview_enabled() && !self.webview_failed() {
+            if let Some(scan) = self.browser.finder.next_scan() {
+                self.browser.commands.push(scan);
             }
         }
     }

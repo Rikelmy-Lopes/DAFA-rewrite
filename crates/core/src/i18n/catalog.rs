@@ -222,6 +222,29 @@ mod tests {
     }
 
     #[test]
+    fn file_finder_keys_resolve() {
+        let catalog = Catalog::english().expect("embedded catalog loads");
+
+        assert_eq!(
+            catalog.translate("browser.find_files"),
+            Ok("Find files ({count})")
+        );
+        for key in [
+            "browser.find_files.images",
+            "browser.find_files.depth",
+            "browser.find_files.depth_help",
+            "browser.find_files.no_filters",
+            "browser.find_files.scanning",
+            "browser.find_files.empty",
+            "browser.find_files.partial",
+            "browser.find_files.failed",
+            "browser.find_files.close",
+        ] {
+            assert!(catalog.translate(key).is_ok(), "missing key: {key}");
+        }
+    }
+
+    #[test]
     fn download_menu_start_key_resolves() {
         let catalog = Catalog::english().expect("embedded catalog loads");
 
