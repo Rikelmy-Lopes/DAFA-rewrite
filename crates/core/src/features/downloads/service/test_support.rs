@@ -37,6 +37,7 @@ pub(super) struct MemoryState {
     pub(super) queue: Mutex<Option<Queue>>,
     pub(super) saves: AtomicUsize,
     pub(super) warning: Mutex<Option<&'static str>>,
+    pub(super) fail_save: AtomicBool,
 }
 
 impl DownloadStatePersistence for MemoryState {
@@ -54,6 +55,9 @@ impl DownloadStatePersistence for MemoryState {
     }
 
     fn save(&self, queue: &Queue) -> Result<(), DownloadError> {
+        if self.fail_save.load(Ordering::SeqCst) {
+            return Err(DownloadError::Storage("state save failed".to_owned()));
+        }
         *self.queue.lock().expect("lock") = Some(queue.clone());
         self.saves.fetch_add(1, Ordering::SeqCst);
         Ok(())

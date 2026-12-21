@@ -94,7 +94,7 @@ Failed -> Queued (user retry) or Cancelled
 Added/Queued/Running/Paused/Failed -> Cancelled
 ```
 
-`Added` is not persisted. After a process restart, `Queued`, `Running` and `Pausing` become `Paused`; terminal states stay terminal. The scheduler is not persisted and does not start downloads on startup.
+See [Download state persistence](#download-state) for startup behavior.
 
 `Completed` and `Cancelled` are terminal. Remove is a queue operation, not a state. Cancel keeps the partial `.part` and segment state for resume. Remove deletes the `.part` and segment state; removing a completed download deletes the final file. Batch remove from list keeps completed destinations and deletes incomplete temporary data; batch delete files deletes the destination in every state plus all temporary data. Progress is monotonic within a run and bounded by the total size.
 
@@ -205,7 +205,7 @@ Downloads survive restarts through JSON state files, written atomically (tempora
 
 `downloads.json` stores the queue and every download: id, source URL, destination, resolved filename, optional per-download bandwidth limit, state, progress, elapsed time, segment count, range-support flag, error and timestamps. It is written on state changes and periodically, and flushed on shutdown. The app loads it before the scheduler starts.
 
-- `Added` is not persisted; a saved entry is `Queued` or later.
+- `Added` is saved before the add command succeeds and restores as `Added`. The download waits for the user to start it.
 - `Queued` restores as `Paused`; the scheduler does not start it.
 - `Running` and `Pausing` restore as `Paused`; they resume from the saved offset after the user resumes them.
 - `Paused` restores as `Paused`; it resumes from its saved offset after the user resumes it.

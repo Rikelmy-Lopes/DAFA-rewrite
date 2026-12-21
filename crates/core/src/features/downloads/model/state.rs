@@ -7,7 +7,7 @@ use thiserror::Error;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DownloadState {
-    /// Accepted by the user, not yet started. Never persisted.
+    /// Accepted by the user, not yet started.
     Added,
     /// Waiting for a concurrency slot.
     Queued,
@@ -86,16 +86,12 @@ impl DownloadState {
         }
     }
 
-    /// Returns the state restored from persistence, or `None` when the entry
-    /// is dropped.
+    /// Returns the state to use when restoring the download from persistence.
     #[must_use]
     pub const fn restored(&self) -> Option<Self> {
         match self {
-            Self::Added => None,
             Self::Queued | Self::Running | Self::Pausing | Self::Paused => Some(Self::Paused),
-            Self::Completed => Some(Self::Completed),
-            Self::Failed => Some(Self::Failed),
-            Self::Cancelled => Some(Self::Cancelled),
+            Self::Added | Self::Completed | Self::Failed | Self::Cancelled => Some(*self),
         }
     }
 
@@ -151,8 +147,8 @@ mod tests {
     }
 
     #[test]
-    fn added_is_dropped_on_restore() {
-        assert_eq!(DownloadState::Added.restored(), None);
+    fn added_stays_added_on_restore() {
+        assert_eq!(DownloadState::Added.restored(), Some(DownloadState::Added));
     }
 
     #[test]

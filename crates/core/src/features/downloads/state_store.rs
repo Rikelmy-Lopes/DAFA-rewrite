@@ -195,7 +195,6 @@ impl<F: FileSystem> DownloadStateStore<F> {
             downloads: queue
                 .ordered()
                 .iter()
-                .filter(|download| download.state != DownloadState::Added)
                 .map(DownloadRecord::from_download)
                 .collect(),
         };
@@ -301,10 +300,11 @@ mod tests {
             .iter()
             .map(|item| item.state)
             .collect();
-        assert_eq!(states.len(), 7);
+        assert_eq!(states.len(), 8);
         assert_eq!(
             states,
             vec![
+                DownloadState::Added,
                 DownloadState::Paused,
                 DownloadState::Paused,
                 DownloadState::Paused,
@@ -392,7 +392,7 @@ mod tests {
     }
 
     #[test]
-    fn added_state_is_never_written() {
+    fn added_state_is_written_to_json() {
         let (directory, store) = store();
         let mut queue = Queue::new();
         queue.add(download(1, DownloadState::Added, 1));
@@ -400,6 +400,8 @@ mod tests {
         store.save(&queue).expect("save");
 
         let text = std::fs::read_to_string(directory.path().join("downloads.json")).expect("read");
-        assert!(!text.contains("added"));
+        let file: StateFile = serde_json::from_str(&text).expect("decode");
+        assert_eq!(file.downloads.len(), 1);
+        assert_eq!(file.downloads[0].state, DownloadState::Added);
     }
 }

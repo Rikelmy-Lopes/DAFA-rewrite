@@ -153,14 +153,17 @@ impl DownloadsService {
             filename = %download.filename,
             destination = %download.destination.display(),
             state = ?download.state,
-            "download enqueued"
+            "adding download to queue"
         );
         {
             let Ok(mut queue) = self.shared.queue.lock() else {
                 return Err(DownloadError::Storage("queue lock poisoned".to_owned()).into());
             };
             queue.add(download);
-            self.shared.save_queue(&queue).map_err(command_error)?;
+            if let Err(error) = self.shared.save_queue(&queue) {
+                queue.remove(id);
+                return Err(command_error(error));
+            }
         }
         self.shared.publish(Arc::new(DownloadQueued { id }));
         self.shared.publish_queue_changed();
@@ -567,6 +570,42 @@ mod tests {
         assert!(fixture.storage.contents(&part_destination()).is_none());
         let names = drain(&mut events);
         assert!(!names.contains(&"DownloadStarted".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn added_download_restores_without_flushing_or_starting() {
+        let fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 1);
+        let mut command = enqueue("https://example.test/file.bin");
+        command.mode = EnqueueMode::Hold;
+        fixture.service.apply(&command).await.expect("enqueue");
+        let id = fixture.service.downloads()[0].id;
+        let mut events = fixture.events.subscribe();
+
+        let report = fixture.service.restore().expect("restore");
+        fixture.service.wait_for_idle().await;
+
+        assert_eq!(report.restored, 1);
+        let restored = fixture.service.download(id).expect("restored download");
+        assert_eq!(restored.state, DownloadState::Added);
+        assert!(!drain(&mut events).contains(&"DownloadStarted".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn failed_enqueue_save_leaves_no_download_to_conflict_with_retry() {
+        let fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 1);
+        let mut command = enqueue("https://example.test/file.bin");
+        command.mode = EnqueueMode::Hold;
+        fixture.state.fail_save.store(true, Ordering::SeqCst);
+
+        let failure = fixture.service.apply(&command).await;
+
+        assert!(matches!(failure, Err(CommandError::Handler { .. })));
+        assert!(fixture.service.downloads().is_empty());
+
+        fixture.state.fail_save.store(false, Ordering::SeqCst);
+        fixture.service.apply(&command).await.expect("retry");
+
+        assert_eq!(fixture.service.downloads()[0].filename, "file.bin");
     }
 
     #[tokio::test]
