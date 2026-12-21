@@ -558,9 +558,9 @@ mod tests {
             queue.get_mut(id).expect("download").state = DownloadState::Running;
         }
 
-        let (_run, request, _cancel) = fixture.service.shared.prepare(id).expect("prepare");
+        let prepared = fixture.service.shared.prepare(id).expect("prepare");
 
-        assert_eq!(request.resume_from, 9);
+        assert_eq!(prepared.request.resume_from, 9);
         assert_eq!(
             fixture.service.download(id).expect("download").downloaded,
             9

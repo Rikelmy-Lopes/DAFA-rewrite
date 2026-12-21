@@ -348,10 +348,10 @@ impl DownloadsService {
             self.retry(retry.id)?;
             Ok(())
         } else if let Some(remove) = any.downcast_ref::<RemoveDownload>() {
-            self.remove(remove.id)?;
+            self.remove(remove.id).await?;
             Ok(())
         } else if let Some(remove) = any.downcast_ref::<RemoveDownloads>() {
-            self.remove_selected(remove)?;
+            self.remove_selected(remove).await?;
             Ok(())
         } else if let Some(limit) = any.downcast_ref::<SetDownloadBandwidthLimit>() {
             self.set_bandwidth_limit(limit.id, limit.limit)?;

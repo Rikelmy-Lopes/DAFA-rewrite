@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use tokio::sync::oneshot;
+
 use crate::clock::Clock;
 use crate::dispatch::{Event, EventBus};
 use crate::features::downloads::bandwidth::BandwidthGovernor;
@@ -57,10 +59,19 @@ pub(super) struct Shared {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct RunId(pub(super) u64);
 
-/// Cancellation token owned by one transfer execution.
+/// Controls cancellation and observes completion of one transfer execution.
 pub(super) struct CancelHandle {
     pub(super) run: RunId,
     pub(super) cancel: Arc<AtomicBool>,
+    pub(super) finished: oneshot::Receiver<()>,
+}
+
+/// Transfer parameters registered with the service before work starts.
+pub(super) struct PreparedRun {
+    run: RunId,
+    pub(super) request: TransferRequest,
+    cancel: Arc<AtomicBool>,
+    completion: oneshot::Sender<()>,
 }
 
 /// Mirrors engine progress into the in-memory queue so queries stay current.
@@ -191,10 +202,7 @@ impl Shared {
             .unwrap_or(false)
     }
 
-    pub(super) fn prepare(
-        &self,
-        id: DownloadId,
-    ) -> Option<(RunId, TransferRequest, Arc<AtomicBool>)> {
+    pub(super) fn prepare(&self, id: DownloadId) -> Option<PreparedRun> {
         let mut queue = match self.queue.lock() {
             Ok(queue) => queue,
             Err(_) => {
@@ -305,6 +313,7 @@ impl Shared {
         };
         let run = RunId(self.next_run.fetch_add(1, Ordering::Relaxed) + 1);
         let cancel = Arc::new(AtomicBool::new(cancel_flag));
+        let (completion, finished) = oneshot::channel();
         self.bandwidth.register(id, download.bandwidth_limit);
         let Ok(mut cancels) = self.cancels.lock() else {
             tracing::warn!(id = %id, "download could not start: cancel lock is poisoned");
@@ -316,6 +325,7 @@ impl Shared {
             CancelHandle {
                 run,
                 cancel: Arc::clone(&cancel),
+                finished,
             },
         );
         drop(cancels);
@@ -324,7 +334,12 @@ impl Shared {
         } else {
             tracing::warn!(id = %id, "segment activity could not be recorded");
         }
-        Some((run, request, cancel))
+        Some(PreparedRun {
+            run,
+            request,
+            cancel,
+            completion,
+        })
     }
 
     pub(super) fn finish(
@@ -345,7 +360,7 @@ impl Shared {
                 return;
             };
             if queue.get(id).is_none() {
-                tracing::warn!(id = %id, "final result arrived for a removed download");
+                tracing::debug!(id = %id, "final result arrived for a removed download");
                 return;
             }
             if !self.is_current_run(id, run) {
@@ -579,7 +594,13 @@ fn spawn_run(shared: &Arc<Shared>, id: DownloadId) {
 
 async fn run_transfer(shared: Arc<Shared>, id: DownloadId) {
     tracing::info!(id = %id, "download transfer started");
-    let Some((run, request, cancel)) = shared.prepare(id) else {
+    let Some(PreparedRun {
+        run,
+        request,
+        cancel,
+        completion,
+    }) = shared.prepare(id)
+    else {
         // A cancelled admission can free its slot without reaching finish.
         start_ready(&shared);
         return;
@@ -593,6 +614,8 @@ async fn run_transfer(shared: Arc<Shared>, id: DownloadId) {
         .transfer_with_progress(&request, cancel, Some(&progress))
         .await;
     shared.finish(id, run, result);
+    // Removal can delete the checkpoint once the transfer has stopped writing it.
+    let _ = completion.send(());
 }
 
 pub(super) fn checkpoint_bytes(shared: &Shared, download: &Download) -> u64 {
@@ -843,7 +866,7 @@ mod tests {
             .await
             .expect("pause");
 
-        let (_, _, cancel) = fixture
+        let prepared = fixture
             .service
             .shared
             .prepare(id)
@@ -853,7 +876,7 @@ mod tests {
             fixture.service.download(id).map(|view| view.state),
             Some(DownloadState::Pausing)
         );
-        assert!(cancel.load(Ordering::Relaxed));
+        assert!(prepared.cancel.load(Ordering::Relaxed));
     }
 
     #[tokio::test]
@@ -1149,14 +1172,14 @@ mod tests {
             download.state = DownloadState::Running;
         }
 
-        let (_, request, _) = fixture
+        let prepared = fixture
             .service
             .shared
             .prepare(id)
             .expect("prepared with maximum limit");
 
-        assert_eq!(request.segment_count, 4);
-        assert_eq!(request.concurrency.current(), 4);
+        assert_eq!(prepared.request.segment_count, 4);
+        assert_eq!(prepared.request.concurrency.current(), 4);
     }
 
     #[tokio::test]
