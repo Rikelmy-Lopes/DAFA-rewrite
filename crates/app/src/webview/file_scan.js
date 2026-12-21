@@ -14,6 +14,7 @@
     const parentElement = descriptor(Node.prototype, "parentElement").get;
     const currentSrc = descriptor(HTMLImageElement.prototype, "currentSrc").get;
     const href = descriptor(URL.prototype, "href").get;
+    const pathname = descriptor(URL.prototype, "pathname").get;
     const protocol = descriptor(URL.prototype, "protocol").get;
     const frameCount = descriptor(window, "length")?.get;
     const makeWalker = Document.prototype.createTreeWalker;
@@ -31,13 +32,14 @@
     const ownDocument = document;
     const sources = ["src", "data-src", "data-lazy-src", "data-original", "data-original-src"];
     const sets = ["srcset", "data-srcset", "data-lazy-srcset"];
+    const filePattern = /\.(?:7z|apk|apks|appimage|appx|appxbundle|arj|bat|bz2|cab|deb|dmg|epub|exe|gz|img|ipa|iso|lz|lz4|lzma|mobi|msi|msix|msixbundle|pkg|rar|rpm|sh|tar|tbz2|tgz|torrent|txz|tzst|vhd|vhdx|vmdk|xapk|xz|zip|zst)$/i;
     const maxNodes = 4096;
     const maxCandidates = 256;
     const maxUrls = 64;
     const maxInput = 4096;
     const maxUrlBytes = 8192 - 64; // Leave room for the JSON envelope.
 
-    return function scan(images, maxFrames, depth, walkFrames) {
+    return function scan(images, files, maxFrames, depth, walkFrames) {
         const urls = bare([]);
         const seen = new Seen();
         const buffer = new Bytes(maxUrlBytes);
@@ -47,12 +49,8 @@
         let partial = false;
         let stopped = false;
 
-        function add(raw, base) {
+        function add(raw, base, pattern) {
             if (!raw) return;
-            if (++candidates > maxCandidates) {
-                stopped = partial = true;
-                return;
-            }
             if (raw.length > maxInput) {
                 partial = true;
                 return;
@@ -67,6 +65,11 @@
             }
             const scheme = call(protocol, url);
             if (scheme !== "http:" && scheme !== "https:") return;
+            if (pattern && !call(exec, pattern, call(pathname, url))) return;
+            if (++candidates > maxCandidates) {
+                stopped = partial = true;
+                return;
+            }
             const value = call(href, url);
             if (call(seenHas, seen, value)) return;
             if (urls.length >= maxUrls) {
@@ -109,7 +112,7 @@
         }
 
         function collect(doc) {
-            if (!images || stopped) return;
+            if ((!images && !files) || stopped) return;
             const base = call(baseURI, doc);
             if (base.length > maxInput) {
                 partial = true;
@@ -126,13 +129,20 @@
                 if (call(nodeType, node) !== 1 ||
                     call(namespace, node) !== "http://www.w3.org/1999/xhtml") continue;
                 const tag = call(localName, node);
+                if (tag === "a") {
+                    if (files) {
+                        add(call(getAttribute, node, "href"), base, filePattern);
+                    }
+                    continue;
+                }
                 if (tag === "img") {
+                    if (!images) continue;
                     add(call(currentSrc, node), base);
                     for (let i = 0; i < sources.length && !stopped; i++) {
                         add(call(getAttribute, node, sources[i]), base);
                     }
                 } else {
-                    if (tag !== "source") continue;
+                    if (tag !== "source" || !images) continue;
                     const parent = call(parentElement, node);
                     if (!parent || call(localName, parent) !== "picture") continue;
                 }

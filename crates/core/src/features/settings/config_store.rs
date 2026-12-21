@@ -327,11 +327,13 @@ mod tests {
         let store = store(file_system);
         let legacy = store.load().expect("legacy config");
         assert!(legacy.config.file_finder.images);
+        assert!(legacy.config.file_finder.files);
         assert_eq!(legacy.config.file_finder.depth.get(), 2);
         assert!(legacy.warnings.is_empty());
 
         let preferences = FileFinderSettings {
             images: false,
+            files: false,
             depth: NonZeroU32::new(5).expect("positive depth"),
         };
         let config = Config {

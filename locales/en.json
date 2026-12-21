@@ -98,6 +98,7 @@
   "browser.history.empty": "No pages visited yet.",
   "browser.find_files": "Find files ({count})",
   "browser.find_files.images": "Images",
+  "browser.find_files.files": "Files",
   "browser.find_files.depth": "Frame depth",
   "browser.find_files.depth_help": "1 scans the main page, 2 includes direct frames, and higher values include nested frames.",
   "browser.find_files.no_filters": "Select a file type to scan.",

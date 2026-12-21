@@ -90,6 +90,7 @@ impl Drop for Evaluation {
 
 pub(super) struct ScriptOptions {
     pub(super) images: bool,
+    pub(super) files: bool,
     pub(super) depth: u32,
 }
 
@@ -97,6 +98,7 @@ impl From<FileFinderSettings> for ScriptOptions {
     fn from(settings: FileFinderSettings) -> Self {
         Self {
             images: settings.images,
+            files: settings.files,
             depth: settings.depth.get(),
         }
     }
@@ -105,8 +107,8 @@ impl From<FileFinderSettings> for ScriptOptions {
 impl ScriptOptions {
     pub(super) fn script(&self, depth: u32, collector: &str, walk_frames: bool) -> String {
         format!(
-            "({collector})({}, {MAX_DOCUMENTS}, {depth}, {walk_frames})",
-            self.images
+            "({collector})({}, {}, {MAX_DOCUMENTS}, {depth}, {walk_frames})",
+            self.images, self.files
         )
     }
 }

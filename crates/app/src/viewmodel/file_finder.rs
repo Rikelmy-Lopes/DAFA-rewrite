@@ -24,7 +24,7 @@ impl FileFinder {
     }
 
     pub(super) fn refresh(&mut self) {
-        if self.settings.images {
+        if self.settings.images || self.settings.files {
             self.scan.refresh(Instant::now());
         }
     }
@@ -35,7 +35,7 @@ impl ViewModel {
     pub fn open_file_finder(&mut self) {
         let finder = &mut self.browser.finder;
         finder.open = true;
-        if finder.settings.images {
+        if finder.settings.images || finder.settings.files {
             finder.scan.reopen(Instant::now());
         }
         self.focus_parent();

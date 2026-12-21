@@ -22,6 +22,10 @@ pub fn show(view_model: &mut ViewModel, context: &egui::Context) {
             &mut settings.images,
             view_model.translate("browser.find_files.images"),
         );
+        ui.checkbox(
+            &mut settings.files,
+            view_model.translate("browser.find_files.files"),
+        );
         ui.horizontal(|ui| {
             let label = ui.label(view_model.translate("browser.find_files.depth"));
             ui.add(
@@ -52,7 +56,8 @@ pub fn show(view_model: &mut ViewModel, context: &egui::Context) {
 }
 
 fn show_results(ui: &mut egui::Ui, view_model: &ViewModel, height: f32) -> Option<String> {
-    if !view_model.file_finder_settings().images {
+    let settings = view_model.file_finder_settings();
+    if !settings.images && !settings.files {
         ui.label(view_model.translate("browser.find_files.no_filters"));
         return None;
     }

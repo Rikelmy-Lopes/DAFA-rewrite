@@ -86,6 +86,8 @@ pub enum ConfigError {
 pub struct FileFinderSettings {
     /// Whether to look for images.
     pub images: bool,
+    /// Whether to look for downloadable files.
+    pub files: bool,
     /// Number of document levels to scan, including the main page.
     pub depth: NonZeroU32,
 }
@@ -94,6 +96,7 @@ impl Default for FileFinderSettings {
     fn default() -> Self {
         Self {
             images: true,
+            files: true,
             depth: NonZeroU32::MIN.saturating_add(1),
         }
     }
@@ -266,6 +269,7 @@ mod tests {
             webview_enabled: false,
             file_finder: FileFinderSettings {
                 images: false,
+                files: false,
                 depth: NonZeroU32::MIN,
             },
             log_level: LogLevel::Trace,

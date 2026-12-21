@@ -434,6 +434,7 @@ mod tests {
         let (service, store, _, _, _, _) = service();
         let preferences = FileFinderSettings {
             images: false,
+            files: false,
             depth: NonZeroU32::new(3).expect("positive depth"),
         };
 
