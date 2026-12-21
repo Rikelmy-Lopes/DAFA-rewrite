@@ -1,8 +1,10 @@
 //! Validation and aggregation of document candidates.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::features::downloads::url::parse_source;
+
+use super::{ManifestCapture, ManifestKind};
 
 /// Candidate URLs from a successfully scanned document.
 #[derive(Debug)]
@@ -16,21 +18,74 @@ pub struct DocumentFiles {
 /// Coverage of a finished scan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScanCoverage {
-    /// All requested documents were scanned without truncation.
+    /// The requested sources were scanned without known gaps.
     Complete,
-    /// At least one document was scanned, with missing coverage.
+    /// Some results may be missing from a scan that yielded usable data.
     Partial,
-    /// No document could be scanned.
+    /// No document could be scanned and no manifests were observed.
     Failed,
 }
 
 /// Deduplicated results and coverage for one scan.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ScanResults {
     /// Absolute download URLs, sorted for stable display.
     pub urls: Vec<String>,
-    /// How much of the requested frame tree was scanned.
+    /// How much of the requested sources could be scanned.
     pub coverage: ScanCoverage,
+    manifests: BTreeMap<String, ManifestKind>,
+}
+
+impl ScanResults {
+    /// Returns the manifest format for a detected stream URL.
+    pub fn manifest_kind(&self, url: &str) -> Option<ManifestKind> {
+        self.manifests.get(url).copied()
+    }
+
+    pub(super) fn with_manifests(dom: Option<&Self>, capture: &ManifestCapture) -> Option<Self> {
+        if !capture.enabled || (dom.is_none() && capture.manifests.is_empty()) {
+            return None;
+        }
+        let mut merged = dom.cloned().unwrap_or_else(|| combine(std::iter::empty()));
+        merged.manifests.extend(
+            capture
+                .manifests
+                .iter()
+                .map(|(url, manifest)| (url.clone(), manifest.kind)),
+        );
+        let gap = capture.gap();
+        if let Some(reason) = gap {
+            tracing::debug!(?reason, "file scan network coverage is incomplete");
+        }
+        if (merged.coverage == ScanCoverage::Failed && !capture.manifests.is_empty())
+            || (merged.coverage == ScanCoverage::Complete && gap.is_some())
+        {
+            if merged.coverage == ScanCoverage::Failed {
+                tracing::debug!("file scan kept network results after the DOM scan failed");
+            }
+            merged.coverage = ScanCoverage::Partial;
+        }
+        let mut urls = BTreeSet::new();
+        for url in merged.urls {
+            let base = url.split_once('#').map_or(url.as_str(), |(base, _)| base);
+            if capture.manifests.contains_key(base) {
+                continue;
+            }
+            if let Some(kind) = parse_source(base)
+                .ok()
+                .as_ref()
+                .and_then(ManifestKind::from_url)
+            {
+                merged.manifests.insert(base.to_owned(), kind);
+                urls.insert(base.to_owned());
+            } else {
+                urls.insert(url);
+            }
+        }
+        urls.extend(capture.manifests.keys().cloned());
+        merged.urls = urls.into_iter().collect();
+        Some(merged)
+    }
 }
 
 pub(super) fn combine(replies: impl IntoIterator<Item = Option<DocumentFiles>>) -> ScanResults {
@@ -47,8 +102,8 @@ pub(super) fn combine(replies: impl IntoIterator<Item = Option<DocumentFiles>>) 
         urls.extend(
             files
                 .urls
-                .into_iter()
-                .filter_map(|raw| parse_source(&raw).ok())
+                .iter()
+                .filter_map(|raw| parse_source(raw).ok())
                 .map(String::from),
         );
     }
@@ -60,6 +115,7 @@ pub(super) fn combine(replies: impl IntoIterator<Item = Option<DocumentFiles>>) 
     ScanResults {
         urls: urls.into_iter().collect(),
         coverage,
+        manifests: BTreeMap::new(),
     }
 }
 

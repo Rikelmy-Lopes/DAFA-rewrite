@@ -1,0 +1,351 @@
+//! Classification and bounded collection of stream manifests for one document.
+
+use std::collections::BTreeMap;
+
+use url::Url;
+
+use crate::features::downloads::url::is_http_source;
+
+const MAX_MANIFESTS: usize = 64;
+const MAX_URL_BYTES: usize = 4096;
+
+/// Identifies the format of a detected streaming manifest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ManifestKind {
+    /// HTTP Live Streaming playlist.
+    Hls,
+    /// MPEG-DASH media presentation description.
+    Dash,
+}
+
+impl ManifestKind {
+    pub(super) fn from_url(url: &Url) -> Option<Self> {
+        let (_, extension) = url.path().rsplit_once('.')?;
+        if extension.eq_ignore_ascii_case("m3u8") {
+            return Some(Self::Hls);
+        }
+        if extension.eq_ignore_ascii_case("mpd") {
+            return Some(Self::Dash);
+        }
+        None
+    }
+
+    fn from_content_type(content_type: &str) -> Option<Self> {
+        let media_type = content_type.split(';').next()?.trim();
+        if media_type.eq_ignore_ascii_case("application/dash+xml") {
+            return Some(Self::Dash);
+        }
+        [
+            "application/vnd.apple.mpegurl",
+            "application/x-mpegurl",
+            "audio/mpegurl",
+            "audio/x-mpegurl",
+        ]
+        .iter()
+        .any(|hls| media_type.eq_ignore_ascii_case(hls))
+        .then_some(Self::Hls)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Manifest {
+    pub(super) kind: ManifestKind,
+    from_content_type: bool,
+}
+
+fn classify(raw: &str, content_type: &str) -> Option<(Url, Manifest)> {
+    let mut url = Url::parse(raw.trim()).ok().filter(is_http_source)?;
+    let mime = ManifestKind::from_content_type(content_type);
+    let kind = mime.or_else(|| ManifestKind::from_url(&url))?;
+    url.set_fragment(None);
+    Some((
+        url,
+        Manifest {
+            kind,
+            from_content_type: mime.is_some(),
+        },
+    ))
+}
+
+/// Identifies one document and capture period, including across filter changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CaptureId(u64);
+
+/// Explains why the native observer may have missed manifests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ManifestCaptureGap {
+    /// The native observer could not start.
+    ObserverUnavailable,
+    /// The response could not be linked to the current document.
+    UnattributedResponse,
+    /// The browser moved a frame outside the observed target.
+    FrameSwap,
+    /// The observer reached its tracked-frame limit.
+    FrameLimit,
+    /// The observer reached its in-flight request limit.
+    RequestLimit,
+    /// A browser event exceeded the size limit.
+    EventSizeLimit,
+    /// A candidate URL exceeded the length limit.
+    UrlSizeLimit,
+    /// The observer reached its manifest count limit.
+    ManifestLimit,
+}
+
+/// Collects validated response candidates from a native browser observer.
+#[derive(Default)]
+pub struct ManifestCapture {
+    pub(super) enabled: bool,
+    available: bool,
+    committed: bool,
+    id: u64,
+    pub(super) version: u64,
+    pub(super) manifests: BTreeMap<String, Manifest>,
+    gap: Option<ManifestCaptureGap>,
+}
+
+impl ManifestCapture {
+    /// Starts or stops collection when the Videos filter changes.
+    pub fn set_enabled(&mut self, enabled: bool) {
+        if self.enabled != enabled {
+            self.enabled = enabled;
+            self.clear();
+        }
+    }
+
+    /// Records whether the platform observer is ready to supply responses.
+    pub fn set_available(&mut self, available: bool) {
+        if self.available != available {
+            self.available = available;
+            self.clear();
+        }
+    }
+
+    /// Starts collection for a newly committed top-level document.
+    pub fn commit_document(&mut self) {
+        self.committed = true;
+        self.clear();
+    }
+
+    /// Returns the identity to attach to observations for the current document.
+    pub fn document(&self) -> Option<CaptureId> {
+        (self.enabled && self.available && self.committed).then_some(CaptureId(self.id))
+    }
+
+    /// Returns whether a previously attributed observation is still current.
+    pub fn accepts(&self, document: CaptureId) -> bool {
+        self.document() == Some(document)
+    }
+
+    /// Records a manifest response attributed to the active document.
+    pub fn observe(&mut self, document: CaptureId, raw: &str, content_type: &str) {
+        if !self.accepts(document) {
+            return;
+        }
+        if raw.len() > MAX_URL_BYTES {
+            self.mark_incomplete(ManifestCaptureGap::UrlSizeLimit);
+            return;
+        }
+        let Some((url, manifest)) = classify(raw, content_type) else {
+            return;
+        };
+        if url.as_str().len() > MAX_URL_BYTES {
+            self.mark_incomplete(ManifestCaptureGap::UrlSizeLimit);
+            return;
+        }
+        if self.manifests.len() >= MAX_MANIFESTS && !self.manifests.contains_key(url.as_str()) {
+            self.mark_incomplete(ManifestCaptureGap::ManifestLimit);
+            return;
+        }
+        let changed = match self.manifests.get(url.as_str()) {
+            Some(previous) if previous.from_content_type && !manifest.from_content_type => false,
+            previous => previous != Some(&manifest),
+        };
+        if changed {
+            self.manifests.insert(url.into(), manifest);
+            self.changed();
+        }
+    }
+
+    /// Marks incomplete coverage when an observed manifest cannot be attributed.
+    pub fn omit_response(&mut self, raw: &str, content_type: &str) {
+        if self.document().is_none() {
+            return;
+        }
+        if raw.len() > MAX_URL_BYTES {
+            self.mark_incomplete(ManifestCaptureGap::UrlSizeLimit);
+        } else if classify(raw, content_type).is_some() {
+            self.mark_incomplete(ManifestCaptureGap::UnattributedResponse);
+        }
+    }
+
+    /// Records the first coverage gap for the current capture period.
+    pub fn mark_incomplete(&mut self, reason: ManifestCaptureGap) {
+        if self.document().is_some() && self.gap.is_none() {
+            self.gap = Some(reason);
+            self.changed();
+        }
+    }
+
+    pub(super) fn gap(&self) -> Option<ManifestCaptureGap> {
+        if self.enabled && !self.available {
+            return Some(ManifestCaptureGap::ObserverUnavailable);
+        }
+        self.gap
+    }
+
+    fn clear(&mut self) {
+        self.id = self.id.wrapping_add(1);
+        self.manifests.clear();
+        self.gap = None;
+        self.changed();
+    }
+
+    fn changed(&mut self) {
+        self.version = self.version.wrapping_add(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn capture() -> ManifestCapture {
+        let mut capture = ManifestCapture::default();
+        capture.set_enabled(true);
+        capture.set_available(true);
+        capture.commit_document();
+        capture
+    }
+
+    #[test]
+    fn classifies_case_insensitive_paths_and_preserves_signed_queries() {
+        let (url, manifest) =
+            classify("https://example.test/live.M3U8?sig=abc%2B123#part", "").unwrap();
+
+        assert_eq!(manifest.kind, ManifestKind::Hls);
+        assert_eq!(url.as_str(), "https://example.test/live.M3U8?sig=abc%2B123");
+        assert_eq!(
+            classify("https://example.test/live.MPD", "")
+                .unwrap()
+                .1
+                .kind,
+            ManifestKind::Dash
+        );
+    }
+
+    #[test]
+    fn recognizes_manifest_mime_types_on_extensionless_urls() {
+        for mime in [
+            "Application/Vnd.Apple.Mpegurl; charset=UTF-8",
+            "application/x-mpegurl",
+            "audio/mpegurl",
+            "audio/x-mpegurl",
+        ] {
+            assert_eq!(
+                classify("https://example.test/live", mime).unwrap().1.kind,
+                ManifestKind::Hls
+            );
+        }
+        assert_eq!(
+            classify("https://example.test/live", "application/dash+xml")
+                .unwrap()
+                .1
+                .kind,
+            ManifestKind::Dash
+        );
+    }
+
+    #[test]
+    fn recognized_mime_type_wins_over_conflicting_extension() {
+        let mut capture = capture();
+        let id = capture.document().unwrap();
+        let url = "https://example.test/live.m3u8";
+        capture.observe(id, url, "");
+        capture.observe(id, url, "application/dash+xml");
+        capture.observe(id, url, "application/octet-stream");
+
+        assert_eq!(capture.manifests[url].kind, ManifestKind::Dash);
+    }
+
+    #[test]
+    fn ignores_non_http_urls_segments_and_query_only_extensions() {
+        for raw in [
+            "blob:https://example.test/live.m3u8",
+            "https://example.test/video.ts",
+            "https://example.test/video.m4s",
+            "https://example.test/live?name=playlist.m3u8",
+            "https://example.test/live.mpd/segment",
+        ] {
+            assert!(classify(raw, "application/octet-stream").is_none());
+        }
+    }
+
+    #[test]
+    fn deduplicates_fragments_but_keeps_distinct_signed_urls() {
+        let mut capture = capture();
+        let id = capture.document().unwrap();
+        capture.observe(id, "https://example.test/live.mpd?sig=1#first", "");
+        capture.observe(id, "https://example.test/live.mpd?sig=1#second", "");
+        capture.observe(id, "https://example.test/live.mpd?sig=2", "");
+
+        assert_eq!(capture.manifests.len(), 2);
+    }
+
+    #[test]
+    fn rejects_responses_from_prior_documents_and_capture_periods() {
+        let mut capture = capture();
+        let old = capture.document().unwrap();
+        capture.commit_document();
+        let before_filter = capture.document().unwrap();
+        capture.set_enabled(false);
+        capture.set_enabled(true);
+        let current = capture.document().unwrap();
+
+        capture.observe(old, "https://example.test/old.mpd", "");
+        capture.observe(before_filter, "https://example.test/previous.mpd", "");
+        capture.observe(current, "https://example.test/current.mpd", "");
+
+        assert_eq!(capture.manifests.len(), 1);
+        assert!(capture
+            .manifests
+            .contains_key("https://example.test/current.mpd"));
+    }
+
+    #[test]
+    fn bounds_retained_manifest_count_and_url_length() {
+        let mut capture = capture();
+        let id = capture.document().unwrap();
+        let long = format!(
+            "https://example.test/live.mpd?sig={}",
+            "a".repeat(MAX_URL_BYTES)
+        );
+        capture.observe(id, &long, "");
+        assert_eq!(capture.gap(), Some(ManifestCaptureGap::UrlSizeLimit));
+        assert!(capture.manifests.is_empty());
+
+        capture.commit_document();
+        let id = capture.document().unwrap();
+        for index in 0..=MAX_MANIFESTS {
+            capture.observe(id, &format!("https://example.test/{index}.mpd"), "");
+        }
+        assert_eq!(capture.gap(), Some(ManifestCaptureGap::ManifestLimit));
+        assert_eq!(capture.manifests.len(), MAX_MANIFESTS);
+    }
+
+    #[test]
+    fn keeps_the_first_manifest_gap_until_the_document_changes() {
+        let mut capture = capture();
+        capture.mark_incomplete(ManifestCaptureGap::FrameSwap);
+        capture.omit_response("https://example.test/live.mpd", "");
+
+        assert_eq!(capture.gap(), Some(ManifestCaptureGap::FrameSwap));
+        capture.commit_document();
+        assert_eq!(capture.gap(), None);
+        capture.omit_response("https://example.test/live.mpd", "");
+        assert_eq!(
+            capture.gap(),
+            Some(ManifestCaptureGap::UnattributedResponse)
+        );
+    }
+}

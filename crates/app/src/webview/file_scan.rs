@@ -40,6 +40,10 @@ impl Document {
         self.ready.set(true);
     }
 
+    pub(super) fn is_ready(&self) -> bool {
+        self.ready.get()
+    }
+
     pub(super) fn attached(&self) -> bool {
         match &self.parent {
             Some((parent, revision)) => parent.is_current(*revision),
@@ -127,10 +131,21 @@ pub(super) fn isolated_script(options: &ScriptOptions) -> String {
     options.script(options.depth, COLLECTOR, true)
 }
 
+// Keep these bits in sync with file_scan.js.
+const DOM_GAPS: [(u8, &str); 7] = [
+    (1, "page attribute or base URL exceeded length limit"),
+    (2, "candidate limit"),
+    (4, "result count limit"),
+    (8, "result size limit"),
+    (16, "DOM node limit"),
+    (32, "frame count limit"),
+    (64, "inaccessible child frame"),
+];
+
 #[derive(Deserialize)]
 struct WireReply {
     urls: Vec<String>,
-    partial: bool,
+    gaps: u8,
     children: Option<usize>,
 }
 
@@ -139,14 +154,31 @@ impl WireReply {
         if raw.len() > MAX_REPLY_BYTES {
             return None;
         }
-        let reply: Self = serde_json::from_str(raw).ok()?;
-        if reply.urls.len() > MAX_URLS {
+        let Ok(reply) = serde_json::from_str::<Self>(raw) else {
+            tracing::debug!("file scan collector returned an invalid reply");
             return None;
+        };
+        if reply.urls.len() > MAX_URLS {
+            tracing::debug!(limit = MAX_URLS, "file scan reply exceeded URL count limit");
+            return None;
+        }
+        if reply.gaps != 0 {
+            tracing::debug!(
+                reasons = ?DOM_GAPS.iter().filter_map(|&(bit, reason)| (reply.gaps & bit != 0).then_some(reason)).collect::<Vec<_>>(),
+                "file scan DOM collector skipped resources"
+            );
+        }
+        let frame_mismatch = expected_children.is_some_and(|count| reply.children != Some(count));
+        if frame_mismatch {
+            tracing::debug!(
+                webview_children = ?expected_children,
+                dom_children = ?reply.children,
+                "file scan child frame counts differ"
+            );
         }
         Some(DocumentFiles {
             urls: reply.urls,
-            partial: reply.partial
-                || expected_children.is_some_and(|count| reply.children != Some(count)),
+            partial: reply.gaps != 0 || frame_mismatch,
         })
     }
 }
@@ -190,20 +222,34 @@ pub(super) struct ReplyCallback(Weak<RefCell<RawReply>>);
 impl ReplyCallback {
     pub(super) fn send(self, raw: Option<String>) {
         if let Some(slot) = self.0.upgrade() {
-            *slot.borrow_mut() = Some((
-                Instant::now(),
-                raw.filter(|raw| raw.len() <= MAX_REPLY_BYTES),
-            ));
+            let raw = raw.filter(|raw| {
+                if raw.len() > MAX_REPLY_BYTES {
+                    tracing::debug!(
+                        limit = MAX_REPLY_BYTES,
+                        "file scan reply exceeded size limit"
+                    );
+                    return false;
+                }
+                true
+            });
+            *slot.borrow_mut() = Some((Instant::now(), raw));
         }
     }
 
     #[cfg(target_os = "windows")]
     pub(super) fn send_webview2(self, json: &str) {
-        let raw = if json.len() <= MAX_REPLY_BYTES {
-            serde_json::from_str::<String>(json).ok()
-        } else {
-            None
-        };
+        if json.len() > MAX_REPLY_BYTES {
+            tracing::debug!(
+                limit = MAX_REPLY_BYTES,
+                "file scan WebView2 reply exceeded size limit"
+            );
+            self.send(None);
+            return;
+        }
+        let raw = serde_json::from_str::<String>(json).ok();
+        if raw.is_none() {
+            tracing::debug!("file scan WebView2 script did not return a string");
+        }
         self.send(raw);
     }
 }

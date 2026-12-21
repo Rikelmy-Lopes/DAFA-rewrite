@@ -2,7 +2,7 @@
 
 use std::{borrow::Cow, num::NonZeroU32};
 
-use dafa_core::features::file_finder::ScanCoverage;
+use dafa_core::features::file_finder::{ManifestKind, ScanCoverage};
 use eframe::egui;
 use url::Url;
 
@@ -91,7 +91,17 @@ fn show_results(ui: &mut egui::Ui, view_model: &ViewModel, height: f32) -> Optio
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                 let mut selected = None;
                 for url in &results.urls[rows] {
-                    if ui.link(url_label(url)).on_hover_text(url).clicked() {
+                    let label = url_label(url);
+                    let manifest_key = match results.manifest_kind(url) {
+                        Some(ManifestKind::Hls) => Some("browser.find_files.hls_manifest"),
+                        Some(ManifestKind::Dash) => Some("browser.find_files.dash_manifest"),
+                        None => None,
+                    };
+                    let label = match manifest_key {
+                        Some(key) => Cow::Owned(view_model.translate(key).replace("{url}", &label)),
+                        None => label,
+                    };
+                    if ui.link(label).on_hover_text(url).clicked() {
                         selected = Some(url.clone());
                     }
                 }

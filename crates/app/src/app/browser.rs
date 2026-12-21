@@ -24,8 +24,10 @@ pub fn sync_webview(
         && !view_model.webview_failed();
 
     if !visible {
-        let commands = view_model.take_browser_commands();
-        apply_browser_commands(webview, commands);
+        if !enabled || prepare_webview(webview, view_model, now) {
+            let commands = view_model.take_browser_commands();
+            apply_browser_commands(webview, commands);
+        }
         if let Some(webview) = webview {
             webview.poll_file_scan(view_model.file_scan(), now);
             if webview.hide().unwrap_or(false) {
@@ -65,6 +67,9 @@ pub fn sync_webview(
         }
     }
 
+    if !prepare_webview(webview, view_model, now) {
+        return;
+    }
     let commands = view_model.take_browser_commands();
     let navigating = commands.iter().any(|command| {
         matches!(
@@ -99,6 +104,29 @@ pub fn sync_webview(
             Err(error) => {
                 tracing::error!(%error, "webview bounds could not be updated");
             }
+        }
+    }
+}
+
+fn prepare_webview(
+    webview: &mut Option<BrowserWebView>,
+    view_model: &mut ViewModel,
+    now: Instant,
+) -> bool {
+    let Some(view) = webview else {
+        return true;
+    };
+    match view.prepare(view_model.file_finder_settings().videos, now) {
+        Ok(ready) => ready,
+        Err(error) => {
+            tracing::error!(%error, "webview could not load the initial page");
+            *webview = None;
+            let scan = view_model.file_scan();
+            if let Some(id) = scan.next(now) {
+                scan.dispatch_failed(id);
+            }
+            view_model.report_webview_failure();
+            false
         }
     }
 }

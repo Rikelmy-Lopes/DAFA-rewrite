@@ -1,7 +1,9 @@
 //! Headless scan scheduling and validation of candidates from browser documents.
 
+mod manifests;
 mod results;
 
+pub use manifests::{CaptureId, ManifestCapture, ManifestCaptureGap, ManifestKind};
 pub use results::{DocumentFiles, ScanCoverage, ScanResults};
 
 use std::time::{Duration, Instant};
@@ -40,6 +42,8 @@ pub struct FileScan {
     phase: Option<Phase>,
     scheduled: Option<Instant>,
     results: Option<ScanResults>,
+    merged: Option<ScanResults>,
+    capture_version: Option<u64>,
 }
 
 impl FileScan {
@@ -47,7 +51,7 @@ impl FileScan {
     pub fn reset(&mut self) {
         self.phase = None;
         self.scheduled = None;
-        self.results = None;
+        self.set_results(None);
     }
 
     /// Makes a scan due as soon as the adapter can dispatch it.
@@ -63,7 +67,7 @@ impl FileScan {
                 .as_ref()
                 .map_or(true, |result| result.coverage == ScanCoverage::Failed)
         {
-            self.results = None;
+            self.set_results(None);
             self.refresh(now);
         }
     }
@@ -77,7 +81,15 @@ impl FileScan {
         }) = &mut self.phase
         {
             if *running == id {
-                if let Some(entry) = replies.get_mut(slot) {
+                if let Some(entry) = replies
+                    .get_mut(slot)
+                    .filter(|entry| !matches!(entry, Reply::Missing))
+                {
+                    tracing::debug!(
+                        ?id,
+                        slot,
+                        "file scan frame changed before results were published"
+                    );
                     *entry = Reply::Missing;
                 }
             }
@@ -116,7 +128,7 @@ impl FileScan {
     pub fn dispatch_failed(&mut self, id: ScanId) {
         if matches!(self.phase, Some(Phase::Queued(waiting)) if waiting == id) {
             self.phase = None;
-            self.results = Some(combine(std::iter::empty()));
+            self.set_results(Some(combine(std::iter::empty())));
         }
     }
 
@@ -136,6 +148,9 @@ impl FileScan {
         {
             if *running == id && received < *deadline {
                 if let Some(entry @ Reply::Pending) = replies.get_mut(slot) {
+                    if files.is_none() {
+                        tracing::debug!(?id, slot, "file scan frame returned no usable reply");
+                    }
                     *entry = files.map_or(Reply::Missing, Reply::Found);
                 }
             }
@@ -145,13 +160,26 @@ impl FileScan {
     /// Publishes completed or expired results and schedules sampling of later DOM changes.
     pub fn advance(&mut self, now: Instant) {
         let Some(Phase::Running {
-            deadline, replies, ..
+            id,
+            deadline,
+            replies,
         }) = &self.phase
         else {
             return;
         };
-        if now < *deadline && replies.iter().any(|reply| matches!(reply, Reply::Pending)) {
+        let pending = replies
+            .iter()
+            .filter(|reply| matches!(reply, Reply::Pending))
+            .count();
+        if now < *deadline && pending > 0 {
             return;
+        }
+        if pending > 0 {
+            tracing::debug!(
+                ?id,
+                pending,
+                "file scan timed out waiting for frame replies"
+            );
         }
         if let Some(Phase::Running { replies, .. }) = self.phase.take() {
             let results = combine(replies.into_iter().map(|reply| match reply {
@@ -161,8 +189,22 @@ impl FileScan {
             if self.scheduled.is_none() && results.coverage != ScanCoverage::Failed {
                 self.scheduled = Some(now + REFRESH_INTERVAL);
             }
-            self.results = Some(results);
+            self.set_results(Some(results));
         }
+    }
+
+    /// Publishes manifest updates without scheduling another DOM scan.
+    pub fn sync_manifests(&mut self, capture: &ManifestCapture) {
+        if self.capture_version != Some(capture.version) {
+            self.capture_version = Some(capture.version);
+            self.merged = ScanResults::with_manifests(self.results.as_ref(), capture);
+        }
+    }
+
+    fn set_results(&mut self, results: Option<ScanResults>) {
+        self.results = results;
+        self.merged = None;
+        self.capture_version = None;
     }
 
     /// Returns whether the dispatch can still receive replies.
@@ -172,12 +214,12 @@ impl FileScan {
 
     /// Returns the latest completed result.
     pub fn results(&self) -> Option<&ScanResults> {
-        self.results.as_ref()
+        self.merged.as_ref().or(self.results.as_ref())
     }
 
     /// Reports initial or retried work without showing a spinner during background refreshes.
     pub fn in_progress(&self) -> bool {
-        self.results.is_none() && (self.phase.is_some() || self.scheduled.is_some())
+        self.results().is_none() && (self.phase.is_some() || self.scheduled.is_some())
     }
 }
 
@@ -197,6 +239,131 @@ mod tests {
             urls: vec![url.into()],
             partial: false,
         })
+    }
+
+    fn capture() -> ManifestCapture {
+        let mut capture = ManifestCapture::default();
+        capture.set_enabled(true);
+        capture.set_available(true);
+        capture.commit_document();
+        capture
+    }
+
+    #[test]
+    fn playback_updates_a_completed_scan_without_dispatching_again() {
+        let now = Instant::now();
+        let mut scan = FileScan::default();
+        let mut capture = capture();
+        let id = start(&mut scan, now, 1);
+        scan.reply(id, 0, now, files("https://example.test/logo.png"));
+        scan.advance(now);
+        scan.sync_manifests(&capture);
+        assert_eq!(scan.results().unwrap().urls.len(), 1);
+
+        capture.observe(
+            capture.document().unwrap(),
+            "https://example.test/live",
+            "application/dash+xml",
+        );
+        scan.sync_manifests(&capture);
+
+        let results = scan.results().unwrap();
+        assert_eq!(results.urls.len(), 2);
+        assert_eq!(
+            results.manifest_kind("https://example.test/live"),
+            Some(ManifestKind::Dash)
+        );
+        assert_eq!(scan.next(now), None);
+    }
+
+    #[test]
+    fn response_format_wins_when_a_direct_link_duplicates_a_network_result() {
+        let now = Instant::now();
+        let mut scan = FileScan::default();
+        let mut capture = capture();
+        let id = start(&mut scan, now, 1);
+        scan.reply(
+            id,
+            0,
+            now,
+            files("https://example.test/live.m3u8?sig=1#start"),
+        );
+        scan.advance(now);
+        scan.sync_manifests(&capture);
+        let url = "https://example.test/live.m3u8?sig=1";
+        assert_eq!(
+            scan.results().unwrap().manifest_kind(url),
+            Some(ManifestKind::Hls)
+        );
+
+        capture.observe(capture.document().unwrap(), url, "application/dash+xml");
+        scan.sync_manifests(&capture);
+
+        let results = scan.results().unwrap();
+        assert_eq!(results.urls, [url]);
+        assert_eq!(results.manifest_kind(url), Some(ManifestKind::Dash));
+    }
+
+    #[test]
+    fn keeps_network_results_when_dom_scan_fails() {
+        let now = Instant::now();
+        let mut scan = FileScan::default();
+        let mut capture = capture();
+        capture.observe(
+            capture.document().unwrap(),
+            "https://example.test/live.mpd",
+            "",
+        );
+        let id = start(&mut scan, now, 1);
+        scan.reply(id, 0, now, None);
+        scan.advance(now);
+        scan.sync_manifests(&capture);
+
+        let results = scan.results().unwrap();
+        assert_eq!(results.coverage, ScanCoverage::Partial);
+        assert_eq!(results.urls, ["https://example.test/live.mpd"]);
+    }
+
+    #[test]
+    fn removes_published_manifests_on_filter_change_or_navigation() {
+        let mut scan = FileScan::default();
+        let mut capture = capture();
+        let url = "https://example.test/live.mpd";
+        capture.observe(capture.document().unwrap(), url, "");
+        scan.sync_manifests(&capture);
+        assert_eq!(scan.results().unwrap().urls, [url]);
+
+        capture.set_enabled(false);
+        scan.sync_manifests(&capture);
+        assert!(scan.results().is_none());
+        capture.set_enabled(true);
+        capture.observe(capture.document().unwrap(), url, "");
+        scan.sync_manifests(&capture);
+        assert_eq!(scan.results().unwrap().urls, [url]);
+
+        capture.commit_document();
+        scan.reset();
+        scan.sync_manifests(&capture);
+        assert!(scan.results().is_none());
+    }
+
+    #[test]
+    fn reports_dom_results_as_partial_when_capture_is_unavailable() {
+        let now = Instant::now();
+        let mut scan = FileScan::default();
+        let mut capture = ManifestCapture::default();
+        capture.set_enabled(true);
+        let id = start(&mut scan, now, 1);
+        scan.reply(id, 0, now, files("https://example.test/live.m3u8"));
+        scan.advance(now);
+        scan.sync_manifests(&capture);
+
+        let results = scan.results().unwrap();
+        assert_eq!(results.coverage, ScanCoverage::Partial);
+        assert_eq!(
+            results.manifest_kind(&results.urls[0]),
+            Some(ManifestKind::Hls)
+        );
     }
 
     #[test]

@@ -239,6 +239,8 @@ mod tests {
             "browser.find_files.scanning",
             "browser.find_files.empty",
             "browser.find_files.partial",
+            "browser.find_files.hls_manifest",
+            "browser.find_files.dash_manifest",
             "browser.find_files.failed",
             "browser.find_files.close",
         ] {

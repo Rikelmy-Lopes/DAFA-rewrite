@@ -3,17 +3,22 @@
 mod file_scan;
 #[cfg(target_os = "linux")]
 mod linux_scan;
+#[cfg(target_os = "linux")]
+mod linux_streams;
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 mod windows_frames;
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+mod windows_streams;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
 use std::time::Instant;
 
-use dafa_core::features::file_finder::{FileScan, ScanId};
+use dafa_core::features::file_finder::{FileScan, ManifestCapture, ScanId};
 use dafa_core::features::settings::model::FileFinderSettings;
 use eframe::egui;
 use wry::dpi::{PhysicalPosition, PhysicalSize};
@@ -38,6 +43,10 @@ pub struct BrowserWebView {
     frames: windows_frames::Frames,
     #[cfg(target_os = "windows")]
     collector_binding: String,
+    manifests: Rc<RefCell<ManifestCapture>>,
+    initial_url: Option<String>,
+    #[cfg(target_os = "windows")]
+    stream_setup: Option<(Rc<Cell<u8>>, Instant)>,
     scan_replies: Option<ScanReplies>,
     last_bounds: Cell<Option<Rect>>,
     on_screen: Cell<bool>,
@@ -96,12 +105,17 @@ impl BrowserWebView {
         if let Err(error) = frames.subscribe(&view, &document) {
             tracing::warn!(%error, "webview frame scanning is unavailable");
         }
-        view.load_url(if initial_url.is_empty() {
-            DEFAULT_URL
-        } else {
-            initial_url
-        })
-        .map_err(|error| error.to_string())?;
+        let manifests = Rc::new(RefCell::new(ManifestCapture::default()));
+        #[cfg(target_os = "linux")]
+        linux_streams::subscribe(&view, &manifests);
+        #[cfg(target_os = "windows")]
+        let stream_setup = match windows_streams::subscribe(&view, &manifests) {
+            Ok(pending) => Some((pending, Instant::now() + std::time::Duration::from_secs(2))),
+            Err(error) => {
+                tracing::warn!(%error, "webview stream observation is unavailable");
+                None
+            }
+        };
         Ok(Self {
             view,
             _context: context,
@@ -111,10 +125,43 @@ impl BrowserWebView {
             frames,
             #[cfg(target_os = "windows")]
             collector_binding,
+            manifests,
+            initial_url: Some(if initial_url.is_empty() {
+                DEFAULT_URL.into()
+            } else {
+                initial_url.into()
+            }),
+            #[cfg(target_os = "windows")]
+            stream_setup,
             scan_replies: None,
             last_bounds: Cell::new(Some(bounds)),
             on_screen: Cell::new(true),
         })
+    }
+
+    /// Sets the Videos filter and starts the first page once observers are ready.
+    ///
+    /// # Errors
+    ///
+    /// Returns the platform error if the initial URL cannot be loaded.
+    pub fn prepare(&mut self, videos: bool, now: Instant) -> Result<bool, String> {
+        self.manifests.borrow_mut().set_enabled(videos);
+        #[cfg(not(target_os = "windows"))]
+        let _ = now;
+        #[cfg(target_os = "windows")]
+        if let Some((pending, deadline)) = self.stream_setup.as_ref() {
+            if pending.get() > 0 && now < *deadline {
+                return Ok(false);
+            }
+            if pending.replace(0) > 0 {
+                tracing::warn!("webview stream observation setup timed out");
+            }
+            self.stream_setup = None;
+        }
+        if let Some(url) = self.initial_url.take() {
+            self.navigate(&url)?;
+        }
+        Ok(true)
     }
 
     /// Moves the webview onto the given rectangle. Returns true when it was hidden.
@@ -223,6 +270,9 @@ impl BrowserWebView {
             if !scan.awaiting(replies.id) {
                 self.scan_replies = None;
             }
+        }
+        if self.document.is_ready() {
+            scan.sync_manifests(&self.manifests.borrow());
         }
     }
 

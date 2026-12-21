@@ -33,12 +33,22 @@
     const sources = ["src", "data-src", "data-lazy-src", "data-original", "data-original-src"];
     const sets = ["srcset", "data-srcset", "data-lazy-srcset"];
     const filePattern = /\.(?:7z|apk|apks|appimage|appx|appxbundle|arj|bat|bz2|cab|deb|dmg|epub|exe|gz|img|ipa|iso|lz|lz4|lzma|mobi|msi|msix|msixbundle|pkg|rar|rpm|sh|tar|tbz2|tgz|torrent|txz|tzst|vhd|vhdx|vmdk|xapk|xz|zip|zst)$/i;
-    const videoPattern = /\.(?:3g2|3gp|asf|avi|divx|f4v|flv|m2ts|m4v|mkv|mov|mp4|mpeg|mpg|mts|ogv|rm|rmvb|ts|vob|webm|wmv)$/i;
+    const videoPattern = /\.(?:3g2|3gp|asf|avi|divx|f4v|flv|m2ts|m3u8|m4v|mkv|mov|mp4|mpd|mpeg|mpg|mts|ogv|rm|rmvb|ts|vob|webm|wmv)$/i;
+    const manifestPattern = /\.(?:m3u8|mpd)$/i;
     const maxNodes = 4096;
     const maxCandidates = 256;
     const maxUrls = 64;
     const maxInput = 4096;
     const maxUrlBytes = 8192 - 64; // Leave room for the JSON envelope.
+
+    // Keep these bits in sync with DOM_GAPS in file_scan.rs.
+    const inputLimit = 1;
+    const candidateLimit = 2;
+    const urlLimit = 4;
+    const byteLimit = 8;
+    const nodeLimit = 16;
+    const frameLimit = 32;
+    const frameInaccessible = 64;
 
     return function scan(images, files, videos, maxFrames, depth, walkFrames) {
         const urls = bare([]);
@@ -47,13 +57,13 @@
         let nodes = 0;
         let candidates = 0;
         let size = 0;
-        let partial = false;
+        let gaps = 0;
         let stopped = false;
 
         function add(raw, base, pattern) {
             if (!raw) return;
             if (raw.length > maxInput) {
-                partial = true;
+                gaps |= inputLimit;
                 return;
             }
             const input = call(trim, raw);
@@ -68,19 +78,20 @@
             if (scheme !== "http:" && scheme !== "https:") return;
             if (pattern && !call(exec, pattern, call(pathname, url))) return;
             if (++candidates > maxCandidates) {
-                stopped = partial = true;
+                gaps |= candidateLimit;
+                stopped = true;
                 return;
             }
             const value = call(href, url);
             if (call(seenHas, seen, value)) return;
             if (urls.length >= maxUrls) {
-                partial = true;
+                gaps |= urlLimit;
                 return;
             }
             const quoted = stringify(value);
             const { read, written } = call(encodeInto, encoder, quoted, buffer);
             if (read !== quoted.length || size + written + 1 > maxUrlBytes) {
-                partial = true;
+                gaps |= byteLimit;
                 return;
             }
             size += written + 1;
@@ -91,7 +102,7 @@
         function addSet(value, base) {
             if (!value) return;
             if (value.length > maxInput) {
-                partial = true;
+                gaps |= inputLimit;
                 return;
             }
             const candidate = /[,\t\n\f\r ]*([^\t\n\f\r ]+)/y;
@@ -116,7 +127,7 @@
             if ((!images && !files && !videos) || stopped) return;
             const base = call(baseURI, doc);
             if (base.length > maxInput) {
-                partial = true;
+                gaps |= inputLimit;
                 return;
             }
             const walker = call(makeWalker, doc, doc, 0xffffffff);
@@ -124,7 +135,8 @@
                 const node = call(nextNode, walker);
                 if (!node) return;
                 if (++nodes > maxNodes) {
-                    stopped = partial = true;
+                    gaps |= nodeLimit;
+                    stopped = true;
                     return;
                 }
                 if (call(nodeType, node) !== 1 ||
@@ -138,6 +150,11 @@
                     }
                     continue;
                 }
+                const parent = tag === "source" ? call(parentElement, node) : null;
+                if (videos && (tag === "video" || (parent && call(localName, parent) === "video"))) {
+                    add(call(getAttribute, node, "src"), base, manifestPattern);
+                    continue;
+                }
                 if (tag === "img") {
                     if (!images) continue;
                     add(call(currentSrc, node), base);
@@ -145,9 +162,8 @@
                         add(call(getAttribute, node, sources[i]), base);
                     }
                 } else {
-                    if (tag !== "source" || !images) continue;
-                    const parent = call(parentElement, node);
-                    if (!parent || call(localName, parent) !== "picture") continue;
+                    if (!parent || !images) continue;
+                    if (call(localName, parent) !== "picture") continue;
                 }
                 for (let i = 0; i < sets.length && !stopped; i++) {
                     addSet(call(getAttribute, node, sets[i]), base);
@@ -168,17 +184,17 @@
                     const count = view.length;
                     for (let j = 0; j < count; j++) {
                         if (pending.length === maxFrames) {
-                            partial = true;
+                            gaps |= frameLimit;
                             break;
                         }
                         pending.push({ view: view.frames[j], level: level + 1 });
                     }
                 } catch {
-                    partial = true;
+                    gaps |= frameInaccessible;
                 }
             }
         }
-        const result = bare({ urls, partial, children: null });
+        const result = bare({ urls, gaps, children: null });
         if (!walkFrames && depth > 1 && frameCount) {
             result.children = call(frameCount, window);
         }
