@@ -31,6 +31,7 @@ use crate::ports::net::{HttpError, HttpPort};
 
 pub(super) struct Shared {
     pub(super) queue: Mutex<Queue>,
+    // Access under the queue lock to keep limit changes ordered with admission.
     pub(super) max_concurrent: AtomicU32,
     pub(super) state: Arc<dyn DownloadStatePersistence>,
     pub(super) segments: Arc<dyn SegmentPersistence>,
@@ -524,13 +525,13 @@ pub(super) fn start_ready(shared: &Arc<Shared>) {
         return;
     }
     let now = shared.clock.now();
-    let scheduler = Scheduler::new(shared.max_concurrent.load(Ordering::Relaxed));
     let mut starts = Vec::new();
     {
         let Ok(mut queue) = shared.queue.lock() else {
             tracing::warn!("queued downloads could not start because the queue lock is poisoned");
             return;
         };
+        let scheduler = Scheduler::new(shared.max_concurrent.load(Ordering::Relaxed));
         loop {
             match scheduler.admit_next(&mut queue, now) {
                 Ok(Some(id)) => starts.push(id),
@@ -579,6 +580,8 @@ fn spawn_run(shared: &Arc<Shared>, id: DownloadId) {
 async fn run_transfer(shared: Arc<Shared>, id: DownloadId) {
     tracing::info!(id = %id, "download transfer started");
     let Some((run, request, cancel)) = shared.prepare(id) else {
+        // A cancelled admission can free its slot without reaching finish.
+        start_ready(&shared);
         return;
     };
     let progress = QueueProgress {
@@ -668,7 +671,7 @@ mod tests {
 
     use super::*;
     use crate::features::downloads::commands::{
-        EnqueueMode, PauseDownload, SetDownloadBandwidthLimit,
+        CancelDownload, EnqueueMode, PauseDownload, SetDownloadBandwidthLimit,
     };
     use crate::features::downloads::service::test_support::*;
     use crate::ports::net::HttpError;
@@ -851,6 +854,46 @@ mod tests {
             Some(DownloadState::Pausing)
         );
         assert!(cancel.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn cancelling_before_prepare_starts_the_next_download() {
+        let fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 1);
+        for name in ["first.bin", "second.bin"] {
+            fixture
+                .service
+                .apply(&enqueue(&format!("https://example.test/{name}")))
+                .await
+                .expect("enqueue");
+        }
+        let downloads = fixture.service.downloads();
+        assert_eq!(downloads[0].state, DownloadState::Running);
+        assert_eq!(downloads[1].state, DownloadState::Queued);
+        assert!(fixture
+            .service
+            .shared
+            .cancels
+            .lock()
+            .expect("lock")
+            .is_empty());
+
+        fixture
+            .service
+            .apply(&CancelDownload {
+                id: downloads[0].id,
+            })
+            .await
+            .expect("cancel before preparation");
+        fixture.service.wait_for_idle().await;
+
+        assert_eq!(
+            fixture
+                .service
+                .download(downloads[1].id)
+                .expect("second")
+                .state,
+            DownloadState::Completed
+        );
     }
 
     #[tokio::test]
@@ -1302,6 +1345,59 @@ mod tests {
                 .all(|view| view.state == DownloadState::Completed),
             "states: {:?}",
             fixture.service.downloads()
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_admission_uses_the_lowered_concurrency_limit() {
+        struct GatedClock {
+            waiting: mpsc::UnboundedSender<()>,
+            resume: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        }
+
+        impl Clock for GatedClock {
+            fn now(&self) -> time::OffsetDateTime {
+                let resume = self.resume.lock().expect("clock lock").take();
+                if let Some(resume) = resume {
+                    self.waiting.send(()).expect("signal pending admission");
+                    resume.recv().expect("resume pending admission");
+                }
+                time::OffsetDateTime::UNIX_EPOCH
+            }
+        }
+
+        let mut fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 2);
+        for name in ["first.bin", "second.bin"] {
+            let mut command = enqueue(&format!("https://example.test/{name}"));
+            command.mode = EnqueueMode::Hold;
+            fixture.service.apply(&command).await.expect("enqueue");
+        }
+        let downloads = fixture.service.downloads();
+        let queued_id = downloads[1].id;
+        let shared = Arc::get_mut(&mut fixture.service.shared).expect("unshared service");
+        let queue = shared.queue.get_mut().expect("queue");
+        queue.get_mut(downloads[0].id).expect("first").state = DownloadState::Running;
+        queue.get_mut(queued_id).expect("second").state = DownloadState::Queued;
+        let (waiting, mut pending) = mpsc::unbounded_channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        shared.clock = Arc::new(GatedClock {
+            waiting,
+            resume: Mutex::new(Some(paused)),
+        });
+
+        let shared = Arc::clone(&fixture.service.shared);
+        let admission = tokio::task::spawn_blocking(move || start_ready(&shared));
+        tokio::time::timeout(std::time::Duration::from_secs(5), pending.recv())
+            .await
+            .expect("admission reached the clock")
+            .expect("pending admission");
+        fixture.service.set_max_concurrent(1);
+        resume.send(()).expect("release admission");
+        admission.await.expect("admission finished");
+
+        assert_eq!(
+            fixture.service.download(queued_id).expect("second").state,
+            DownloadState::Queued
         );
     }
 
