@@ -174,49 +174,36 @@ impl DownloadsService {
     }
 
     pub(super) fn pause(&self, id: DownloadId) -> Result<(), DownloadError> {
-        {
-            let Ok(mut queue) = self.shared.queue.lock() else {
-                return Err(DownloadError::Storage("queue lock poisoned".to_owned()));
-            };
-            let now = self.shared.clock.now();
-            let Some(download) = queue.get_mut(id) else {
-                return Err(DownloadError::NotFound(id));
-            };
-            let previous = download.state;
-            let next = match previous {
-                DownloadState::Running => DownloadState::Pausing,
-                DownloadState::Queued => DownloadState::Paused,
-                _ => {
-                    return Err(DownloadError::InvalidTransition(TransitionError {
-                        from: previous,
-                        to: DownloadState::Paused,
-                    }));
+        self.transition(
+            id,
+            |previous| match previous {
+                DownloadState::Running => Ok(DownloadState::Pausing),
+                DownloadState::Queued => Ok(DownloadState::Paused),
+                _ => Err(DownloadError::InvalidTransition(TransitionError {
+                    from: previous,
+                    to: DownloadState::Paused,
+                })),
+            },
+            |shared, download, _previous| {
+                if download.state == DownloadState::Pausing {
+                    shared.request_cancel(id);
+                } else {
+                    shared.publish(Arc::new(DownloadPaused { id }));
                 }
-            };
-            download.transition_to(next, now)?;
-            if next == DownloadState::Pausing {
-                self.shared.request_cancel(id);
-            } else {
-                self.shared.publish(Arc::new(DownloadPaused { id }));
-            }
-            if let Err(error) = self.shared.save_queue(&queue) {
-                tracing::warn!(
-                    id = %id,
-                    state = ?next,
-                    error = %format_error_chain(&error),
-                    "download state could not be saved"
-                );
-            }
-        }
-        self.shared.publish_queue_changed();
+            },
+        )?;
         tracing::info!(id = %id, "download paused");
         Ok(())
     }
 
     pub(super) fn resume(&self, id: DownloadId) -> Result<(), DownloadError> {
-        self.transition(id, DownloadState::Queued, |shared, _download, _previous| {
-            shared.publish(Arc::new(DownloadResumed { id }));
-        })?;
+        self.transition(
+            id,
+            |_| Ok(DownloadState::Queued),
+            |shared, _download, _previous| {
+                shared.publish(Arc::new(DownloadResumed { id }));
+            },
+        )?;
         tracing::info!(id = %id, "download resumed");
         start_ready(&self.shared);
         Ok(())
@@ -225,7 +212,7 @@ impl DownloadsService {
     pub(super) fn cancel(&self, id: DownloadId, publish: bool) -> Result<(), DownloadError> {
         self.transition(
             id,
-            DownloadState::Cancelled,
+            |_| Ok(DownloadState::Cancelled),
             |shared, _download, _previous| {
                 shared.request_cancel(id);
                 if publish {
@@ -238,22 +225,26 @@ impl DownloadsService {
     }
 
     pub(super) fn retry(&self, id: DownloadId) -> Result<(), DownloadError> {
-        self.transition(id, DownloadState::Queued, |shared, download, _previous| {
-            let checkpoint = checkpoint_bytes(shared, download);
-            let total = download.progress.total();
-            let elapsed = download.progress.elapsed();
-            let speed = download.progress.speed();
-            if let Err(error) = download.progress.reset(checkpoint, total, elapsed, speed) {
-                tracing::warn!(
-                    id = %id,
-                    error = %format_error_chain(&error),
-                    "retry progress could not be reset"
-                );
-            }
-            download.last_error = None;
-            shared.forget_cancel(id);
-            shared.publish(Arc::new(DownloadQueued { id }));
-        })?;
+        self.transition(
+            id,
+            |_| Ok(DownloadState::Queued),
+            |shared, download, _previous| {
+                let checkpoint = checkpoint_bytes(shared, download);
+                let total = download.progress.total();
+                let elapsed = download.progress.elapsed();
+                let speed = download.progress.speed();
+                if let Err(error) = download.progress.reset(checkpoint, total, elapsed, speed) {
+                    tracing::warn!(
+                        id = %id,
+                        error = %format_error_chain(&error),
+                        "retry progress could not be reset"
+                    );
+                }
+                download.last_error = None;
+                shared.forget_cancel(id);
+                shared.publish(Arc::new(DownloadQueued { id }));
+            },
+        )?;
         tracing::info!(id = %id, "download queued for retry from its saved offset");
         start_ready(&self.shared);
         Ok(())
@@ -398,10 +389,10 @@ impl DownloadsService {
     pub(super) fn transition(
         &self,
         id: DownloadId,
-        next: DownloadState,
+        next_state: impl FnOnce(DownloadState) -> Result<DownloadState, DownloadError>,
         after: impl FnOnce(&Shared, &mut Download, DownloadState),
     ) -> Result<(), DownloadError> {
-        let updated = {
+        {
             let Ok(mut queue) = self.shared.queue.lock() else {
                 return Err(DownloadError::Storage("queue lock poisoned".to_owned()));
             };
@@ -410,6 +401,7 @@ impl DownloadsService {
                 return Err(DownloadError::NotFound(id));
             };
             let previous = download.state;
+            let next = next_state(previous)?;
             download.transition_to(next, now)?;
             after(&self.shared, download, previous);
             if let Err(error) = self.shared.save_queue(&queue) {
@@ -420,11 +412,8 @@ impl DownloadsService {
                     "download state could not be saved"
                 );
             }
-            true
-        };
-        if updated {
-            self.shared.publish_queue_changed();
         }
+        self.shared.publish_queue_changed();
         Ok(())
     }
 }

@@ -338,6 +338,22 @@ fn menu_items(
     state: DownloadState,
     id: DownloadId,
 ) -> Vec<(RowIcon, &'static str, DownloadAction, bool)> {
+    let cancel = |enabled| {
+        (
+            RowIcon::Cancel,
+            "downloads.menu.cancel",
+            DownloadAction::Cancel(id),
+            enabled,
+        )
+    };
+    let remove = |enabled| {
+        (
+            RowIcon::Remove,
+            "downloads.menu.remove",
+            DownloadAction::Remove(id),
+            enabled,
+        )
+    };
     match state {
         DownloadState::Added => vec![
             (
@@ -346,18 +362,8 @@ fn menu_items(
                 DownloadAction::Resume(id),
                 true,
             ),
-            (
-                RowIcon::Cancel,
-                "downloads.menu.cancel",
-                DownloadAction::Cancel(id),
-                true,
-            ),
-            (
-                RowIcon::Remove,
-                "downloads.menu.remove",
-                DownloadAction::Remove(id),
-                true,
-            ),
+            cancel(true),
+            remove(true),
         ],
         DownloadState::Queued => vec![
             (
@@ -366,18 +372,8 @@ fn menu_items(
                 DownloadAction::Pause(id),
                 true,
             ),
-            (
-                RowIcon::Cancel,
-                "downloads.menu.cancel",
-                DownloadAction::Cancel(id),
-                true,
-            ),
-            (
-                RowIcon::Remove,
-                "downloads.menu.remove",
-                DownloadAction::Remove(id),
-                true,
-            ),
+            cancel(true),
+            remove(true),
         ],
         DownloadState::Running => vec![
             (
@@ -386,18 +382,8 @@ fn menu_items(
                 DownloadAction::Pause(id),
                 true,
             ),
-            (
-                RowIcon::Cancel,
-                "downloads.menu.cancel",
-                DownloadAction::Cancel(id),
-                true,
-            ),
-            (
-                RowIcon::Remove,
-                "downloads.menu.remove",
-                DownloadAction::Remove(id),
-                true,
-            ),
+            cancel(true),
+            remove(true),
         ],
         DownloadState::Pausing => vec![
             (
@@ -412,18 +398,8 @@ fn menu_items(
                 DownloadAction::Resume(id),
                 false,
             ),
-            (
-                RowIcon::Cancel,
-                "downloads.menu.cancel",
-                DownloadAction::Cancel(id),
-                false,
-            ),
-            (
-                RowIcon::Remove,
-                "downloads.menu.remove",
-                DownloadAction::Remove(id),
-                false,
-            ),
+            cancel(false),
+            remove(false),
         ],
         DownloadState::Paused => vec![
             (
@@ -432,18 +408,8 @@ fn menu_items(
                 DownloadAction::Resume(id),
                 true,
             ),
-            (
-                RowIcon::Cancel,
-                "downloads.menu.cancel",
-                DownloadAction::Cancel(id),
-                true,
-            ),
-            (
-                RowIcon::Remove,
-                "downloads.menu.remove",
-                DownloadAction::Remove(id),
-                true,
-            ),
+            cancel(true),
+            remove(true),
         ],
         DownloadState::Failed => vec![
             (
@@ -452,25 +418,10 @@ fn menu_items(
                 DownloadAction::Retry(id),
                 true,
             ),
-            (
-                RowIcon::Cancel,
-                "downloads.menu.cancel",
-                DownloadAction::Cancel(id),
-                true,
-            ),
-            (
-                RowIcon::Remove,
-                "downloads.menu.remove",
-                DownloadAction::Remove(id),
-                true,
-            ),
+            cancel(true),
+            remove(true),
         ],
-        DownloadState::Cancelled => vec![(
-            RowIcon::Remove,
-            "downloads.menu.remove",
-            DownloadAction::Remove(id),
-            true,
-        )],
+        DownloadState::Cancelled => vec![remove(true)],
         DownloadState::Completed => vec![
             (
                 RowIcon::Play,
@@ -484,12 +435,7 @@ fn menu_items(
                 DownloadAction::OpenFolder(id),
                 true,
             ),
-            (
-                RowIcon::Remove,
-                "downloads.menu.remove",
-                DownloadAction::Remove(id),
-                true,
-            ),
+            remove(true),
         ],
     }
 }
