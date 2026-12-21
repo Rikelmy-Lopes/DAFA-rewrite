@@ -26,10 +26,9 @@ use url::Url;
 use crate::open;
 
 mod browser;
-mod file_finder;
-pub(crate) use file_finder::ScanInput;
 mod confirmation;
 mod downloads;
+mod file_finder;
 mod notifications;
 mod pending;
 mod polling;
@@ -135,13 +134,6 @@ pub enum BrowserCommand {
     Reload,
     /// Read the document title of a loaded page.
     FetchTitle(String),
-    /// Scan the current page using the chosen file filters.
-    FindFiles {
-        /// Scan identifier used to reject stale replies.
-        scan: u32,
-        /// Enabled file types and frame depth.
-        settings: dafa_core::features::settings::model::FileFinderSettings,
-    },
     /// Return keyboard focus to the parent window.
     FocusParent,
 }
@@ -162,10 +154,6 @@ pub enum BrowserMessage {
     },
     /// The page started a download.
     DownloadRequested(String),
-    /// A document reported new file candidates.
-    FilesChanged(u32),
-    /// The active scan completed or timed out.
-    FileScanFinished(u32, dafa_core::features::file_finder::ScanResults),
 }
 
 /// One action available on a download row.
@@ -330,7 +318,6 @@ impl ViewModel {
             deps.history,
             deps.webview_data_dir,
             deps.snapshot.file_finder,
-            &deps.runtime,
         );
         let mut view_model = Self {
             screen: Screen::Downloads,

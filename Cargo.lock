@@ -933,6 +933,7 @@ version = "0.1.0"
 dependencies = [
  "dafa-core",
  "eframe",
+ "javascriptcore-rs",
  "rfd",
  "serde",
  "serde_json",
@@ -942,6 +943,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "webkit2gtk",
  "webview2-com",
  "windows-core",
  "wry",

@@ -1,5 +1,7 @@
 //! Native webview synchronization and browser commands.
 
+use std::time::Instant;
+
 use eframe::egui;
 
 use crate::viewmodel::{BrowserCommand, ViewModel};
@@ -13,6 +15,7 @@ pub fn sync_webview(
     frame: &mut eframe::Frame,
     browser_rect: Option<egui::Rect>,
 ) {
+    let now = Instant::now();
     let enabled = view_model.webview_enabled();
 
     let visible = enabled
@@ -24,12 +27,13 @@ pub fn sync_webview(
         let commands = view_model.take_browser_commands();
         apply_browser_commands(webview, commands);
         if let Some(webview) = webview {
+            webview.poll_file_scan(view_model.file_scan(), now);
             if webview.hide().unwrap_or(false) {
                 context.request_repaint();
             }
         }
         if !enabled && webview.take().is_some() {
-            view_model.reset_file_scan();
+            view_model.file_scan().reset();
         }
         return;
     }
@@ -47,11 +51,14 @@ pub fn sync_webview(
             &initial,
             view_model.webview_data_dir(),
             view_model.browser_sender(),
-            view_model.file_scan_input(),
         ) {
             Ok(created) => *webview = Some(created),
             Err(error) => {
                 tracing::error!(%error, "webview could not be created");
+                let scan = view_model.file_scan();
+                if let Some(id) = scan.next(now) {
+                    scan.dispatch_failed(id);
+                }
                 view_model.report_webview_failure();
                 return;
             }
@@ -59,8 +66,25 @@ pub fn sync_webview(
     }
 
     let commands = view_model.take_browser_commands();
+    let navigating = commands.iter().any(|command| {
+        matches!(
+            command,
+            BrowserCommand::Navigate(_)
+                | BrowserCommand::Back
+                | BrowserCommand::Forward
+                | BrowserCommand::Reload
+        )
+    });
     apply_browser_commands(webview, commands);
     if let Some(webview) = webview {
+        webview.poll_file_scan(view_model.file_scan(), now);
+        if !navigating && !view_model.webview_loading() {
+            let settings = view_model.file_finder_settings();
+            let scan = view_model.file_scan();
+            if let Some(id) = scan.next(now) {
+                webview.find_files(scan, id, settings);
+            }
+        }
         let result = if view_model.file_finder_open() {
             webview.hide()
         } else {
@@ -91,7 +115,6 @@ pub fn apply_browser_commands(webview: &mut Option<BrowserWebView>, commands: Ve
             BrowserCommand::Forward => webview.forward(),
             BrowserCommand::Reload => webview.reload(),
             BrowserCommand::FetchTitle(url) => webview.fetch_title(&url),
-            BrowserCommand::FindFiles { scan, settings } => webview.find_files(scan, settings),
             BrowserCommand::FocusParent => {
                 webview.focus_parent();
                 Ok(())

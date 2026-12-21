@@ -1,21 +1,26 @@
 //! Embedded wry browser owned by the UI thread.
 
+mod file_scan;
+#[cfg(target_os = "linux")]
+mod linux_scan;
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 mod windows_frames;
 
 use std::cell::Cell;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::mpsc::Sender;
+use std::time::Instant;
 
-use dafa_core::features::file_finder::FILE_FINDER_SCRIPT;
+use dafa_core::features::file_finder::{FileScan, ScanId};
 use dafa_core::features::settings::model::FileFinderSettings;
 use eframe::egui;
-use tokio::sync::mpsc::UnboundedSender;
 use wry::dpi::{PhysicalPosition, PhysicalSize};
 use wry::{PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder};
 
-use crate::viewmodel::{BrowserMessage, ScanInput};
+use self::file_scan::{Document, ScanReplies};
+use crate::viewmodel::BrowserMessage;
 
 /// Horizontal offset that keeps a collapsed webview outside the parent client area.
 const HIDDEN_X: i32 = -100_000;
@@ -28,6 +33,12 @@ pub struct BrowserWebView {
     view: WebView,
     _context: WebContext,
     messages: Sender<BrowserMessage>,
+    document: Rc<Document>,
+    #[cfg(target_os = "windows")]
+    frames: windows_frames::Frames,
+    #[cfg(target_os = "windows")]
+    collector_binding: String,
+    scan_replies: Option<ScanReplies>,
     last_bounds: Cell<Option<Rect>>,
     on_screen: Cell<bool>,
 }
@@ -45,23 +56,14 @@ impl BrowserWebView {
         initial_url: &str,
         data_dir: &Path,
         messages: Sender<BrowserMessage>,
-        scan_input: UnboundedSender<ScanInput>,
     ) -> Result<Self, String> {
         let download_messages = messages.clone();
         let view_messages = messages.clone();
         let bounds = bounds(rect, scale);
         let mut context = WebContext::new(Some(data_dir.to_path_buf()));
-        #[cfg(target_os = "windows")]
-        let frame_input = scan_input.clone();
-        let frame_scan = include_str!("webview/frame_scan.js");
-        let script = format!(
-            "(() => {{\n{FILE_FINDER_SCRIPT}\n{frame_scan}\ninstallFrameScanner(fileFinder);\n}})();"
-        );
+        let document = Rc::new(Document::new(Rc::default()));
+        let navigating = Rc::clone(&document);
         let builder = WebViewBuilder::new_with_web_context(&mut context)
-            .with_initialization_script_for_main_only(script, false)
-            .with_ipc_handler(move |request| {
-                let _ = scan_input.send(ScanInput::Message(request.into_body()));
-            })
             .with_bounds(bounds)
             .with_focused(false)
             .with_download_started_handler(move |url, _destination| {
@@ -70,17 +72,28 @@ impl BrowserWebView {
             })
             .with_on_page_load_handler(move |event, url| match event {
                 PageLoadEvent::Started => {
+                    navigating.loading();
                     let _ = messages.send(BrowserMessage::LoadStarted);
                 }
                 PageLoadEvent::Finished => {
+                    navigating.loaded();
                     let _ = messages.send(BrowserMessage::Loaded(url));
                 }
             });
+        #[cfg(target_os = "windows")]
+        let collector_binding = format!("__dafa_{}", uuid::Uuid::new_v4().simple());
+        #[cfg(target_os = "windows")]
+        let builder = builder.with_initialization_script_for_main_only(
+            file_scan::initialization_script(&collector_binding),
+            false,
+        );
         let view = builder
             .build_as_child(frame)
             .map_err(|error| error.to_string())?;
         #[cfg(target_os = "windows")]
-        if let Err(error) = windows_frames::subscribe(&view, frame_input) {
+        let frames = windows_frames::Frames::default();
+        #[cfg(target_os = "windows")]
+        if let Err(error) = frames.subscribe(&view, &document) {
             tracing::warn!(%error, "webview frame scanning is unavailable");
         }
         view.load_url(if initial_url.is_empty() {
@@ -93,6 +106,12 @@ impl BrowserWebView {
             view,
             _context: context,
             messages: view_messages,
+            document,
+            #[cfg(target_os = "windows")]
+            frames,
+            #[cfg(target_os = "windows")]
+            collector_binding,
+            scan_replies: None,
             last_bounds: Cell::new(Some(bounds)),
             on_screen: Cell::new(true),
         })
@@ -160,12 +179,51 @@ impl BrowserWebView {
         self.view.load_url(url).map_err(|error| error.to_string())
     }
 
-    /// Starts an asynchronous scan in the current document.
-    pub fn find_files(&self, scan: u32, settings: FileFinderSettings) -> Result<(), String> {
-        let options = serde_json::to_string(&settings).map_err(|error| error.to_string())?;
-        self.view
-            .evaluate_script(&format!("window.__dafaFindFiles?.({scan}, {options});"))
-            .map_err(|error| error.to_string())
+    /// Starts native scan work and reports whether the adapter accepted it.
+    pub fn find_files(&mut self, scan: &mut FileScan, id: ScanId, settings: FileFinderSettings) {
+        #[cfg(target_os = "windows")]
+        let result = self.frames.scan(
+            &self.view,
+            &self.document,
+            id,
+            settings.into(),
+            &self.collector_binding,
+        );
+        #[cfg(target_os = "linux")]
+        let result = linux_scan::scan(&self.view, &self.document, id, settings.into());
+        match result {
+            Ok(replies) => {
+                scan.accepted(id, replies.slots.len(), replies.accepted);
+                self.scan_replies = Some(replies);
+            }
+            Err(error) => {
+                tracing::debug!(%error, "file scan dispatch failed");
+                scan.dispatch_failed(id);
+            }
+        }
+    }
+
+    /// Delivers at most one reply per native callback and advances the core deadline.
+    pub fn poll_file_scan(&mut self, scan: &mut FileScan, now: Instant) {
+        if let Some(replies) = &self.scan_replies {
+            if scan.awaiting(replies.id) {
+                if replies.slots.first().is_some_and(|slot| !slot.is_current()) {
+                    scan.reset();
+                } else {
+                    for (index, slot) in replies.slots.iter().enumerate() {
+                        if !slot.is_current() {
+                            scan.invalidate_reply(replies.id, index);
+                        } else if let Some((received, files)) = slot.take() {
+                            scan.reply(replies.id, index, received, files);
+                        }
+                    }
+                }
+            }
+            scan.advance(now);
+            if !scan.awaiting(replies.id) {
+                self.scan_replies = None;
+            }
+        }
     }
 
     /// Reads the document title of the loaded page.

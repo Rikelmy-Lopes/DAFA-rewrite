@@ -29,7 +29,6 @@ impl BrowserState {
         history_service: Arc<BrowserHistory>,
         webview_data_dir: PathBuf,
         settings: FileFinderSettings,
-        runtime: &tokio::runtime::Handle,
     ) -> Self {
         let (sender, messages) = mpsc::channel();
         Self {
@@ -38,7 +37,7 @@ impl BrowserState {
             commands: Vec::new(),
             failed: false,
             loading: false,
-            finder: FileFinder::new(settings, runtime, sender.clone()),
+            finder: FileFinder::new(settings),
             history: history_service.entries(),
             history_service,
             history_open: false,
@@ -137,8 +136,8 @@ impl ViewModel {
     }
 
     fn queue_navigation(&mut self, command: BrowserCommand) {
-        self.browser.finder.reset();
-        self.browser.finder.refresh_now();
+        self.browser.finder.scan.reset();
+        self.browser.finder.refresh();
         self.browser.commands.push(command);
     }
 
@@ -164,11 +163,14 @@ impl ViewModel {
     }
 
     pub(super) fn poll_browser_messages(&mut self) {
-        while let Ok(message) = self.browser.messages.try_recv() {
+        for _ in 0..32 {
+            let Ok(message) = self.browser.messages.try_recv() else {
+                break;
+            };
             match message {
                 BrowserMessage::LoadStarted => {
                     self.browser.loading = true;
-                    self.browser.finder.reset();
+                    self.browser.finder.scan.reset();
                 }
                 BrowserMessage::Loaded(url) => {
                     self.browser.loading = false;
@@ -177,7 +179,7 @@ impl ViewModel {
                     self.record_visit();
                     let url = self.browser.current_url.clone();
                     self.browser.commands.push(BrowserCommand::FetchTitle(url));
-                    self.browser.finder.refresh_now();
+                    self.browser.finder.refresh();
                 }
                 BrowserMessage::Title { url, title } => {
                     if self.browser.history_service.update_title(&url, &title) {
@@ -186,15 +188,6 @@ impl ViewModel {
                     }
                 }
                 BrowserMessage::DownloadRequested(url) => self.push_pending(url),
-                BrowserMessage::FilesChanged(depth) => self.browser.finder.document_changed(depth),
-                BrowserMessage::FileScanFinished(scan, results) => {
-                    self.browser.finder.apply_results(scan, results);
-                }
-            }
-        }
-        if self.webview_enabled() && !self.webview_failed() {
-            if let Some(scan) = self.browser.finder.next_scan() {
-                self.browser.commands.push(scan);
             }
         }
     }
