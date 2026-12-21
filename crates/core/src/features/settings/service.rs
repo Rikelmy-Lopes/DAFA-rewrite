@@ -435,6 +435,7 @@ mod tests {
         let preferences = FileFinderSettings {
             images: false,
             files: false,
+            videos: false,
             depth: NonZeroU32::new(3).expect("positive depth"),
         };
 

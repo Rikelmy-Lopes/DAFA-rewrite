@@ -33,13 +33,14 @@
     const sources = ["src", "data-src", "data-lazy-src", "data-original", "data-original-src"];
     const sets = ["srcset", "data-srcset", "data-lazy-srcset"];
     const filePattern = /\.(?:7z|apk|apks|appimage|appx|appxbundle|arj|bat|bz2|cab|deb|dmg|epub|exe|gz|img|ipa|iso|lz|lz4|lzma|mobi|msi|msix|msixbundle|pkg|rar|rpm|sh|tar|tbz2|tgz|torrent|txz|tzst|vhd|vhdx|vmdk|xapk|xz|zip|zst)$/i;
+    const videoPattern = /\.(?:3g2|3gp|asf|avi|divx|f4v|flv|m2ts|m4v|mkv|mov|mp4|mpeg|mpg|mts|ogv|rm|rmvb|ts|vob|webm|wmv)$/i;
     const maxNodes = 4096;
     const maxCandidates = 256;
     const maxUrls = 64;
     const maxInput = 4096;
     const maxUrlBytes = 8192 - 64; // Leave room for the JSON envelope.
 
-    return function scan(images, files, maxFrames, depth, walkFrames) {
+    return function scan(images, files, videos, maxFrames, depth, walkFrames) {
         const urls = bare([]);
         const seen = new Seen();
         const buffer = new Bytes(maxUrlBytes);
@@ -112,7 +113,7 @@
         }
 
         function collect(doc) {
-            if ((!images && !files) || stopped) return;
+            if ((!images && !files && !videos) || stopped) return;
             const base = call(baseURI, doc);
             if (base.length > maxInput) {
                 partial = true;
@@ -130,8 +131,10 @@
                     call(namespace, node) !== "http://www.w3.org/1999/xhtml") continue;
                 const tag = call(localName, node);
                 if (tag === "a") {
-                    if (files) {
-                        add(call(getAttribute, node, "href"), base, filePattern);
+                    if (files || videos) {
+                        const link = call(getAttribute, node, "href");
+                        if (files) add(link, base, filePattern);
+                        if (videos && !stopped) add(link, base, videoPattern);
                     }
                     continue;
                 }

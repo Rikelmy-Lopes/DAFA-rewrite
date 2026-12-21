@@ -88,6 +88,8 @@ pub struct FileFinderSettings {
     pub images: bool,
     /// Whether to look for downloadable files.
     pub files: bool,
+    /// Whether to look for video files.
+    pub videos: bool,
     /// Number of document levels to scan, including the main page.
     pub depth: NonZeroU32,
 }
@@ -97,6 +99,7 @@ impl Default for FileFinderSettings {
         Self {
             images: true,
             files: true,
+            videos: true,
             depth: NonZeroU32::MIN.saturating_add(1),
         }
     }
@@ -270,6 +273,7 @@ mod tests {
             file_finder: FileFinderSettings {
                 images: false,
                 files: false,
+                videos: false,
                 depth: NonZeroU32::MIN,
             },
             log_level: LogLevel::Trace,

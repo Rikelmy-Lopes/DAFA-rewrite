@@ -91,6 +91,7 @@ impl Drop for Evaluation {
 pub(super) struct ScriptOptions {
     pub(super) images: bool,
     pub(super) files: bool,
+    pub(super) videos: bool,
     pub(super) depth: u32,
 }
 
@@ -99,6 +100,7 @@ impl From<FileFinderSettings> for ScriptOptions {
         Self {
             images: settings.images,
             files: settings.files,
+            videos: settings.videos,
             depth: settings.depth.get(),
         }
     }
@@ -107,8 +109,8 @@ impl From<FileFinderSettings> for ScriptOptions {
 impl ScriptOptions {
     pub(super) fn script(&self, depth: u32, collector: &str, walk_frames: bool) -> String {
         format!(
-            "({collector})({}, {}, {MAX_DOCUMENTS}, {depth}, {walk_frames})",
-            self.images, self.files
+            "({collector})({}, {}, {}, {MAX_DOCUMENTS}, {depth}, {walk_frames})",
+            self.images, self.files, self.videos
         )
     }
 }
@@ -210,4 +212,40 @@ pub(super) struct ScanReplies {
     pub(super) id: ScanId,
     pub(super) accepted: Instant,
     pub(super) slots: Vec<ReplySlot>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::COLLECTOR;
+
+    #[test]
+    fn collector_matches_video_and_downloadable_extensions() {
+        let file_extensions = pattern_extensions("const filePattern = /\\.(?:");
+        let video_extensions = pattern_extensions("const videoPattern = /\\.(?:");
+
+        for extension in ["exe", "zip", "iso"] {
+            assert!(
+                file_extensions.contains(&extension),
+                "missing file extension {extension}"
+            );
+        }
+        for extension in ["mp4", "mkv", "webm", "mov", "avi", "wmv", "flv"] {
+            assert!(
+                video_extensions.contains(&extension),
+                "missing video extension {extension}"
+            );
+        }
+        assert!(!file_extensions.contains(&"mp4"));
+        assert!(!file_extensions.contains(&"mkv"));
+        assert!(!video_extensions.contains(&"zip"));
+        assert!(!file_extensions.contains(&"html"));
+    }
+
+    fn pattern_extensions(prefix: &str) -> Vec<&'static str> {
+        COLLECTOR
+            .split_once(prefix)
+            .and_then(|(_, rest)| rest.split_once(")$/i;"))
+            .map(|(extensions, _)| extensions.split('|').collect())
+            .expect("collector file pattern")
+    }
 }

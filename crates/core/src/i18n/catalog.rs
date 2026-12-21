@@ -232,6 +232,7 @@ mod tests {
         for key in [
             "browser.find_files.images",
             "browser.find_files.files",
+            "browser.find_files.videos",
             "browser.find_files.depth",
             "browser.find_files.depth_help",
             "browser.find_files.no_filters",
