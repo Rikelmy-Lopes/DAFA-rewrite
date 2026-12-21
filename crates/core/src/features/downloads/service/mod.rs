@@ -232,7 +232,7 @@ impl DownloadsService {
         tracing::info!(
             restored = restored_count,
             warning = restored.warning.unwrap_or("none"),
-            "download queue restored"
+            "saved download queue loaded"
         );
         let counts = {
             let Ok(mut queue) = self.shared.queue.lock() else {
