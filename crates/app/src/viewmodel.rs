@@ -27,6 +27,7 @@ use crate::open;
 
 mod browser;
 mod confirmation;
+mod downloads;
 mod notifications;
 mod pending;
 mod polling;
@@ -34,8 +35,10 @@ mod selection;
 mod settings;
 
 use browser::BrowserState;
+use downloads::DownloadsState;
 pub use notifications::{Toast, ToastKind};
 pub use pending::PendingDownload;
+use settings::SettingsState;
 
 /// Interval between UI polls while idle.
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -259,22 +262,14 @@ pub struct ViewModelDeps {
 /// All mutable interface state owned by the UI thread.
 pub struct ViewModel {
     screen: Screen,
+    downloads: DownloadsState,
+    browser: BrowserState,
+    settings: SettingsState,
     runtime: tokio::runtime::Handle,
     catalog: Arc<Catalog>,
     events: EventSubscription,
     downloads_service: Arc<DownloadsService>,
-    downloads: Vec<DownloadView>,
-    progress_poll: ProgressPoll,
     downloads_dir: PathBuf,
-    current_config: SettingsSnapshot,
-    draft_config: SettingsSnapshot,
-    browser: BrowserState,
-    history_service: Arc<BrowserHistory>,
-    history: Vec<HistoryEntry>,
-    history_open: bool,
-    webview_data_dir: PathBuf,
-    browser_messages: Receiver<BrowserMessage>,
-    browser_sender: Sender<BrowserMessage>,
     pending: VecDeque<PendingDownload>,
     preview_sender: Sender<PreviewOutcome>,
     preview_outcomes: Receiver<PreviewOutcome>,
@@ -282,10 +277,6 @@ pub struct ViewModel {
     folder_sender: Sender<(u64, Option<PathBuf>)>,
     folder_choices: Receiver<(u64, Option<PathBuf>)>,
     folder_picker_open: bool,
-    manual_url: ManualUrl,
-    menu: Option<DownloadId>,
-    selection: selection::Selection,
-    confirmation: confirmation::Confirmation,
     outcomes: Receiver<CommandOutcome>,
     command_sender: tokio::sync::mpsc::UnboundedSender<(Box<dyn Command>, Option<&'static str>)>,
     toast: Option<Toast>,
@@ -299,12 +290,10 @@ impl ViewModel {
         let mut downloads = deps.downloads.downloads();
         downloads.reverse();
         let (outcome_sender, outcomes) = mpsc::channel();
-        let (browser_sender, browser_messages) = mpsc::channel();
         let (preview_sender, preview_outcomes) = mpsc::channel();
         let (folder_sender, folder_choices) = mpsc::channel();
         let (command_sender, mut command_receiver) =
             tokio::sync::mpsc::unbounded_channel::<(Box<dyn Command>, Option<&'static str>)>();
-        let history = deps.history.entries();
         let worker_dispatcher = deps.dispatcher.clone();
         let worker_outcomes = outcome_sender.clone();
         deps.runtime.spawn(async move {
@@ -330,18 +319,10 @@ impl ViewModel {
             catalog: deps.catalog,
             events: deps.events,
             downloads_service: deps.downloads,
-            downloads,
-            progress_poll: ProgressPoll::new(PROGRESS_REFRESH_INTERVAL),
+            downloads: DownloadsState::new(downloads),
             downloads_dir: deps.downloads_dir,
-            current_config: deps.snapshot.clone(),
-            draft_config: deps.snapshot,
-            browser: BrowserState::default(),
-            history_service: deps.history,
-            history,
-            history_open: false,
-            webview_data_dir: deps.webview_data_dir,
-            browser_messages,
-            browser_sender,
+            settings: SettingsState::new(deps.snapshot),
+            browser: BrowserState::new(deps.history, deps.webview_data_dir),
             pending: VecDeque::new(),
             preview_sender,
             preview_outcomes,
@@ -349,10 +330,6 @@ impl ViewModel {
             folder_sender,
             folder_choices,
             folder_picker_open: false,
-            manual_url: ManualUrl::default(),
-            menu: None,
-            selection: selection::Selection::default(),
-            confirmation: confirmation::Confirmation::default(),
             outcomes,
             command_sender,
             toast: None,
@@ -386,83 +363,83 @@ impl ViewModel {
     pub fn set_screen(&mut self, screen: Screen) {
         self.screen = screen;
         if screen == Screen::Downloads {
-            self.progress_poll.reset();
+            self.downloads.progress_poll.reset();
         }
     }
 
     /// Returns the download queue in display order.
     #[must_use]
     pub fn downloads(&self) -> &[DownloadView] {
-        &self.downloads
+        &self.downloads.rows
     }
 
     /// Returns the id of the download whose menu is open.
     #[must_use]
     pub fn download_menu_open(&self) -> Option<DownloadId> {
-        self.menu
+        self.downloads.menu
     }
 
     /// Opens the action menu for one download.
     pub fn open_download_menu(&mut self, id: DownloadId) {
-        self.menu = Some(id);
+        self.downloads.menu = Some(id);
     }
 
     /// Closes the action menu.
     pub fn close_download_menu(&mut self) {
-        self.menu = None;
+        self.downloads.menu = None;
     }
 
     /// Opens the manual URL dialog.
     pub fn open_manual_url_dialog(&mut self) {
-        self.manual_url.open = true;
-        self.manual_url.url.clear();
-        self.manual_url.focus = true;
-        self.manual_url.invalid = false;
+        self.downloads.manual_url.open = true;
+        self.downloads.manual_url.url.clear();
+        self.downloads.manual_url.focus = true;
+        self.downloads.manual_url.invalid = false;
     }
 
     /// Returns whether the manual URL dialog is open.
     #[must_use]
     pub fn manual_url_dialog_open(&self) -> bool {
-        self.manual_url.open
+        self.downloads.manual_url.open
     }
 
     /// Returns the manual URL field mutably.
     pub fn manual_url_mut(&mut self) -> &mut String {
-        &mut self.manual_url.url
+        &mut self.downloads.manual_url.url
     }
 
     /// Returns true once after the manual dialog opens.
     pub fn take_manual_focus(&mut self) -> bool {
-        std::mem::take(&mut self.manual_url.focus)
+        std::mem::take(&mut self.downloads.manual_url.focus)
     }
 
     /// Returns whether the last manual URL submission was rejected.
     #[must_use]
     pub fn manual_url_invalid(&self) -> bool {
-        self.manual_url.invalid
+        self.downloads.manual_url.invalid
     }
 
     /// Clears the validation state after the URL text is edited.
     pub fn clear_manual_url_invalid(&mut self) {
-        self.manual_url.invalid = false;
+        self.downloads.manual_url.invalid = false;
     }
 
     /// Moves the entered URL into the confirmation dialog.
     pub fn submit_manual_url(&mut self) {
-        let url = self.manual_url.url.trim();
+        let url = self.downloads.manual_url.url.trim();
         if parse_source(url).is_err() {
-            self.manual_url.invalid = true;
+            self.downloads.manual_url.invalid = true;
             return;
         }
-        self.manual_url.open = false;
-        self.manual_url.invalid = false;
+        self.downloads.manual_url.open = false;
+        self.downloads.manual_url.invalid = false;
         self.push_pending(url.to_owned());
     }
 
     /// Closes the manual URL dialog without queueing.
     pub fn cancel_manual_url(&mut self) {
-        self.manual_url.open = false;
-        self.manual_url.invalid = false;
+        self.downloads.manual_url.open = false;
+        self.downloads.manual_url.invalid = false;
     }
 
     /// Returns the captured link waiting for confirmation.
@@ -567,11 +544,12 @@ impl ViewModel {
     fn refresh_downloads(&mut self) {
         let mut downloads = self.downloads_service.downloads();
         downloads.reverse();
-        self.downloads = downloads;
+        self.downloads.rows = downloads;
         let selectable = self.selectable_ids();
-        self.selection.selected.retain(|id| selectable.contains(id));
-        if self.selection.selected.is_empty() {
-            self.selection.dialog_open = false;
+        let selection = &mut self.downloads.selection;
+        selection.selected.retain(|id| selectable.contains(id));
+        if selection.selected.is_empty() {
+            selection.dialog_open = false;
         }
     }
 
@@ -601,7 +579,7 @@ impl ViewModel {
     }
 
     fn open_download(&mut self, id: DownloadId, folder: bool) {
-        let Some(download) = self.downloads.iter().find(|item| item.id == id) else {
+        let Some(download) = self.downloads.rows.iter().find(|item| item.id == id) else {
             return;
         };
         let result = if folder {

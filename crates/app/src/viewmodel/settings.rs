@@ -9,27 +9,42 @@ use dafa_core::features::settings::model::SettingsSnapshot;
 
 use super::{ToastKind, ViewModel};
 
+/// Settings tab state.
+pub(super) struct SettingsState {
+    current: SettingsSnapshot,
+    draft: SettingsSnapshot,
+}
+
+impl SettingsState {
+    pub(super) fn new(current: SettingsSnapshot) -> Self {
+        Self {
+            draft: current.clone(),
+            current,
+        }
+    }
+}
+
 impl ViewModel {
     /// Returns the loaded configuration.
     #[must_use]
     pub fn current_config(&self) -> &SettingsSnapshot {
-        &self.current_config
+        &self.settings.current
     }
 
     /// Returns the editable configuration draft mutably.
     pub fn draft_config_mut(&mut self) -> &mut SettingsSnapshot {
-        &mut self.draft_config
+        &mut self.settings.draft
     }
 
     /// Discards draft edits.
     pub fn reset_draft(&mut self) {
-        self.draft_config = self.current_config.clone();
+        self.settings.draft = self.settings.current.clone();
     }
 
     /// Persists every draft field that changed.
     pub fn save_settings(&mut self) {
-        let draft = self.draft_config.clone();
-        let current = self.current_config.clone();
+        let draft = self.settings.draft.clone();
+        let current = self.settings.current.clone();
         let mut commands: Vec<Box<dyn Command>> = Vec::new();
         if draft.theme != current.theme {
             commands.push(Box::new(SetTheme { theme: draft.theme }));
@@ -76,7 +91,6 @@ impl ViewModel {
     }
 
     pub(super) fn apply_snapshot(&mut self, snapshot: SettingsSnapshot) {
-        self.current_config = snapshot.clone();
-        self.draft_config = snapshot;
+        self.settings = SettingsState::new(snapshot);
     }
 }

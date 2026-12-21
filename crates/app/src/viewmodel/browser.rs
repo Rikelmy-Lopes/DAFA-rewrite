@@ -1,18 +1,43 @@
 //! Browser navigation, history and webview messages.
 
-use super::{BrowserCommand, BrowserMessage, HistoryEntry, ViewModel};
+use super::{BrowserCommand, BrowserHistory, BrowserMessage, HistoryEntry, ViewModel};
 use dafa_core::features::browser::url::resolve_address;
 use dafa_core::logging::format_error_chain;
-use std::sync::{mpsc::Sender, Arc};
+use std::path::PathBuf;
+use std::sync::{mpsc, Arc};
 
 /// Browser tab state.
-#[derive(Debug, Default)]
 pub(super) struct BrowserState {
     pub(super) input: String,
     pub(super) current_url: String,
     pub(super) commands: Vec<BrowserCommand>,
     pub(super) failed: bool,
     pub(super) loading: bool,
+    history_service: Arc<BrowserHistory>,
+    history: Vec<HistoryEntry>,
+    history_open: bool,
+    webview_data_dir: PathBuf,
+    messages: mpsc::Receiver<BrowserMessage>,
+    sender: mpsc::Sender<BrowserMessage>,
+}
+
+impl BrowserState {
+    pub(super) fn new(history_service: Arc<BrowserHistory>, webview_data_dir: PathBuf) -> Self {
+        let (sender, messages) = mpsc::channel();
+        Self {
+            input: String::new(),
+            current_url: String::new(),
+            commands: Vec::new(),
+            failed: false,
+            loading: false,
+            history: history_service.entries(),
+            history_service,
+            history_open: false,
+            webview_data_dir,
+            messages,
+            sender,
+        }
+    }
 }
 
 impl ViewModel {
@@ -30,7 +55,7 @@ impl ViewModel {
     /// Returns whether the embedded browser is enabled.
     #[must_use]
     pub fn webview_enabled(&self) -> bool {
-        self.current_config.webview_enabled
+        self.current_config().webview_enabled
     }
 
     /// Returns whether the webview failed to start.
@@ -48,24 +73,24 @@ impl ViewModel {
     /// Returns the visited pages, newest first.
     #[must_use]
     pub fn history_entries(&self) -> &[HistoryEntry] {
-        &self.history
+        &self.browser.history
     }
 
     /// Returns whether the history column is shown.
     #[must_use]
     pub fn history_open(&self) -> bool {
-        self.history_open
+        self.browser.history_open
     }
 
     /// Shows or hides the history column.
     pub fn toggle_history(&mut self) {
-        self.history_open = !self.history_open;
+        self.browser.history_open = !self.browser.history_open;
     }
 
     /// Returns the directory that holds the embedded browser profile.
     #[must_use]
     pub fn webview_data_dir(&self) -> &std::path::Path {
-        &self.webview_data_dir
+        &self.browser.webview_data_dir
     }
 
     /// Navigates to a visited page and closes the history column.
@@ -75,7 +100,7 @@ impl ViewModel {
         };
         self.browser.input = url.clone();
         self.browser.commands.push(BrowserCommand::Navigate(url));
-        self.history_open = false;
+        self.browser.history_open = false;
     }
 
     /// Queues navigation to the address field.
@@ -123,8 +148,8 @@ impl ViewModel {
 
     /// Returns a sender for webview callbacks.
     #[must_use]
-    pub fn browser_sender(&self) -> Sender<BrowserMessage> {
-        self.browser_sender.clone()
+    pub fn browser_sender(&self) -> mpsc::Sender<BrowserMessage> {
+        self.browser.sender.clone()
     }
 
     /// Marks the webview as unavailable after a creation or navigation failure.
@@ -133,7 +158,7 @@ impl ViewModel {
     }
 
     pub(super) fn poll_browser_messages(&mut self) {
-        while let Ok(message) = self.browser_messages.try_recv() {
+        while let Ok(message) = self.browser.messages.try_recv() {
             match message {
                 BrowserMessage::LoadStarted => self.browser.loading = true,
                 BrowserMessage::Loaded(url) => {
@@ -145,8 +170,8 @@ impl ViewModel {
                     self.browser.commands.push(BrowserCommand::FetchTitle(url));
                 }
                 BrowserMessage::Title { url, title } => {
-                    if self.history_service.update_title(&url, &title) {
-                        self.history = self.history_service.entries();
+                    if self.browser.history_service.update_title(&url, &title) {
+                        self.browser.history = self.browser.history_service.entries();
                         self.persist_history();
                     }
                 }
@@ -157,14 +182,14 @@ impl ViewModel {
 
     fn record_visit(&mut self) {
         let url = self.browser.current_url.clone();
-        if self.history_service.record(&url, None) {
-            self.history = self.history_service.entries();
+        if self.browser.history_service.record(&url, None) {
+            self.browser.history = self.browser.history_service.entries();
             self.persist_history();
         }
     }
 
     fn persist_history(&self) {
-        let history = Arc::clone(&self.history_service);
+        let history = Arc::clone(&self.browser.history_service);
         self.runtime.spawn_blocking(move || {
             if let Err(error) = history.persist() {
                 tracing::warn!(
