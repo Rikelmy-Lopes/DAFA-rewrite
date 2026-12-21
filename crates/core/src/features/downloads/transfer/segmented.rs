@@ -388,17 +388,26 @@ async fn download_segment(
                 continue;
             }
             let length = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
-            if let Some(pacing) = pacing {
-                cancellable(pacing.pace(endpoint.id, length), cancel).await?;
-            }
-            writer.write_at(segment.file_offset(), &chunk)?;
-            if !segment.advance(length) {
+            if length > segment.remaining() {
                 return Err(TransferError::Http(HttpError::Body(
                     "segment write exceeded its range".to_owned(),
                 )));
             }
-            checkpoint.record(&segment);
-            let _ = progress.send(length);
+            let mut remaining = chunk.as_ref();
+            while let Some(length) = std::num::NonZeroUsize::new(remaining.len()) {
+                let granted = super::granted_length(pacing, endpoint.id, length, cancel).await?;
+                let (part, rest) = remaining.split_at(granted);
+                writer.write_at(segment.file_offset(), part)?;
+                let length = u64::try_from(granted).unwrap_or(u64::MAX);
+                if !segment.advance(length) {
+                    return Err(TransferError::Http(HttpError::Body(
+                        "segment write exceeded its range".to_owned(),
+                    )));
+                }
+                checkpoint.record(&segment);
+                let _ = progress.send(length);
+                remaining = rest;
+            }
         }
         if segment.offset == before {
             return Err(TransferError::Http(HttpError::Body(
@@ -586,6 +595,141 @@ mod tests {
                 })
             })
         }
+    }
+
+    struct FirstSlicePacing(AtomicUsize);
+
+    impl Pacing for FirstSlicePacing {
+        fn pace<'a>(&'a self, _id: DownloadId, _bytes: u64) -> crate::dispatch::BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+
+        fn grant<'a>(
+            &'a self,
+            _id: DownloadId,
+            requested: std::num::NonZeroUsize,
+        ) -> crate::dispatch::BoxFuture<'a, std::num::NonZeroUsize> {
+            Box::pin(async move {
+                if self.0.fetch_add(1, Ordering::SeqCst) > 0 {
+                    std::future::pending::<()>().await;
+                }
+                std::num::NonZeroUsize::new(requested.get().min(4)).expect("nonzero")
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_segment_checkpoints_only_written_slices() {
+        let id = DownloadId::from_uuid(uuid::Uuid::from_u128(1));
+        let segment = Segment::new(0, ByteRange::new(0, 8));
+        let http = LimitedOnceHttp::new(b"abcdefgh".to_vec());
+        http.limited.store(true, Ordering::SeqCst);
+        let storage = VecStorage::default();
+        let destination = PathBuf::from("file.bin");
+        let url = Url::parse("https://example.test/file.bin").expect("url");
+        let endpoint = Endpoint {
+            id,
+            http: &http,
+            storage: &storage,
+            url: &url,
+            destination: &destination,
+        };
+        let checkpoint = Checkpoint {
+            id,
+            sink: None,
+            state: Mutex::new(CheckpointState {
+                segments: vec![segment],
+                dirty: false,
+            }),
+        };
+        let pacing = FirstSlicePacing(AtomicUsize::new(0));
+        let cancel = AtomicBool::new(false);
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let future = download_segment(
+            &endpoint,
+            segment,
+            &cancel,
+            &sender,
+            &checkpoint,
+            Some(&pacing),
+        );
+        tokio::pin!(future);
+        tokio::select! {
+            biased;
+            _ = &mut future => panic!("segment finished prematurely"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert_eq!(receiver.try_recv().expect("first slice"), 4);
+        cancel.store(true, Ordering::SeqCst);
+        assert!(matches!(future.await, Err(TransferError::Cancelled)));
+        assert_eq!(checkpoint.state.lock().expect("lock").segments[0].offset, 4);
+        assert_eq!(storage.data.lock().expect("lock").as_slice(), b"abcd");
+        assert!(receiver.try_recv().is_err());
+    }
+
+    struct OversizedHttp;
+
+    impl HttpPort for OversizedHttp {
+        fn head<'a>(&'a self, _url: &'a Url) -> HttpFuture<'a, Result<HeadResponse, HttpError>> {
+            Box::pin(async { Err(HttpError::Status(404)) })
+        }
+
+        fn get<'a>(
+            &'a self,
+            _url: &'a Url,
+            _range: Option<ByteRange>,
+        ) -> HttpFuture<'a, Result<HttpResponse, HttpError>> {
+            Box::pin(async {
+                Ok(HttpResponse {
+                    status: 206,
+                    total_size: Some(4),
+                    body: Box::new(ChunkBody {
+                        chunk: Some(b"oversized".to_vec()),
+                        gate: None,
+                    }),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_response_is_rejected_before_writing_outside_segment() {
+        let id = DownloadId::from_uuid(uuid::Uuid::from_u128(1));
+        let segment = Segment::new(0, ByteRange::new(0, 4));
+        let storage = VecStorage::default();
+        let destination = PathBuf::from("file.bin");
+        let url = Url::parse("https://example.test/file.bin").expect("url");
+        let endpoint = Endpoint {
+            id,
+            http: &OversizedHttp,
+            storage: &storage,
+            url: &url,
+            destination: &destination,
+        };
+        let checkpoint = Checkpoint {
+            id,
+            sink: None,
+            state: Mutex::new(CheckpointState {
+                segments: vec![segment],
+                dirty: false,
+            }),
+        };
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let result = download_segment(
+            &endpoint,
+            segment,
+            &AtomicBool::new(false),
+            &sender,
+            &checkpoint,
+            None,
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(TransferError::Http(HttpError::Body(_)))
+        ));
+        assert!(storage.data.lock().expect("lock").is_empty());
+        assert!(receiver.try_recv().is_err());
     }
 
     #[tokio::test]

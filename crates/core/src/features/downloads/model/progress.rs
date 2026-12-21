@@ -88,20 +88,7 @@ impl Progress {
                 requested: downloaded,
             });
         }
-        let total = self.total.or(total);
-        if let Some(total) = total {
-            if downloaded > total {
-                return Err(ProgressError::ExceedsTotal {
-                    requested: downloaded,
-                    total,
-                });
-            }
-        }
-        self.downloaded = downloaded;
-        self.total = total;
-        self.elapsed = elapsed;
-        self.speed = speed;
-        Ok(())
+        self.reset(downloaded, total, elapsed, speed)
     }
 
     /// Resets the snapshot to a saved checkpoint for a new run.

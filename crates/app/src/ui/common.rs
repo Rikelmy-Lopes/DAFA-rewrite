@@ -106,8 +106,10 @@ pub enum RowIcon {
     /// Pause.
     Pause,
     /// Cancel.
+    #[allow(dead_code)]
     Cancel,
     /// Remove.
+    #[allow(dead_code)]
     Remove,
 }
 

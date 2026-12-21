@@ -1,9 +1,12 @@
 //! Sequential transfer for responses without usable ranges.
 
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::features::downloads::transfer::{cancellable, Pacing, TransferError, TransferRequest};
+use crate::features::downloads::transfer::{
+    cancellable, granted_length, Pacing, TransferError, TransferRequest,
+};
 use crate::ports::fs::{StorageError, StoragePort};
 use crate::ports::net::{ByteRange, HttpPort};
 
@@ -60,6 +63,7 @@ pub async fn run(
             )))
         }
     }
+    let mut writer = None;
     while let Some(chunk) = cancellable(response.body.next_chunk(), cancel).await?? {
         if cancel.load(Ordering::Relaxed) {
             return Err(TransferError::Cancelled);
@@ -67,17 +71,25 @@ pub async fn run(
         if chunk.is_empty() {
             continue;
         }
-        let length = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
-        if let Some(pacing) = pacing {
-            cancellable(pacing.pace(request.id, length), cancel).await?;
+        let mut remaining = chunk.as_ref();
+        while let Some(length) = NonZeroUsize::new(remaining.len()) {
+            let granted = granted_length(pacing, request.id, length, cancel).await?;
+            let (part, rest) = remaining.split_at(granted);
+            if offset == 0 {
+                storage.append(destination, part)?;
+            } else {
+                if writer.is_none() {
+                    writer = Some(storage.writer(destination)?);
+                }
+                if let Some(writer) = writer.as_mut() {
+                    writer.write_at(offset, part)?;
+                }
+            }
+            let length = u64::try_from(granted).unwrap_or(u64::MAX);
+            offset = offset.saturating_add(length);
+            on_chunk(length);
+            remaining = rest;
         }
-        if offset == 0 {
-            storage.append(destination, &chunk)?;
-        } else {
-            storage.write_at(destination, offset, &chunk)?;
-        }
-        offset = offset.saturating_add(length);
-        on_chunk(length);
     }
     storage.sync(destination)?;
     Ok(offset)
@@ -123,6 +135,7 @@ mod tests {
     struct MemoryStorage {
         files: std::sync::Mutex<std::collections::HashMap<PathBuf, Vec<u8>>>,
         appends: std::sync::Mutex<usize>,
+        fail_writes: AtomicBool,
     }
 
     impl MemoryStorage {
@@ -148,11 +161,14 @@ mod tests {
         }
 
         fn write_at(&self, path: &Path, offset: u64, data: &[u8]) -> Result<(), StorageError> {
+            if self.fail_writes.load(Ordering::SeqCst) {
+                return Err(StorageError::Io("write failed".to_owned()));
+            }
             let mut files = self.files.lock().expect("lock");
             let buffer = files.entry(path.to_path_buf()).or_default();
             let start = usize::try_from(offset).unwrap_or(usize::MAX);
-            if buffer.len() < start {
-                buffer.resize(start, 0);
+            if buffer.len() < start + data.len() {
+                buffer.resize(start + data.len(), 0);
             }
             buffer[start..start + data.len()].copy_from_slice(data);
             Ok(())
@@ -240,6 +256,34 @@ mod tests {
         requested_range: std::sync::Mutex<Option<ByteRange>>,
     }
 
+    struct SlicedPacing {
+        calls: std::sync::atomic::AtomicUsize,
+        gate: tokio::sync::Semaphore,
+    }
+
+    impl Pacing for SlicedPacing {
+        fn pace<'a>(
+            &'a self,
+            _id: crate::ids::DownloadId,
+            _bytes: u64,
+        ) -> crate::dispatch::BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+
+        fn grant<'a>(
+            &'a self,
+            _id: crate::ids::DownloadId,
+            requested: NonZeroUsize,
+        ) -> crate::dispatch::BoxFuture<'a, NonZeroUsize> {
+            Box::pin(async move {
+                if self.calls.fetch_add(1, Ordering::SeqCst) > 0 {
+                    self.gate.acquire().await.expect("gate open").forget();
+                }
+                NonZeroUsize::new(requested.get().min(4)).expect("nonzero")
+            })
+        }
+    }
+
     impl HttpPort for FakeHttp {
         fn head(
             &self,
@@ -265,6 +309,96 @@ mod tests {
                 })
             })
         }
+    }
+
+    #[tokio::test]
+    async fn progress_is_recorded_before_the_whole_http_chunk_is_authorized() {
+        let storage = MemoryStorage::default();
+        let http = FakeHttp {
+            status: 200,
+            body: b"abcdefgh".to_vec(),
+            requested_range: std::sync::Mutex::new(None),
+        };
+        let pacing = SlicedPacing {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            gate: tokio::sync::Semaphore::new(0),
+        };
+        let cancel = AtomicBool::new(false);
+        let bytes = std::sync::atomic::AtomicU64::new(0);
+        let request = request(Some(8), 0);
+        let mut on_chunk = |length| {
+            bytes.fetch_add(length, Ordering::SeqCst);
+        };
+        let run = run(
+            &http,
+            &storage,
+            &request,
+            &cancel,
+            Some(&pacing),
+            &mut on_chunk,
+        );
+        tokio::pin!(run);
+
+        tokio::select! {
+            biased;
+            result = &mut run => panic!("transfer finished prematurely: {result:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert_eq!(bytes.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            storage.contents(&request.destination),
+            Some(b"abcd".to_vec())
+        );
+        pacing.gate.add_permits(1);
+        assert_eq!(run.await.expect("transfer"), 8);
+        assert_eq!(bytes.load(Ordering::SeqCst), 8);
+        assert_eq!(
+            storage.contents(&request.destination),
+            Some(b"abcdefgh".to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_write_does_not_advance_progress() {
+        let storage = MemoryStorage::default();
+        let http = FakeHttp {
+            status: 200,
+            body: b"abcdefgh".to_vec(),
+            requested_range: std::sync::Mutex::new(None),
+        };
+        let pacing = SlicedPacing {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            gate: tokio::sync::Semaphore::new(0),
+        };
+        let cancel = AtomicBool::new(false);
+        let bytes = std::sync::atomic::AtomicU64::new(0);
+        let request = request(Some(8), 0);
+        let mut on_chunk = |length| {
+            bytes.fetch_add(length, Ordering::SeqCst);
+        };
+        let run = run(
+            &http,
+            &storage,
+            &request,
+            &cancel,
+            Some(&pacing),
+            &mut on_chunk,
+        );
+        tokio::pin!(run);
+        tokio::select! {
+            biased;
+            result = &mut run => panic!("transfer finished prematurely: {result:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+        storage.fail_writes.store(true, Ordering::SeqCst);
+        pacing.gate.add_permits(1);
+
+        assert!(matches!(run.await, Err(TransferError::Storage(_))));
+        assert_eq!(bytes.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            storage.contents(&request.destination),
+            Some(b"abcd".to_vec())
+        );
     }
 
     #[tokio::test]

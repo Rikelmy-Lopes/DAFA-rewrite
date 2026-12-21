@@ -7,7 +7,7 @@ use crate::dispatch::{
 };
 use crate::features::settings::commands::{
     SetLocale, SetLogLevel, SetMaxConcurrentDownloads, SetMaxDownloadSpeed, SetSegmentCount,
-    SetTheme, SetWebviewEnabled,
+    SetShowLibraryLogs, SetTheme, SetWebviewEnabled,
 };
 use crate::features::settings::events::{ConfigWarning, SettingsChanged};
 use crate::features::settings::model::{Config, ConfigError, SettingsSnapshot};
@@ -142,17 +142,21 @@ impl SettingsService {
             );
         }
         if changes.log_level {
-            self.sink.set_level(config.log_level).map_err(|detail| {
-                tracing::error!(
-                    level = config.log_level.as_str(),
-                    error = %detail,
-                    "log level could not be applied"
-                );
-                CommandError::handler("errors.logging.init", detail)
-            })?;
+            self.sink
+                .set_filter(config.log_level, config.show_library_logs)
+                .map_err(|detail| {
+                    tracing::error!(
+                        level = config.log_level.as_str(),
+                        show_library_logs = config.show_library_logs,
+                        error = %detail,
+                        "logging settings could not be applied"
+                    );
+                    CommandError::handler("errors.logging.init", detail)
+                })?;
             tracing::info!(
                 level = config.log_level.as_str(),
-                "log level changed at runtime"
+                show_library_logs = config.show_library_logs,
+                "logging settings changed at runtime"
             );
         }
         events.push(Arc::new(SettingsChanged {
@@ -225,6 +229,12 @@ fn apply_to_config(
             log_level: true,
             ..ConfigChanges::default()
         })
+    } else if let Some(command) = any.downcast_ref::<SetShowLibraryLogs>() {
+        config.show_library_logs = command.value;
+        Ok(ConfigChanges {
+            log_level: true,
+            ..ConfigChanges::default()
+        })
     } else {
         Err(CommandError::Unknown(command.id()))
     }
@@ -258,6 +268,7 @@ pub fn register_handlers(dispatcher: &Dispatcher, service: Arc<SettingsService>)
         SetSegmentCount::ID,
         SetWebviewEnabled::ID,
         SetLogLevel::ID,
+        SetShowLibraryLogs::ID,
     ] {
         dispatcher.register(id, Arc::clone(&handler));
     }
@@ -278,7 +289,7 @@ impl CommandHandler for SettingsHandlers {
 
 /// Returns every settings command identifier.
 #[must_use]
-pub fn command_ids() -> [CommandId; 7] {
+pub fn command_ids() -> [CommandId; 8] {
     [
         SetLocale::ID,
         SetTheme::ID,
@@ -287,6 +298,7 @@ pub fn command_ids() -> [CommandId; 7] {
         SetSegmentCount::ID,
         SetWebviewEnabled::ID,
         SetLogLevel::ID,
+        SetShowLibraryLogs::ID,
     ]
 }
 
@@ -332,12 +344,15 @@ mod tests {
 
     #[derive(Debug, Default)]
     struct RecordingSink {
-        levels: Mutex<Vec<LogLevel>>,
+        levels: Mutex<Vec<(LogLevel, bool)>>,
     }
 
     impl LogLevelSink for RecordingSink {
-        fn set_level(&self, level: LogLevel) -> Result<(), String> {
-            self.levels.lock().expect("lock").push(level);
+        fn set_filter(&self, level: LogLevel, show_library_logs: bool) -> Result<(), String> {
+            self.levels
+                .lock()
+                .expect("lock")
+                .push((level, show_library_logs));
             Ok(())
         }
     }
@@ -463,7 +478,38 @@ mod tests {
             .await
             .expect("apply succeeds");
 
-        assert_eq!(*sink.levels.lock().expect("lock"), vec![LogLevel::Debug]);
+        assert_eq!(
+            *sink.levels.lock().expect("lock"),
+            vec![(LogLevel::Debug, false)]
+        );
+    }
+
+    #[tokio::test]
+    async fn library_visibility_is_saved_and_applied_with_current_level() {
+        let (service, store, sink, _speed, _concurrency, _segments) = service();
+        service
+            .apply(&SetShowLibraryLogs { value: true })
+            .await
+            .expect("apply");
+        service
+            .apply(&SetLogLevel {
+                level: LogLevel::Debug,
+            })
+            .await
+            .expect("level");
+        assert!(
+            store
+                .config
+                .lock()
+                .expect("lock")
+                .as_ref()
+                .expect("saved")
+                .show_library_logs
+        );
+        assert_eq!(
+            *sink.levels.lock().expect("lock"),
+            vec![(LogLevel::Info, true), (LogLevel::Debug, true)]
+        );
     }
 
     #[tokio::test]

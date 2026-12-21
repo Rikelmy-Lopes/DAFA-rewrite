@@ -51,6 +51,9 @@ pub enum HttpError {
     /// The server answered with an unexpected status.
     #[error("unexpected status: {0}")]
     Status(u16),
+    /// The server returned a web page in place of the requested file.
+    #[error("server returned a web page instead of the requested file")]
+    UnexpectedHtml,
     /// The response body could not be read.
     #[error("body error: {0}")]
     Body(String),

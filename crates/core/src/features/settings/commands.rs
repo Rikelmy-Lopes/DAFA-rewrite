@@ -158,3 +158,38 @@ impl Command for SetLogLevel {
         self
     }
 }
+
+/// Changes the visibility of dependency logs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetShowLibraryLogs {
+    /// Whether dependency logs are included.
+    pub value: bool,
+}
+
+impl SetShowLibraryLogs {
+    /// Stable command identifier.
+    pub const ID: CommandId = CommandId::new("settings.set_show_library_logs");
+}
+
+impl Command for SetShowLibraryLogs {
+    fn id(&self) -> CommandId {
+        Self::ID
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn show_library_logs_command_has_a_stable_id() {
+        assert_eq!(
+            SetShowLibraryLogs { value: true }.id(),
+            CommandId::new("settings.set_show_library_logs")
+        );
+    }
+}

@@ -29,13 +29,17 @@ impl ViewModel {
 
     pub(super) fn poll_progress(&mut self) {
         let running = self.screen == Screen::Downloads
-            && self.downloads.iter().any(|download| {
+            && self.downloads.rows.iter().any(|download| {
                 matches!(
                     download.state,
                     DownloadState::Running | DownloadState::Pausing
                 )
             });
-        if self.progress_poll.should_refresh(running, Instant::now()) {
+        if self
+            .downloads
+            .progress_poll
+            .should_refresh(running, Instant::now())
+        {
             self.refresh_downloads();
         }
     }

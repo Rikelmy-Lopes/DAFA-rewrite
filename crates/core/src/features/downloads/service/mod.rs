@@ -232,7 +232,7 @@ impl DownloadsService {
         tracing::info!(
             restored = restored_count,
             warning = restored.warning.unwrap_or("none"),
-            "download queue restored"
+            "saved download queue loaded"
         );
         let counts = {
             let Ok(mut queue) = self.shared.queue.lock() else {
@@ -263,7 +263,13 @@ impl DownloadsService {
     /// limit only stops new downloads from starting until slots free up.
     pub fn set_max_concurrent(&self, max_concurrent: u32) {
         let limit = max_concurrent.max(1);
-        self.shared.max_concurrent.store(limit, Ordering::Relaxed);
+        {
+            let Ok(_queue) = self.shared.queue.lock() else {
+                tracing::warn!("maximum concurrent downloads could not change because the queue lock is poisoned");
+                return;
+            };
+            self.shared.max_concurrent.store(limit, Ordering::Relaxed);
+        }
         tracing::info!(limit, "maximum concurrent downloads changed at runtime");
         start_ready(&self.shared);
     }
@@ -342,10 +348,10 @@ impl DownloadsService {
             self.retry(retry.id)?;
             Ok(())
         } else if let Some(remove) = any.downcast_ref::<RemoveDownload>() {
-            self.remove(remove.id)?;
+            self.remove(remove.id).await?;
             Ok(())
         } else if let Some(remove) = any.downcast_ref::<RemoveDownloads>() {
-            self.remove_selected(remove)?;
+            self.remove_selected(remove).await?;
             Ok(())
         } else if let Some(limit) = any.downcast_ref::<SetDownloadBandwidthLimit>() {
             self.set_bandwidth_limit(limit.id, limit.limit)?;

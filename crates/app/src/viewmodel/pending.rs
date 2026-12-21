@@ -101,7 +101,7 @@ impl ViewModel {
             url,
             self.downloads_dir.clone(),
             token,
-            self.current_config.segment_count,
+            self.current_config().segment_count,
         ));
         self.request_preview(token);
     }

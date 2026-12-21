@@ -153,14 +153,17 @@ impl DownloadsService {
             filename = %download.filename,
             destination = %download.destination.display(),
             state = ?download.state,
-            "download enqueued"
+            "adding download to queue"
         );
         {
             let Ok(mut queue) = self.shared.queue.lock() else {
                 return Err(DownloadError::Storage("queue lock poisoned".to_owned()).into());
             };
             queue.add(download);
-            self.shared.save_queue(&queue).map_err(command_error)?;
+            if let Err(error) = self.shared.save_queue(&queue) {
+                queue.remove(id);
+                return Err(command_error(error));
+            }
         }
         self.shared.publish(Arc::new(DownloadQueued { id }));
         self.shared.publish_queue_changed();
@@ -171,49 +174,36 @@ impl DownloadsService {
     }
 
     pub(super) fn pause(&self, id: DownloadId) -> Result<(), DownloadError> {
-        {
-            let Ok(mut queue) = self.shared.queue.lock() else {
-                return Err(DownloadError::Storage("queue lock poisoned".to_owned()));
-            };
-            let now = self.shared.clock.now();
-            let Some(download) = queue.get_mut(id) else {
-                return Err(DownloadError::NotFound(id));
-            };
-            let previous = download.state;
-            let next = match previous {
-                DownloadState::Running => DownloadState::Pausing,
-                DownloadState::Queued => DownloadState::Paused,
-                _ => {
-                    return Err(DownloadError::InvalidTransition(TransitionError {
-                        from: previous,
-                        to: DownloadState::Paused,
-                    }));
+        self.transition(
+            id,
+            |previous| match previous {
+                DownloadState::Running => Ok(DownloadState::Pausing),
+                DownloadState::Queued => Ok(DownloadState::Paused),
+                _ => Err(DownloadError::InvalidTransition(TransitionError {
+                    from: previous,
+                    to: DownloadState::Paused,
+                })),
+            },
+            |shared, download, _previous| {
+                if download.state == DownloadState::Pausing {
+                    shared.request_cancel(id);
+                } else {
+                    shared.publish(Arc::new(DownloadPaused { id }));
                 }
-            };
-            download.transition_to(next, now)?;
-            if next == DownloadState::Pausing {
-                self.shared.request_cancel(id);
-            } else {
-                self.shared.publish(Arc::new(DownloadPaused { id }));
-            }
-            if let Err(error) = self.shared.save_queue(&queue) {
-                tracing::warn!(
-                    id = %id,
-                    state = ?next,
-                    error = %format_error_chain(&error),
-                    "download state could not be saved"
-                );
-            }
-        }
-        self.shared.publish_queue_changed();
+            },
+        )?;
         tracing::info!(id = %id, "download paused");
         Ok(())
     }
 
     pub(super) fn resume(&self, id: DownloadId) -> Result<(), DownloadError> {
-        self.transition(id, DownloadState::Queued, |shared, _download, _previous| {
-            shared.publish(Arc::new(DownloadResumed { id }));
-        })?;
+        self.transition(
+            id,
+            |_| Ok(DownloadState::Queued),
+            |shared, _download, _previous| {
+                shared.publish(Arc::new(DownloadResumed { id }));
+            },
+        )?;
         tracing::info!(id = %id, "download resumed");
         start_ready(&self.shared);
         Ok(())
@@ -222,7 +212,7 @@ impl DownloadsService {
     pub(super) fn cancel(&self, id: DownloadId, publish: bool) -> Result<(), DownloadError> {
         self.transition(
             id,
-            DownloadState::Cancelled,
+            |_| Ok(DownloadState::Cancelled),
             |shared, _download, _previous| {
                 shared.request_cancel(id);
                 if publish {
@@ -235,48 +225,57 @@ impl DownloadsService {
     }
 
     pub(super) fn retry(&self, id: DownloadId) -> Result<(), DownloadError> {
-        self.transition(id, DownloadState::Queued, |shared, download, _previous| {
-            let checkpoint = checkpoint_bytes(shared, download);
-            let total = download.progress.total();
-            let elapsed = download.progress.elapsed();
-            let speed = download.progress.speed();
-            if let Err(error) = download.progress.reset(checkpoint, total, elapsed, speed) {
-                tracing::warn!(
-                    id = %id,
-                    error = %format_error_chain(&error),
-                    "retry progress could not be reset"
-                );
-            }
-            download.last_error = None;
-            shared.forget_cancel(id);
-            shared.publish(Arc::new(DownloadQueued { id }));
-        })?;
+        self.transition(
+            id,
+            |_| Ok(DownloadState::Queued),
+            |shared, download, _previous| {
+                let checkpoint = checkpoint_bytes(shared, download);
+                let total = download.progress.total();
+                let elapsed = download.progress.elapsed();
+                let speed = download.progress.speed();
+                if let Err(error) = download.progress.reset(checkpoint, total, elapsed, speed) {
+                    tracing::warn!(
+                        id = %id,
+                        error = %format_error_chain(&error),
+                        "retry progress could not be reset"
+                    );
+                }
+                download.last_error = None;
+                shared.forget_cancel(id);
+                shared.publish(Arc::new(DownloadQueued { id }));
+            },
+        )?;
         tracing::info!(id = %id, "download queued for retry from its saved offset");
         start_ready(&self.shared);
         Ok(())
     }
 
-    pub(super) fn remove(&self, id: DownloadId) -> Result<(), DownloadError> {
-        self.remove_with_policy(id, RemovalPolicy::Row)
+    pub(super) async fn remove(&self, id: DownloadId) -> Result<(), DownloadError> {
+        self.remove_with_policy(id, RemovalPolicy::Row).await
     }
 
-    pub(super) fn remove_selected(&self, command: &RemoveDownloads) -> Result<(), DownloadError> {
+    pub(super) async fn remove_selected(
+        &self,
+        command: &RemoveDownloads,
+    ) -> Result<(), DownloadError> {
         let policy = match command.files {
             RemoveFiles::KeepDestination => RemovalPolicy::KeepDestination,
             RemoveFiles::DeleteDestination => RemovalPolicy::DeleteDestination,
         };
         for id in &command.ids {
-            self.remove_with_policy(*id, policy)?;
+            self.remove_with_policy(*id, policy).await?;
         }
         Ok(())
     }
 
-    fn remove_with_policy(
+    async fn remove_with_policy(
         &self,
         id: DownloadId,
         policy: RemovalPolicy,
     ) -> Result<(), DownloadError> {
-        let removed = {
+        // Keep enqueue from reusing the destination until its files are cleaned up.
+        let _enqueue = self.shared.enqueue_gate.lock().await;
+        let (download, active) = {
             let Ok(mut queue) = self.shared.queue.lock() else {
                 return Err(DownloadError::Storage("queue lock poisoned".to_owned()));
             };
@@ -289,16 +288,35 @@ impl DownloadsService {
                     to: DownloadState::Cancelled,
                 }));
             }
-            self.shared.request_cancel(id);
-            let removed = queue.remove(id);
-            if removed.is_some() {
-                self.shared.save_queue(&queue)?;
+            // Preparation registers the worker under this same queue lock.
+            let Ok(mut cancels) = self.shared.cancels.lock() else {
+                return Err(DownloadError::Storage("cancel lock poisoned".to_owned()));
+            };
+            let download = queue.remove(id).ok_or(DownloadError::NotFound(id))?;
+            if let Err(error) = self.shared.save_queue(&queue) {
+                queue.add(download);
+                return Err(error);
             }
-            removed
+            (download, cancels.remove(&id))
         };
-        let Some(download) = removed else {
-            return Err(DownloadError::NotFound(id));
-        };
+        if let Some(active) = active {
+            active.cancel.store(true, Ordering::Relaxed);
+            if let Err(error) = active.finished.await {
+                tracing::warn!(id = %id, %error, "download task ended without reporting completion");
+            }
+        }
+        self.delete_removed_files(&download, policy);
+        self.shared.forget_activity(id);
+        self.shared.bandwidth.unregister(id);
+        tracing::info!(id = %id, "download removed");
+        self.shared.publish(Arc::new(DownloadRemoved { id }));
+        self.shared.publish_queue_changed();
+        start_ready(&self.shared);
+        Ok(())
+    }
+
+    fn delete_removed_files(&self, download: &Download, policy: RemovalPolicy) {
+        let id = download.id;
         let delete_destination = match policy {
             RemovalPolicy::Row => download.state == DownloadState::Completed,
             RemovalPolicy::KeepDestination => false,
@@ -329,14 +347,6 @@ impl DownloadsService {
                 "segment state could not be deleted"
             );
         }
-        self.shared.forget_cancel(id);
-        self.shared.forget_activity(id);
-        self.shared.bandwidth.unregister(id);
-        tracing::info!(id = %id, "download removed");
-        self.shared.publish(Arc::new(DownloadRemoved { id }));
-        self.shared.publish_queue_changed();
-        start_ready(&self.shared);
-        Ok(())
     }
 
     pub(super) fn delete_file(&self, id: DownloadId, path: &Path, message: &'static str) {
@@ -379,10 +389,10 @@ impl DownloadsService {
     pub(super) fn transition(
         &self,
         id: DownloadId,
-        next: DownloadState,
+        next_state: impl FnOnce(DownloadState) -> Result<DownloadState, DownloadError>,
         after: impl FnOnce(&Shared, &mut Download, DownloadState),
     ) -> Result<(), DownloadError> {
-        let updated = {
+        {
             let Ok(mut queue) = self.shared.queue.lock() else {
                 return Err(DownloadError::Storage("queue lock poisoned".to_owned()));
             };
@@ -391,6 +401,7 @@ impl DownloadsService {
                 return Err(DownloadError::NotFound(id));
             };
             let previous = download.state;
+            let next = next_state(previous)?;
             download.transition_to(next, now)?;
             after(&self.shared, download, previous);
             if let Err(error) = self.shared.save_queue(&queue) {
@@ -401,11 +412,8 @@ impl DownloadsService {
                     "download state could not be saved"
                 );
             }
-            true
-        };
-        if updated {
-            self.shared.publish_queue_changed();
         }
+        self.shared.publish_queue_changed();
         Ok(())
     }
 }
@@ -437,6 +445,9 @@ mod tests {
         CancelDownload, PauseDownload, RemoveDownload, ResumeDownload, RetryDownload,
         SetDownloadBandwidthLimit,
     };
+    use crate::features::downloads::model::segment::{split, MIN_SEGMENT_SIZE};
+    use crate::features::downloads::ports::SegmentPersistence;
+    use crate::features::downloads::segment_store::SegmentLoad;
     use crate::features::downloads::service::test_support::*;
     use crate::ports::fs::StoragePort;
 
@@ -567,6 +578,42 @@ mod tests {
         assert!(fixture.storage.contents(&part_destination()).is_none());
         let names = drain(&mut events);
         assert!(!names.contains(&"DownloadStarted".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn added_download_restores_without_flushing_or_starting() {
+        let fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 1);
+        let mut command = enqueue("https://example.test/file.bin");
+        command.mode = EnqueueMode::Hold;
+        fixture.service.apply(&command).await.expect("enqueue");
+        let id = fixture.service.downloads()[0].id;
+        let mut events = fixture.events.subscribe();
+
+        let report = fixture.service.restore().expect("restore");
+        fixture.service.wait_for_idle().await;
+
+        assert_eq!(report.restored, 1);
+        let restored = fixture.service.download(id).expect("restored download");
+        assert_eq!(restored.state, DownloadState::Added);
+        assert!(!drain(&mut events).contains(&"DownloadStarted".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn failed_enqueue_save_leaves_no_download_to_conflict_with_retry() {
+        let fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 1);
+        let mut command = enqueue("https://example.test/file.bin");
+        command.mode = EnqueueMode::Hold;
+        fixture.state.fail_save.store(true, Ordering::SeqCst);
+
+        let failure = fixture.service.apply(&command).await;
+
+        assert!(matches!(failure, Err(CommandError::Handler { .. })));
+        assert!(fixture.service.downloads().is_empty());
+
+        fixture.state.fail_save.store(false, Ordering::SeqCst);
+        fixture.service.apply(&command).await.expect("retry");
+
+        assert_eq!(fixture.service.downloads()[0].filename, "file.bin");
     }
 
     #[tokio::test]
@@ -966,6 +1013,58 @@ mod tests {
         assert!(fixture.storage.contents(&part_destination()).is_none());
         assert!(fixture.segments.deletes.load(Ordering::SeqCst) >= 1);
         assert!(drain(&mut events).contains(&"DownloadRemoved".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn removing_a_running_segmented_download_leaves_no_checkpoint() {
+        let (signal, mut first_chunk) = mpsc::unbounded_channel();
+        let fixture = fixture_with_segment_count(
+            MemoryHttp::new(vec![vec![1; 2 * MIN_SEGMENT_SIZE as usize]])
+                .ranges(true)
+                .gated(signal, Arc::new(Semaphore::new(0))),
+            1,
+            2,
+        );
+        fixture
+            .service
+            .apply(&enqueue("https://example.test/file.bin"))
+            .await
+            .expect("enqueue");
+        first_chunk.recv().await.expect("first segment chunk");
+        let download = &fixture.service.downloads()[0];
+        assert_eq!(download.state, DownloadState::Running);
+        let id = download.id;
+        fixture
+            .segments
+            .save(id, &split(download.total, 2))
+            .expect("seed existing checkpoint");
+
+        let remove = RemoveDownloads {
+            ids: vec![id],
+            files: RemoveFiles::KeepDestination,
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            fixture.service.apply(&remove),
+        )
+        .await
+        .expect("removal must stop the blocked transfer")
+        .expect("remove selected");
+
+        assert_eq!(
+            fixture.segments.load(id).expect("load checkpoint"),
+            SegmentLoad::Missing
+        );
+        assert!(fixture.storage.contents(&part_destination()).is_none());
+        assert!(fixture.service.download(id).is_none());
+        fixture.service.wait_for_idle().await;
+        assert_eq!(
+            fixture
+                .segments
+                .load(id)
+                .expect("load checkpoint after idle"),
+            SegmentLoad::Missing
+        );
     }
 
     #[tokio::test]

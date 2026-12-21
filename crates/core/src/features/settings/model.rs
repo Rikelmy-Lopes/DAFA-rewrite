@@ -98,6 +98,9 @@ pub struct Config {
     pub webview_enabled: bool,
     /// Minimum log level.
     pub log_level: LogLevel,
+    /// Whether dependency logs are included.
+    #[serde(default = "default_show_library_logs")]
+    pub show_library_logs: bool,
 }
 
 impl Default for Config {
@@ -111,6 +114,7 @@ impl Default for Config {
             segment_count: default_segment_count(),
             webview_enabled: default_webview_enabled(),
             log_level: LogLevel::default(),
+            show_library_logs: default_show_library_logs(),
         }
     }
 }
@@ -149,6 +153,7 @@ impl Config {
             segment_count: self.segment_count,
             webview_enabled: self.webview_enabled,
             log_level: self.log_level,
+            show_library_logs: self.show_library_logs,
         }
     }
 }
@@ -170,6 +175,8 @@ pub struct SettingsSnapshot {
     pub webview_enabled: bool,
     /// Minimum log level.
     pub log_level: LogLevel,
+    /// Whether dependency logs are included.
+    pub show_library_logs: bool,
 }
 
 fn invalid(field: &str, message_key: &str) -> ConfigError {
@@ -209,6 +216,12 @@ pub const fn default_webview_enabled() -> bool {
     true
 }
 
+/// Default visibility of dependency logs.
+#[must_use]
+pub const fn default_show_library_logs() -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,6 +237,7 @@ mod tests {
             segment_count: 8,
             webview_enabled: false,
             log_level: LogLevel::Trace,
+            show_library_logs: true,
         };
 
         let encoded = serde_json::to_string(&config).expect("serializes");

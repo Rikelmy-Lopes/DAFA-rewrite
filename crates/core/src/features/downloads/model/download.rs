@@ -40,7 +40,7 @@ pub struct Download {
 }
 
 impl Download {
-    /// Creates a new download in the transient [`DownloadState::Added`] state.
+    /// Creates a new download in the [`DownloadState::Added`] state.
     #[must_use]
     pub fn new(
         id: DownloadId,

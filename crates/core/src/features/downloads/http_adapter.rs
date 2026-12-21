@@ -1,12 +1,17 @@
 //! `reqwest` implementation of the HTTP port.
 
+use std::path::Path;
 use std::time::Duration;
 
 use bytes::Bytes;
-use reqwest::header::{ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, RANGE};
+use reqwest::header::{
+    HeaderMap, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
+    RANGE,
+};
 use reqwest::StatusCode;
 use url::Url;
 
+use crate::features::downloads::model::filename::filename_from_url;
 use crate::logging::{format_error_chain, redact_url};
 use crate::ports::net::{
     ByteRange, HeadResponse, HttpError, HttpFuture, HttpPort, HttpResponse, ResponseBody,
@@ -102,23 +107,66 @@ impl HttpPort for ReqwestHttp {
                     format_error_chain(&error)
                 ))
             })?;
-            let status = response.status().as_u16();
-            let total_size = response
-                .headers()
+            let status = response.status();
+            let headers = response.headers();
+            validate_download_response(status, headers, url)?;
+            let total_size = headers
                 .get(CONTENT_RANGE)
                 .and_then(|value| value.to_str().ok())
                 .and_then(parse_content_range_total)
-                .or_else(|| header_u64(response.headers(), CONTENT_LENGTH));
+                .or_else(|| header_u64(headers, CONTENT_LENGTH));
             let body: Box<dyn ResponseBody> = Box::new(TimedBody {
                 inner: ReqwestBody { response },
             });
             Ok(HttpResponse {
-                status,
+                status: status.as_u16(),
                 total_size,
                 body,
             })
         })
     }
+}
+
+fn validate_download_response(
+    status: StatusCode,
+    headers: &HeaderMap,
+    source: &Url,
+) -> Result<(), HttpError> {
+    if !status.is_success() {
+        return Ok(());
+    }
+    let content_type = header_kind(headers, CONTENT_TYPE);
+    if !["text/html", "application/xhtml+xml"]
+        .iter()
+        .any(|kind| content_type.eq_ignore_ascii_case(kind))
+    {
+        return Ok(());
+    }
+    // Use the original URL: a redirect can turn a file URL into a landing page.
+    let explicit_html = filename_from_url(source).is_some_and(|filename| {
+        Path::new(&filename)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                ["html", "htm", "xhtml", "xht"]
+                    .iter()
+                    .any(|kind| extension.eq_ignore_ascii_case(kind))
+            })
+    });
+    if explicit_html || header_kind(headers, CONTENT_DISPOSITION).eq_ignore_ascii_case("attachment")
+    {
+        return Ok(());
+    }
+    Err(HttpError::UnexpectedHtml)
+}
+
+fn header_kind(headers: &HeaderMap, name: reqwest::header::HeaderName) -> &str {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .unwrap_or_default()
+        .trim()
 }
 
 /// Wraps a response body so a stalled read fails instead of hanging forever.
@@ -204,6 +252,56 @@ mod tests {
         assert!(is_transfer_status(206));
         assert!(!is_transfer_status(416));
         assert!(!is_transfer_status(404));
+    }
+
+    #[test]
+    fn successful_html_page_is_rejected_for_a_file_url() {
+        let source = Url::parse("https://example.test/download/file.apk").expect("url");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CONTENT_TYPE,
+            "Text/HTML; charset=iso-8859-1".parse().expect("header"),
+        );
+
+        assert_eq!(
+            validate_download_response(StatusCode::OK, &headers, &source),
+            Err(HttpError::UnexpectedHtml)
+        );
+    }
+
+    #[test]
+    fn html_attachments_and_explicit_html_urls_are_allowed() {
+        let download = Url::parse("https://example.test/download").expect("url");
+        let document = Url::parse("https://example.test/index.HTML").expect("url");
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, "text/html".parse().expect("header"));
+        assert_eq!(
+            validate_download_response(StatusCode::OK, &headers, &document),
+            Ok(())
+        );
+
+        headers.insert(
+            CONTENT_DISPOSITION,
+            "attachment; filename=\"index.html\""
+                .parse()
+                .expect("header"),
+        );
+        assert_eq!(
+            validate_download_response(StatusCode::OK, &headers, &download),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn html_error_page_preserves_the_http_status() {
+        let source = Url::parse("https://example.test/file.apk").expect("url");
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, "text/html".parse().expect("header"));
+
+        assert_eq!(
+            validate_download_response(StatusCode::TOO_MANY_REQUESTS, &headers, &source),
+            Ok(())
+        );
     }
 
     struct StalledBody;

@@ -51,10 +51,10 @@ pub trait ConfigStore: Send + Sync {
     fn save(&self, config: &Config) -> Result<(), ConfigError>;
 }
 
-/// Applies a log level to a running logger.
+/// Applies logging settings to a running logger.
 pub trait LogLevelSink: Send + Sync {
-    /// Changes the minimum level of the running subscriber.
-    fn set_level(&self, level: LogLevel) -> Result<(), String>;
+    /// Changes the level and dependency visibility of the running subscriber.
+    fn set_filter(&self, level: LogLevel, show_library_logs: bool) -> Result<(), String>;
 }
 
 /// Applies the global download speed limit to running transfers.

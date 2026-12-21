@@ -8,10 +8,10 @@ use thiserror::Error;
 use tracing_appender::non_blocking::{NonBlocking, WorkerGuard};
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::fmt::MakeWriter;
-use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::layer::{Context, SubscriberExt};
 use tracing_subscriber::reload;
 use tracing_subscriber::util::SubscriberInitExt;
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::Layer;
 
 use crate::features::settings::model::LogLevel;
 use crate::features::settings::ports::LogLevelSink;
@@ -19,32 +19,6 @@ use crate::ports::fs::FileSystem;
 
 /// Maximum number of daily log files kept by default.
 pub const DEFAULT_LOG_RETENTION: usize = 14;
-
-/// Third-party modules whose verbose output is not actionable for the application.
-///
-/// These crates render the interface, the GPU pipeline and the embedded browser.
-/// Their `debug` and `trace` records describe internal engine steps, not DAFA
-/// behaviour, so they are held at warning level or stricter.
-pub const QUIET_DEPENDENCY_MODULES: &[&str] = &[
-    "naga",
-    "wgpu",
-    "wgpu_core",
-    "wgpu_hal",
-    "eframe",
-    "egui",
-    "egui_winit",
-    "egui_wgpu",
-    "egui_glow",
-    "egui_system_font_provider",
-    "winit",
-    "wry",
-    "tao",
-    "polling",
-    "accesskit",
-];
-
-/// Highest verbosity allowed for a third-party module.
-const DEPENDENCY_MAX_LEVEL: LogLevel = LogLevel::Warn;
 
 /// Failure while starting or pruning logging.
 #[derive(Debug, Error)]
@@ -82,47 +56,28 @@ pub const fn destination_for_build(debug_build: bool) -> LogDestination {
     }
 }
 
-/// Returns the level applied to [`QUIET_DEPENDENCY_MODULES`].
-///
-/// A third-party module is never more verbose than its cap, and a stricter
-/// configured level stays strict. Application modules keep the configured
-/// level.
-#[must_use]
-pub const fn dependency_level(level: LogLevel) -> LogLevel {
-    match level {
-        LogLevel::Error => LogLevel::Error,
-        LogLevel::Warn | LogLevel::Info | LogLevel::Debug | LogLevel::Trace => DEPENDENCY_MAX_LEVEL,
-    }
+#[derive(Debug, Clone, Copy)]
+struct LogFilter {
+    level: LogLevel,
+    show_library_logs: bool,
 }
 
-/// Builds the filter directives for a configured level.
-///
-/// The first directive sets the level for every module; the remaining
-/// directives lower only the noisy dependency modules, so their warnings and
-/// errors still reach the log.
-#[must_use]
-pub fn filter_directives(level: LogLevel) -> String {
-    let dependency = dependency_level(level).as_str();
-    let mut directives = String::from(level.as_str());
-    for module in QUIET_DEPENDENCY_MODULES {
-        directives.push(',');
-        directives.push_str(module);
-        directives.push('=');
-        directives.push_str(dependency);
+impl<S: tracing::Subscriber> Layer<S> for LogFilter {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>, _context: Context<'_, S>) -> bool {
+        let root = metadata.target().split("::").next().unwrap_or_default();
+        *metadata.level() <= filter_for(self.level)
+            && (self.show_library_logs || matches!(root, "dafa" | "dafa_core"))
     }
-    directives
-}
 
-/// Builds the filter shared by terminal and file logging.
-fn build_filter(level: LogLevel) -> Result<EnvFilter, LoggingError> {
-    EnvFilter::try_new(filter_directives(level))
-        .map_err(|error| LoggingError::Filter(error.to_string()))
+    fn max_level_hint(&self) -> Option<LevelFilter> {
+        Some(filter_for(self.level))
+    }
 }
 
 /// Running logger handle. Keep it alive for the whole process.
 pub struct LoggingController {
-    level: RwLock<LogLevel>,
-    reload: Option<reload::Handle<EnvFilter, tracing_subscriber::Registry>>,
+    filter: RwLock<LogFilter>,
+    reload: Option<reload::Handle<LogFilter, tracing_subscriber::Registry>>,
     _guard: Option<WorkerGuard>,
 }
 
@@ -130,25 +85,26 @@ impl std::fmt::Debug for LoggingController {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("LoggingController")
-            .field("level", &self.level)
+            .field("filter", &self.filter)
             .finish_non_exhaustive()
     }
 }
 
 impl LogLevelSink for LoggingController {
-    fn set_level(&self, level: LogLevel) -> Result<(), String> {
+    fn set_filter(&self, level: LogLevel, show_library_logs: bool) -> Result<(), String> {
+        let mut current = self.filter.write().map_err(|error| error.to_string())?;
+        let filter = LogFilter {
+            level,
+            show_library_logs,
+        };
         if let Some(handle) = &self.reload {
-            let filter = build_filter(level).map_err(|error| error.to_string())?;
             handle
                 .modify(|current| {
                     *current = filter;
                 })
                 .map_err(|error| error.to_string())?;
         }
-        match self.level.write() {
-            Ok(mut current) => *current = level,
-            Err(_) => tracing::warn!("log level lock is poisoned"),
-        }
+        *current = filter;
         Ok(())
     }
 }
@@ -163,12 +119,20 @@ impl LogLevelSink for LoggingController {
 /// # Errors
 ///
 /// Returns [`LoggingError`] when the global subscriber cannot be installed.
-pub fn start(logs_dir: &Path, level: LogLevel) -> Result<LoggingController, LoggingError> {
+pub fn start(
+    logs_dir: &Path,
+    level: LogLevel,
+    show_library_logs: bool,
+) -> Result<LoggingController, LoggingError> {
+    let filter = LogFilter {
+        level,
+        show_library_logs,
+    };
     match destination_for_build(cfg!(debug_assertions)) {
-        LogDestination::Terminal => install(io::stderr, true, level, None),
+        LogDestination::Terminal => install(io::stderr, true, filter, None),
         LogDestination::File => match file_writer(logs_dir) {
-            Some((writer, guard)) => install(writer, false, level, Some(guard)),
-            None => install(io::stderr, true, level, None),
+            Some((writer, guard)) => install(writer, false, filter, Some(guard)),
+            None => install(io::stderr, true, filter, None),
         },
     }
 }
@@ -188,14 +152,14 @@ fn file_writer(logs_dir: &Path) -> Option<(NonBlocking, WorkerGuard)> {
 fn install<W>(
     writer: W,
     ansi: bool,
-    level: LogLevel,
+    filter: LogFilter,
     guard: Option<WorkerGuard>,
 ) -> Result<LoggingController, LoggingError>
 where
     W: for<'writer> MakeWriter<'writer> + Send + Sync + 'static,
 {
-    let (filter, handle) = reload::Layer::new(build_filter(level)?);
-    let subscriber = tracing_subscriber::registry().with(filter).with(
+    let (layer, handle) = reload::Layer::new(filter);
+    let subscriber = tracing_subscriber::registry().with(layer).with(
         tracing_subscriber::fmt::layer()
             .with_ansi(ansi)
             .with_target(true)
@@ -208,7 +172,7 @@ where
         .try_init()
         .map_err(|error| LoggingError::AlreadyInitialized(error.to_string()))?;
     Ok(LoggingController {
-        level: RwLock::new(level),
+        filter: RwLock::new(filter),
         reload: Some(handle),
         _guard: guard,
     })
@@ -218,7 +182,10 @@ where
 #[must_use]
 pub fn detached(level: LogLevel) -> LoggingController {
     LoggingController {
-        level: RwLock::new(level),
+        filter: RwLock::new(LogFilter {
+            level,
+            show_library_logs: false,
+        }),
         reload: None,
         _guard: None,
     }
@@ -389,10 +356,12 @@ mod tests {
         let controller = detached(LogLevel::Info);
 
         controller
-            .set_level(LogLevel::Trace)
+            .set_filter(LogLevel::Trace, true)
             .expect("level changes");
 
-        assert_eq!(*controller.level.read().expect("lock"), LogLevel::Trace);
+        let filter = controller.filter.read().expect("lock");
+        assert_eq!(filter.level, LogLevel::Trace);
+        assert!(filter.show_library_logs);
     }
 
     #[test]
@@ -406,48 +375,23 @@ mod tests {
     }
 
     #[test]
-    fn verbose_dependency_modules_are_capped_at_warning_level() {
-        assert_eq!(dependency_level(LogLevel::Trace), LogLevel::Warn);
-        assert_eq!(dependency_level(LogLevel::Debug), LogLevel::Warn);
-        assert_eq!(dependency_level(LogLevel::Info), LogLevel::Warn);
+    fn enabled_dependencies_respect_the_configured_level() {
+        let output = captured_output(LogLevel::Info, true, || {
+            tracing::debug!(target: "naga", "hidden debug");
+            tracing::info!(target: "naga", "visible info");
+        });
+        assert!(!output.contains("hidden debug"));
+        assert!(output.contains("visible info"));
     }
 
     #[test]
-    fn a_stricter_configured_level_stays_strict_for_dependencies() {
-        assert_eq!(dependency_level(LogLevel::Error), LogLevel::Error);
-        assert_eq!(dependency_level(LogLevel::Warn), LogLevel::Warn);
-    }
-
-    #[test]
-    fn application_modules_keep_the_configured_level() {
-        let directives = filter_directives(LogLevel::Trace);
-
-        assert!(directives.starts_with("trace,"), "directives: {directives}");
-        assert!(!directives.contains("dafa"), "directives: {directives}");
-    }
-
-    #[test]
-    fn naga_and_render_modules_are_filtered_by_prefix() {
-        let directives = filter_directives(LogLevel::Debug);
-
-        assert!(directives.contains("naga=warn"), "directives: {directives}");
-        assert!(
-            directives.contains("wgpu_core=warn"),
-            "directives: {directives}"
-        );
-    }
-
-    #[test]
-    fn every_level_builds_a_valid_filter() {
-        for level in [
-            LogLevel::Error,
-            LogLevel::Warn,
-            LogLevel::Info,
-            LogLevel::Debug,
-            LogLevel::Trace,
-        ] {
-            build_filter(level).expect("directives are valid");
-        }
+    fn application_targets_respect_the_configured_level() {
+        let output = captured_output(LogLevel::Warn, false, || {
+            tracing::info!(target: "dafa", "hidden info");
+            tracing::warn!(target: "dafa_core", "visible warning");
+        });
+        assert!(!output.contains("hidden info"));
+        assert!(output.contains("visible warning"));
     }
 
     #[derive(Clone, Default)]
@@ -464,14 +408,17 @@ mod tests {
         }
     }
 
-    fn captured_output(level: LogLevel, emit: impl FnOnce()) -> String {
+    fn captured_output(level: LogLevel, show_library_logs: bool, emit: impl FnOnce()) -> String {
         let sink = Arc::new(Mutex::new(Vec::new()));
         let writer = {
             let sink = Arc::clone(&sink);
             move || CaptureWriter(Arc::clone(&sink))
         };
         let subscriber = tracing_subscriber::registry()
-            .with(build_filter(level).expect("filter"))
+            .with(LogFilter {
+                level,
+                show_library_logs,
+            })
             .with(
                 tracing_subscriber::fmt::layer()
                     .with_ansi(false)
@@ -485,7 +432,7 @@ mod tests {
 
     #[test]
     fn dependency_debug_records_are_suppressed_and_app_records_are_kept() {
-        let output = captured_output(LogLevel::Trace, || {
+        let output = captured_output(LogLevel::Trace, false, || {
             tracing::debug!(target: "naga::front::wgsl::lower", "naga internal detail");
             tracing::debug!(target: "naga::proc::overloads", "naga overloads detail");
             tracing::debug!(target: "naga::valid::expression", "naga validation detail");
@@ -496,6 +443,9 @@ mod tests {
                 "font enumeration detail"
             );
             tracing::debug!(target: "dafa_core::features::downloads", "app detail");
+            tracing::debug!(target: "dafa::ui", "ui detail");
+            tracing::error!(target: "dafa_extra::dependency", "lookalike error");
+            tracing::error!(target: "unknown_dependency", "unknown error");
         });
 
         assert!(!output.contains("naga internal detail"), "output: {output}");
@@ -517,17 +467,75 @@ mod tests {
             "output: {output}"
         );
         assert!(output.contains("app detail"), "output: {output}");
+        assert!(output.contains("ui detail"), "output: {output}");
+        assert!(!output.contains("lookalike error"), "output: {output}");
+        assert!(!output.contains("unknown error"), "output: {output}");
     }
 
     #[test]
-    fn dependency_warnings_survive_the_filter() {
-        let output = captured_output(LogLevel::Trace, || {
-            tracing::warn!(target: "wgpu_hal::vulkan::instance", "a real driver problem");
-            tracing::error!(target: "naga::front", "a real shader problem");
-        });
+    fn dependency_warnings_require_the_library_setting() {
+        for show_library_logs in [false, true] {
+            let output = captured_output(LogLevel::Trace, show_library_logs, || {
+                tracing::warn!(target: "wgpu_hal::vulkan::instance", "a real driver problem");
+                tracing::error!(target: "naga::front", "a real shader problem");
+            });
 
-        assert!(output.contains("a real driver problem"), "output: {output}");
-        assert!(output.contains("a real shader problem"), "output: {output}");
+            assert_eq!(
+                output.contains("a real driver problem"),
+                show_library_logs,
+                "output: {output}"
+            );
+            assert_eq!(
+                output.contains("a real shader problem"),
+                show_library_logs,
+                "output: {output}"
+            );
+        }
+    }
+
+    #[test]
+    fn reload_changes_dependency_visibility_and_level_without_reinitializing() {
+        fn emit(marker: &str) {
+            tracing::info!(target: "unknown_dependency", marker, "library event");
+        }
+
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let writer = {
+            let sink = Arc::clone(&sink);
+            move || CaptureWriter(Arc::clone(&sink))
+        };
+        let filter = LogFilter {
+            level: LogLevel::Info,
+            show_library_logs: false,
+        };
+        let (layer, handle) = reload::Layer::new(filter);
+        let subscriber = tracing_subscriber::registry().with(layer).with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .without_time()
+                .with_writer(writer),
+        );
+        let controller = LoggingController {
+            filter: RwLock::new(filter),
+            reload: Some(handle),
+            _guard: None,
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            emit("before");
+            controller.set_filter(LogLevel::Info, true).expect("enable");
+            emit("enabled");
+            controller.set_filter(LogLevel::Error, true).expect("level");
+            emit("too_verbose");
+            controller
+                .set_filter(LogLevel::Info, false)
+                .expect("disable");
+            emit("after");
+        });
+        let output = String::from_utf8(sink.lock().expect("lock").clone()).expect("utf8");
+        assert!(output.contains("enabled"), "{output}");
+        assert!(!output.contains("before"), "{output}");
+        assert!(!output.contains("too_verbose"), "{output}");
+        assert!(!output.contains("after"), "{output}");
     }
 
     #[test]

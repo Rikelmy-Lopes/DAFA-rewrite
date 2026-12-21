@@ -4,7 +4,7 @@ use dafa_core::features::downloads::commands::RemoveFiles;
 use dafa_core::features::downloads::model::state::DownloadState;
 use dafa_core::features::downloads::service::DownloadView;
 use dafa_core::ids::DownloadId;
-use eframe::egui::{self, Id, LayerId, Order, PopupAnchor, RichText};
+use eframe::egui::{self, Id, RichText};
 
 use crate::format::{format_elapsed, format_speed, fraction, progress_label};
 use crate::theme::{Columns, Theme};
@@ -86,17 +86,22 @@ fn show_row(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme, downlo
     );
     let openable = download.state == DownloadState::Completed;
 
-    let mut trigger_rect = egui::Rect::NOTHING;
     let mut row_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+    let hovered = response.contains_pointer();
+    let hover_fill = if hovered {
+        theme.palette.surface + egui::Color32::from_gray(15)
+    } else {
+        theme.palette.surface
+    };
     egui::Frame::new()
-        .fill(theme.palette.surface)
+        .fill(hover_fill)
         .stroke(egui::Stroke::new(theme.shape.border, theme.palette.border))
         .corner_radius(egui::CornerRadius::same(theme.shape.corner))
         .inner_margin(theme.spacing.md)
         .show(&mut row_ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = theme.spacing.xs;
-            trigger_rect = show_row_columns(ui, view_model, theme, download);
+            show_row_columns(ui, view_model, theme, download);
             if let Some(error) = &download.last_error {
                 ui.add(
                     egui::Label::new(
@@ -115,13 +120,23 @@ fn show_row(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme, downlo
     if openable && response.double_clicked() {
         view_model.request_action(DownloadAction::OpenFile(download.id));
     }
+    if response.secondary_clicked() {
+        remember_menu_position(ui.ctx());
+        view_model.open_download_menu(download.id);
+    }
 
-    let menu_open_id = view_model.download_menu_open();
-    if menu_open_id == Some(download.id) {
-        show_menu_popup(ui.ctx(), view_model, theme, download, trigger_rect);
+    if view_model.download_menu_open() == Some(download.id) {
+        show_menu_popup(ui.ctx(), view_model, theme, download, rect);
     }
 
     ui.add_space(theme.spacing.sm);
+}
+
+fn remember_menu_position(ctx: &egui::Context) {
+    let pointer_pos = ctx.pointer_latest_pos();
+    ctx.data_mut(|data| {
+        data.insert_temp(Id::unique("download_menu_position"), pointer_pos);
+    });
 }
 
 fn row_height(ui: &egui::Ui, theme: &Theme, has_error: bool) -> f32 {
@@ -139,26 +154,17 @@ fn show_row_columns(
     view_model: &mut ViewModel,
     theme: &Theme,
     download: &DownloadView,
-) -> egui::Rect {
-    // The row draws right to left: the menu trigger sits at the right edge, then
-    // actions, state and elapsed, while the progress bar fills the rest down to
-    // the name.
+) {
     let id = download.id;
-    let mut trigger_rect = egui::Rect::NOTHING;
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         let available = ui.available_width();
-        let trigger = ui.button("\u{22EE}");
-        if trigger.clicked() {
-            view_model.open_download_menu(id);
-        }
-        trigger_rect = trigger.rect;
         show_state(ui, view_model, theme, download);
         show_segments(ui, view_model, theme, download);
         show_elapsed(ui, view_model, theme, download);
         show_speed(ui, theme, download);
         let columns = &theme.metrics.columns;
         let gap = ui.spacing().item_spacing.x;
-        let checkbox_width = ui.spacing().interact_size.y + gap;
+        let checkbox_width = ui.spacing().interact_size.y + icon_button_size(theme) + gap * 2.0;
         let name_width = name_width(available, columns);
         let progress_width = (ui.available_width() - name_width - gap * 2.0 - checkbox_width)
             .max(columns.progress_min);
@@ -166,6 +172,12 @@ fn show_row_columns(
         column(ui, name_width, |ui| {
             ui.add(egui::Label::new(RichText::new(&download.filename).strong()).truncate());
         });
+        if let Some((icon, key, action, enabled)) = toggle_action(download.state, id) {
+            let response = icon_button(ui, icon, &view_model.translate(key), theme, enabled);
+            if response.clicked() {
+                view_model.request_action(action);
+            }
+        }
         let mut selected = view_model.is_selected(id);
         let selectable = download.state != DownloadState::Pausing;
         let response = ui.add_enabled(selectable, egui::Checkbox::new(&mut selected, ""));
@@ -174,67 +186,174 @@ fn show_row_columns(
         }
         response.on_hover_text(view_model.translate("downloads.select"));
     });
-    trigger_rect
 }
 
-/// Renders the icon overflow menu to the left of the trigger.
+fn toggle_action(
+    state: DownloadState,
+    id: DownloadId,
+) -> Option<(RowIcon, &'static str, DownloadAction, bool)> {
+    match state {
+        DownloadState::Added => Some((
+            RowIcon::Play,
+            "downloads.menu.start",
+            DownloadAction::Resume(id),
+            true,
+        )),
+        DownloadState::Cancelled => None,
+        DownloadState::Queued | DownloadState::Running => Some((
+            RowIcon::Pause,
+            "downloads.menu.pause",
+            DownloadAction::Pause(id),
+            true,
+        )),
+        DownloadState::Pausing => Some((
+            RowIcon::Pause,
+            "downloads.menu.pause",
+            DownloadAction::Pause(id),
+            false,
+        )),
+        DownloadState::Paused => Some((
+            RowIcon::Play,
+            "downloads.menu.resume",
+            DownloadAction::Resume(id),
+            true,
+        )),
+        DownloadState::Failed => Some((
+            RowIcon::Play,
+            "downloads.menu.retry",
+            DownloadAction::Retry(id),
+            true,
+        )),
+        DownloadState::Completed => None,
+    }
+}
+
+/// Renders the context menu near the pointer, clamped to screen bounds.
 fn show_menu_popup(
     ctx: &egui::Context,
     view_model: &mut ViewModel,
     theme: &Theme,
     download: &DownloadView,
-    trigger_rect: egui::Rect,
+    row_rect: egui::Rect,
 ) {
     let id = download.id;
-    let is_open = view_model.download_menu_open() == Some(id);
-    if !is_open {
-        return;
-    }
-    let items = menu_items(download.state, id);
-    let icon_side = icon_button_size(theme);
-    let padding = theme.spacing.md;
-    let spacing = theme.spacing.sm;
-    let width = icon_side + padding * 2.0;
-    let rows = items.len() as f32;
-    let height = icon_side * rows + spacing * (rows - 1.0) + padding * 2.0;
-    let pos = egui::pos2(
-        trigger_rect.left() - width - theme.spacing.xs,
-        trigger_rect.center().y - height * 0.5,
-    );
-    let menu_id = Id::unique(("download_menu", id));
-    let layer_id = LayerId::new(Order::Foreground, menu_id);
+    let items = [
+        ("downloads.menu.open", DownloadAction::OpenFile(id)),
+        ("downloads.menu.reveal", DownloadAction::OpenFolder(id)),
+        ("downloads.menu.cancel", DownloadAction::Cancel(id)),
+        (
+            "downloads.delete_confirm.remove",
+            DownloadAction::Remove(id),
+        ),
+        (
+            "downloads.delete_confirm.delete",
+            DownloadAction::DeleteFiles(id),
+        ),
+    ];
+    let bounds = ctx.content_rect();
+    let width = 190.0;
+    let height = 5.0 * (theme.spacing.lg + theme.spacing.sm) + theme.spacing.md * 2.0;
+    let pointer = ctx
+        .data(|data| data.get_temp::<Option<egui::Pos2>>(Id::unique("download_menu_position")))
+        .flatten()
+        .unwrap_or(row_rect.left_top());
+    let pos = menu_position(pointer, bounds, egui::vec2(width, height));
     let frame = egui::Frame::new()
         .fill(theme.palette.surface)
         .stroke(egui::Stroke::new(theme.shape.border, theme.palette.border))
         .corner_radius(egui::CornerRadius::same(theme.shape.corner))
         .inner_margin(egui::Margin::same(theme.spacing.md as i8));
-    egui::Popup::new(menu_id, ctx.clone(), PopupAnchor::Position(pos), layer_id)
-        .frame(frame)
-        .open(is_open)
-        .show(|ui| {
-            ui.vertical_centered(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(0.0, spacing);
-                for (icon, tooltip_key, action, enabled) in &items {
-                    menu_icon_action(ui, view_model, theme, *icon, tooltip_key, *action, *enabled);
+    let area = egui::Area::new(Id::unique(("download_menu", id)))
+        .order(egui::Order::Foreground)
+        .fixed_pos(pos)
+        .show(ctx, |ui| {
+            frame.show(ui, |ui| {
+                ui.set_min_width(width - theme.spacing.md * 2.0);
+                for (key, action) in items {
+                    let enabled = download.state != DownloadState::Pausing
+                        || !matches!(
+                            action,
+                            DownloadAction::Cancel(_)
+                                | DownloadAction::Remove(_)
+                                | DownloadAction::DeleteFiles(_)
+                        );
+                    let enabled = enabled
+                        && (download.state != DownloadState::Completed
+                            || !matches!(action, DownloadAction::Cancel(_)))
+                        && (download.state != DownloadState::Cancelled
+                            || !matches!(action, DownloadAction::Cancel(_)))
+                        && (download.state == DownloadState::Completed
+                            || !matches!(
+                                action,
+                                DownloadAction::OpenFile(_) | DownloadAction::OpenFolder(_)
+                            ));
+                    let text = view_model.translate(key);
+                    let response = ui.add_enabled(
+                        enabled,
+                        egui::Label::new(text).sense(egui::Sense::click()).extend(),
+                    );
+                    if response.hovered() && enabled {
+                        ui.painter().rect_filled(
+                            response
+                                .rect
+                                .expand2(egui::vec2(theme.spacing.sm, theme.spacing.xs)),
+                            theme.shape.corner as f32,
+                            theme.palette.accent.gamma_multiply(0.15),
+                        );
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if response.clicked() {
+                        if action.confirmation().is_some() {
+                            view_model.set_confirmation_anchor(ui.min_rect().left_top());
+                        }
+                        view_model.request_action(action);
+                        view_model.close_download_menu();
+                    }
                 }
             });
         });
-    if is_open && ctx.input(|i| i.pointer.any_click()) {
-        if let Some(pointer_pos) = ctx.input(|i| i.pointer.hover_pos()) {
-            if !trigger_rect.contains(pointer_pos) {
-                view_model.close_download_menu();
-            }
-        } else {
-            view_model.close_download_menu();
-        }
+    if ctx.input(|i| i.pointer.any_click())
+        && ctx.pointer_latest_pos().map_or(true, |pointer| {
+            !area.response.rect.contains(pointer) && !row_rect.contains(pointer)
+        })
+    {
+        view_model.close_download_menu();
     }
 }
 
-/// Icon actions shown in the overflow menu for one download, in visual order.
+fn menu_position(pointer: egui::Pos2, bounds: egui::Rect, size: egui::Vec2) -> egui::Pos2 {
+    egui::pos2(
+        pointer
+            .x
+            .clamp(bounds.left(), (bounds.right() - size.x).max(bounds.left())),
+        pointer
+            .y
+            .clamp(bounds.top(), (bounds.bottom() - size.y).max(bounds.top())),
+    )
+}
+
+/// Legacy lifecycle actions retained for headless state checks.
+#[cfg(test)]
 fn menu_items(
     state: DownloadState,
     id: DownloadId,
 ) -> Vec<(RowIcon, &'static str, DownloadAction, bool)> {
+    let cancel = |enabled| {
+        (
+            RowIcon::Cancel,
+            "downloads.menu.cancel",
+            DownloadAction::Cancel(id),
+            enabled,
+        )
+    };
+    let remove = |enabled| {
+        (
+            RowIcon::Remove,
+            "downloads.menu.remove",
+            DownloadAction::Remove(id),
+            enabled,
+        )
+    };
     match state {
         DownloadState::Added => vec![
             (
@@ -243,18 +362,8 @@ fn menu_items(
                 DownloadAction::Resume(id),
                 true,
             ),
-            (
-                RowIcon::Cancel,
-                "downloads.menu.cancel",
-                DownloadAction::Cancel(id),
-                true,
-            ),
-            (
-                RowIcon::Remove,
-                "downloads.menu.remove",
-                DownloadAction::Remove(id),
-                true,
-            ),
+            cancel(true),
+            remove(true),
         ],
         DownloadState::Queued => vec![
             (
@@ -263,18 +372,8 @@ fn menu_items(
                 DownloadAction::Pause(id),
                 true,
             ),
-            (
-                RowIcon::Cancel,
-                "downloads.menu.cancel",
-                DownloadAction::Cancel(id),
-                true,
-            ),
-            (
-                RowIcon::Remove,
-                "downloads.menu.remove",
-                DownloadAction::Remove(id),
-                true,
-            ),
+            cancel(true),
+            remove(true),
         ],
         DownloadState::Running => vec![
             (
@@ -283,18 +382,8 @@ fn menu_items(
                 DownloadAction::Pause(id),
                 true,
             ),
-            (
-                RowIcon::Cancel,
-                "downloads.menu.cancel",
-                DownloadAction::Cancel(id),
-                true,
-            ),
-            (
-                RowIcon::Remove,
-                "downloads.menu.remove",
-                DownloadAction::Remove(id),
-                true,
-            ),
+            cancel(true),
+            remove(true),
         ],
         DownloadState::Pausing => vec![
             (
@@ -309,18 +398,8 @@ fn menu_items(
                 DownloadAction::Resume(id),
                 false,
             ),
-            (
-                RowIcon::Cancel,
-                "downloads.menu.cancel",
-                DownloadAction::Cancel(id),
-                false,
-            ),
-            (
-                RowIcon::Remove,
-                "downloads.menu.remove",
-                DownloadAction::Remove(id),
-                false,
-            ),
+            cancel(false),
+            remove(false),
         ],
         DownloadState::Paused => vec![
             (
@@ -329,18 +408,8 @@ fn menu_items(
                 DownloadAction::Resume(id),
                 true,
             ),
-            (
-                RowIcon::Cancel,
-                "downloads.menu.cancel",
-                DownloadAction::Cancel(id),
-                true,
-            ),
-            (
-                RowIcon::Remove,
-                "downloads.menu.remove",
-                DownloadAction::Remove(id),
-                true,
-            ),
+            cancel(true),
+            remove(true),
         ],
         DownloadState::Failed => vec![
             (
@@ -349,25 +418,10 @@ fn menu_items(
                 DownloadAction::Retry(id),
                 true,
             ),
-            (
-                RowIcon::Cancel,
-                "downloads.menu.cancel",
-                DownloadAction::Cancel(id),
-                true,
-            ),
-            (
-                RowIcon::Remove,
-                "downloads.menu.remove",
-                DownloadAction::Remove(id),
-                true,
-            ),
+            cancel(true),
+            remove(true),
         ],
-        DownloadState::Cancelled => vec![(
-            RowIcon::Remove,
-            "downloads.menu.remove",
-            DownloadAction::Remove(id),
-            true,
-        )],
+        DownloadState::Cancelled => vec![remove(true)],
         DownloadState::Completed => vec![
             (
                 RowIcon::Play,
@@ -381,36 +435,8 @@ fn menu_items(
                 DownloadAction::OpenFolder(id),
                 true,
             ),
-            (
-                RowIcon::Remove,
-                "downloads.menu.remove",
-                DownloadAction::Remove(id),
-                true,
-            ),
+            remove(true),
         ],
-    }
-}
-
-/// One overflow-menu icon button. Closes the menu on click.
-fn menu_icon_action(
-    ui: &mut egui::Ui,
-    view_model: &mut ViewModel,
-    theme: &Theme,
-    icon: RowIcon,
-    tooltip_key: &'static str,
-    action: DownloadAction,
-    enabled: bool,
-) {
-    if !enabled {
-        return;
-    }
-    let response = icon_button(ui, icon, &view_model.translate(tooltip_key), theme, enabled);
-    if response.clicked() {
-        if action.confirmation().is_some() {
-            view_model.set_confirmation_anchor(response.rect.left_top());
-        }
-        view_model.request_action(action);
-        view_model.close_download_menu();
     }
 }
 
@@ -614,6 +640,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn storing_menu_position_does_not_reenter_context_lock() {
+        let ctx = egui::Context::default();
+
+        remember_menu_position(&ctx);
+
+        assert_eq!(
+            ctx.data(|data| {
+                data.get_temp::<Option<egui::Pos2>>(Id::unique("download_menu_position"))
+            }),
+            Some(None)
+        );
+    }
+
+    #[test]
     fn confirmation_anchors_left_of_control_and_stays_on_screen() {
         let bounds = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(800.0, 600.0));
         let anchor = egui::pos2(400.0, 200.0);
@@ -690,5 +730,35 @@ mod tests {
         assert!(items.iter().any(
             |(_, _, action, _)| matches!(action, DownloadAction::OpenFile(open) if *open == id)
         ));
+    }
+
+    #[test]
+    fn row_toggle_matches_transfer_state() {
+        let id = DownloadId::from_uuid(uuid::Uuid::from_u128(6));
+        assert_eq!(
+            toggle_action(DownloadState::Running, id).map(|item| item.2),
+            Some(DownloadAction::Pause(id))
+        );
+        assert_eq!(
+            toggle_action(DownloadState::Paused, id).map(|item| item.2),
+            Some(DownloadAction::Resume(id))
+        );
+        assert_eq!(
+            toggle_action(DownloadState::Failed, id).map(|item| item.2),
+            Some(DownloadAction::Retry(id))
+        );
+        assert_eq!(
+            toggle_action(DownloadState::Added, id).map(|item| item.2),
+            Some(DownloadAction::Resume(id))
+        );
+    }
+
+    #[test]
+    fn menu_position_stays_inside_viewport() {
+        let bounds = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(800.0, 600.0));
+        assert_eq!(
+            menu_position(egui::pos2(790.0, 590.0), bounds, egui::vec2(190.0, 160.0)),
+            egui::pos2(610.0, 440.0)
+        );
     }
 }

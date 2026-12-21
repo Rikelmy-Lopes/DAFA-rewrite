@@ -17,29 +17,30 @@ impl ViewModel {
     /// Returns whether one download is selected.
     #[must_use]
     pub fn is_selected(&self, id: DownloadId) -> bool {
-        self.selection.selected.contains(&id)
+        self.downloads.selection.selected.contains(&id)
     }
 
     /// Adds or removes one download from the selection.
     pub fn toggle_selection(&mut self, id: DownloadId) {
-        if !self.selection.selected.remove(&id) {
-            self.selection.selected.insert(id);
+        let selection = &mut self.downloads.selection;
+        if !selection.selected.remove(&id) {
+            selection.selected.insert(id);
         }
-        if self.selection.selected.is_empty() {
-            self.selection.dialog_open = false;
+        if selection.selected.is_empty() {
+            selection.dialog_open = false;
         }
     }
 
     /// Returns whether at least one download is selected.
     #[must_use]
     pub fn has_selection(&self) -> bool {
-        !self.selection.selected.is_empty()
+        !self.downloads.selection.selected.is_empty()
     }
 
     /// Returns whether every selectable download is selected.
     #[must_use]
     pub fn all_selected(&self) -> bool {
-        all_selected(&self.selection.selected, &self.selectable_ids())
+        all_selected(&self.downloads.selection.selected, &self.selectable_ids())
     }
 
     /// Returns whether any download can be selected.
@@ -51,15 +52,17 @@ impl ViewModel {
     /// Selects every selectable download, or deselects all of them.
     pub fn toggle_all_selection(&mut self) {
         let selectable = self.selectable_ids();
-        toggle_all(&mut self.selection.selected, &selectable);
-        if self.selection.selected.is_empty() {
-            self.selection.dialog_open = false;
+        let selection = &mut self.downloads.selection;
+        toggle_all(&mut selection.selected, &selectable);
+        if selection.selected.is_empty() {
+            selection.dialog_open = false;
         }
     }
 
     pub(super) fn selectable_ids(&self) -> HashSet<DownloadId> {
         selectable_ids(
             self.downloads
+                .rows
                 .iter()
                 .map(|download| (download.id, download.state)),
         )
@@ -69,8 +72,9 @@ impl ViewModel {
     #[must_use]
     pub fn selected_paths(&self) -> Vec<PathBuf> {
         self.downloads
+            .rows
             .iter()
-            .filter(|download| self.selection.selected.contains(&download.id))
+            .filter(|download| self.downloads.selection.selected.contains(&download.id))
             .map(|download| download.destination.clone())
             .collect()
     }
@@ -80,32 +84,33 @@ impl ViewModel {
         if !self.has_selection() {
             return;
         }
-        self.confirmation.action = None;
-        self.confirmation.anchor = None;
-        self.selection.dialog_open = true;
+        self.downloads.confirmation.action = None;
+        self.downloads.confirmation.anchor = None;
+        self.downloads.selection.dialog_open = true;
     }
 
     /// Returns whether the selection removal dialog is open.
     #[must_use]
     pub fn selection_dialog_open(&self) -> bool {
-        self.selection.dialog_open
+        self.downloads.selection.dialog_open
     }
 
     /// Closes the selection removal dialog.
     pub fn dismiss_selection_dialog(&mut self) {
-        self.selection.dialog_open = false;
+        self.downloads.selection.dialog_open = false;
     }
 
     /// Removes every selected download with the chosen file policy.
     pub fn confirm_selection(&mut self, files: RemoveFiles) {
-        self.selection.dialog_open = false;
+        self.downloads.selection.dialog_open = false;
         let ids: Vec<DownloadId> = self
             .downloads
+            .rows
             .iter()
-            .filter(|download| self.selection.selected.contains(&download.id))
+            .filter(|download| self.downloads.selection.selected.contains(&download.id))
             .map(|download| download.id)
             .collect();
-        self.selection.selected.clear();
+        self.downloads.selection.selected.clear();
         if ids.is_empty() {
             return;
         }

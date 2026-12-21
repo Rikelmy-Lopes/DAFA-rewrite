@@ -50,6 +50,7 @@ pub fn show(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) {
     let log_info = view_model.translate("settings.log_level.info");
     let log_debug = view_model.translate("settings.log_level.debug");
     let log_trace = view_model.translate("settings.log_level.trace");
+    let show_library_logs = view_model.translate("settings.show_library_logs");
     let save = view_model.translate("settings.save");
     let cancel = view_model.translate("dialog.cancel");
 
@@ -130,6 +131,9 @@ pub fn show(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) {
                         ui.selectable_value(&mut draft.log_level, level, label);
                     }
                 });
+            ui.end_row();
+            ui.label(show_library_logs);
+            ui.checkbox(&mut draft.show_library_logs, "");
             ui.end_row();
         });
 
