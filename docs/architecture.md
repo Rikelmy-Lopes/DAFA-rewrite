@@ -147,9 +147,9 @@ The global bandwidth budget is separate from concurrency. More segments or more 
 
 ### Video downloads
 
-`video_downloads` handles on-demand HLS and single-period static DASH with unencrypted fragmented MP4 media. It supports separate audio, byte ranges and relative URLs resolved after redirects. DASH uses SegmentTemplate or SegmentList; live streams, encryption, MPEG-TS and unsupported codecs or layouts fail explicitly.
+`video_downloads` handles on-demand HLS with unencrypted fragmented MP4 or MPEG-TS, including MPEG-TS encrypted with HLS AES-128. Single-period static DASH uses SegmentTemplate or SegmentList with unencrypted fragmented MP4. The feature supports separate audio, byte ranges for clear media and relative URLs resolved after redirects. Live streams and unsupported codecs, encryption methods or layouts fail explicitly.
 
-On Windows, File Finder can attach the browser's HTTP(S) origin to an observed manifest. Video preview and transfer send it in `Origin` on manifest, initialization and media requests. Pasted URLs have no browser origin.
+On Windows, File Finder can attach the browser's HTTP(S) origin to an observed manifest. Preview and transfer send it in `Origin` and `Referer` on manifest requests. Transfer also sends it on initialization, media and HLS key requests. Pasted URLs have no browser origin. Key bytes stay in memory for the transfer and are never written to staging.
 
 One video takes one slot in the existing download scheduler. Its initialization, audio and video requests share the job's segment limit and use the same bandwidth governor as direct files. After transfer, an in-process muxer writes and syncs the MP4 at the destination's `.part` path before the queue publishes the final name.
 

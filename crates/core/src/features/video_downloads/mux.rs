@@ -1,15 +1,24 @@
-//! Adapts local staged resources to the in-process fragmented MP4 muxer.
+//! Adapts local staged resources to the in-process MP4 muxer.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
-use hls_transmux::{HlsInput, HlsInputs, PrepareOptions, Source, SourceLocation, TextResource};
+use hls_transmux::crypto::key::{KeySession, KeySessionOptions};
+use hls_transmux::crypto::resource::ResourceOptions;
+use hls_transmux::playlist::{InputId, PlaylistContext};
+use hls_transmux::{
+    parse_playlist_snapshot, HlsInput, HlsInputs, KeyedInput, KeyedInputs, KeyedPrepareOptions,
+    KeyedPreparedTransmux, KeyedSessionError, KeyedSessionErrorKind, PrepareOptions, PreparedInfo,
+    PreparedTransmux, Source, SourceLocation, TextResource,
+};
 use tokio::fs::{self, File};
 use tokio::io::AsyncWriteExt;
 
+use super::keys::{Clock, Keys};
 use super::manifest::{cancelled, check_cancel};
 use super::staging::{Staging, MAX_RESOURCE_BYTES};
 use super::{Plan, Track, VideoError};
@@ -20,9 +29,69 @@ pub(super) async fn write_mp4(
     staged: &Staging,
     output: &Path,
     cancel: &Arc<AtomicBool>,
+    keys: Keys,
 ) -> Result<u64, VideoError> {
     check_cancel(cancel)?;
-    let (source, primary, audio) = LocalSource::new(plan, staged)?;
+    let (source, primary, audio) = LocalSource::new(plan, staged, &keys)?;
+    let requires_audio = audio.is_some();
+    let prepared = if keys.is_empty() {
+        prepare_clear(source, primary, audio, cancel).await?
+    } else {
+        prepare_keyed(source, primary, audio, cancel, keys).await?
+    };
+    let has_track = |kind| {
+        prepared
+            .info()
+            .tracks()
+            .iter()
+            .any(|track| track.track_type == kind)
+    };
+    if !has_track(hls_transmux::TrackType::Video)
+        || (requires_audio && !has_track(hls_transmux::TrackType::Audio))
+    {
+        return Err(VideoError::Unsupported);
+    }
+    if let Some(parent) = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent).await?;
+    }
+    let mut output = File::create(output).await?;
+    match prepared {
+        Prepared::Clear(prepared) => {
+            prepared.write_to(&mut output).await?;
+        }
+        Prepared::Keyed(prepared) => {
+            prepared.write_to(&mut output).await?;
+        }
+    }
+    output.flush().await?;
+    output.sync_all().await?;
+    check_cancel(cancel)?;
+    Ok(output.metadata().await?.len())
+}
+
+enum Prepared {
+    Clear(PreparedTransmux),
+    Keyed(KeyedPreparedTransmux),
+}
+
+impl Prepared {
+    fn info(&self) -> &PreparedInfo {
+        match self {
+            Self::Clear(prepared) => prepared.info(),
+            Self::Keyed(prepared) => prepared.info(),
+        }
+    }
+}
+
+async fn prepare_clear(
+    source: LocalSource,
+    primary: PathBuf,
+    audio: Option<PathBuf>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<Prepared, VideoError> {
     let source: Arc<dyn Source> = Arc::new(source);
     let mut inputs = HlsInputs::new(HlsInput::custom(
         source.clone(),
@@ -38,27 +107,69 @@ pub(super) async fn write_mp4(
                 .with_max_resource_bytes(MAX_RESOURCE_BYTES),
         )
         .with_cancel(Arc::new(MuxCancel(Arc::clone(cancel))));
-    let prepared = hls_transmux::prepare_hls(inputs, options).await?;
-    if !prepared
-        .info()
-        .tracks()
-        .iter()
-        .any(|track| track.track_type == hls_transmux::TrackType::Video)
-    {
-        return Err(VideoError::Unsupported);
+    Ok(Prepared::Clear(
+        hls_transmux::prepare_hls(inputs, options).await?,
+    ))
+}
+
+async fn prepare_keyed(
+    source: LocalSource,
+    primary: PathBuf,
+    audio: Option<PathBuf>,
+    cancel: &Arc<AtomicBool>,
+    keys: Keys,
+) -> Result<Prepared, VideoError> {
+    let source = Arc::new(source);
+    let input = |path, name| {
+        let content = source
+            .playlists
+            .get(&path)
+            .ok_or(VideoError::Invalid)?
+            .clone();
+        let id = InputId::new(name).map_err(|_| VideoError::Invalid)?;
+        let snapshot = parse_playlist_snapshot(
+            &TextResource {
+                content,
+                location: SourceLocation::File(path),
+            },
+            PlaylistContext::new(id, 0),
+        )
+        .map_err(|_| VideoError::Invalid)?;
+        Ok::<_, VideoError>(KeyedInput::new(snapshot, source.clone()))
+    };
+    let mut inputs = KeyedInputs::new(input(primary, "primary")?);
+    if let Some(audio) = audio {
+        inputs = inputs.with_audio(input(audio, "audio")?);
     }
-    if let Some(parent) = output
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        fs::create_dir_all(parent).await?;
+    let session = KeySession::new(
+        "video",
+        "download",
+        Arc::new(keys),
+        Arc::new(Clock(Instant::now())),
+        KeySessionOptions::default(),
+    )
+    .map_err(|_| VideoError::Invalid)?;
+    let options = KeyedPrepareOptions::default()
+        .with_resources(ResourceOptions::default().with_limits(
+            MAX_RESOURCE_BYTES,
+            MAX_RESOURCE_BYTES,
+            1,
+        ))
+        .with_parallel_reads(1)
+        .with_cancel(Arc::new(MuxCancel(Arc::clone(cancel))));
+    Ok(Prepared::Keyed(
+        hls_transmux::prepare_hls_with_keys(inputs, session, options).await?,
+    ))
+}
+
+impl From<KeyedSessionError> for VideoError {
+    fn from(error: KeyedSessionError) -> Self {
+        match error.kind() {
+            KeyedSessionErrorKind::Cancelled => Self::Cancelled,
+            KeyedSessionErrorKind::UnsupportedPlaylist => Self::Unsupported,
+            _ => Self::KeyedMux(Box::new(error)),
+        }
     }
-    let mut output = File::create(output).await?;
-    prepared.write_to(&mut output).await?;
-    output.flush().await?;
-    output.sync_all().await?;
-    check_cancel(cancel)?;
-    Ok(output.metadata().await?.len())
 }
 
 impl From<hls_transmux::SessionError> for VideoError {
@@ -88,20 +199,30 @@ impl hls_transmux::CancelToken for MuxCancel {
 #[derive(Debug)]
 struct LocalSource {
     playlists: HashMap<PathBuf, String>,
-    resources: HashMap<PathBuf, [u8; 4]>,
+    resources: HashMap<PathBuf, Option<[u8; 4]>>,
 }
 
 impl LocalSource {
-    fn new(plan: &Plan, staged: &Staging) -> Result<(Self, PathBuf, Option<PathBuf>), VideoError> {
+    fn new(
+        plan: &Plan,
+        staged: &Staging,
+        keys: &Keys,
+    ) -> Result<(Self, PathBuf, Option<PathBuf>), VideoError> {
         let primary = staged.dir.join("video.m3u8");
         let mut source = Self {
             playlists: HashMap::new(),
             resources: HashMap::new(),
         };
-        source.add_track(staged, primary.clone(), &plan.video, 0)?;
+        source.add_track(staged, primary.clone(), &plan.video, 0, keys)?;
         let audio = if let Some(audio) = &plan.audio {
             let path = staged.dir.join("audio.m3u8");
-            source.add_track(staged, path.clone(), audio, plan.video.segments.len() + 1)?;
+            source.add_track(
+                staged,
+                path.clone(),
+                audio,
+                plan.video.resources().count(),
+                keys,
+            )?;
             Some(path)
         } else {
             None
@@ -115,6 +236,7 @@ impl LocalSource {
         playlist: PathBuf,
         track: &Track,
         first: usize,
+        keys: &Keys,
     ) -> Result<(), VideoError> {
         let maximum = track
             .segments
@@ -122,18 +244,43 @@ impl LocalSource {
             .map(|segment| segment.duration)
             .fold(1.0_f64, f64::max)
             .ceil() as u64;
-        let mut body = format!("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:{maximum}\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-MAP:URI=\"{first}.media\"\n");
-        self.resources.insert(staged.path(first), *b"moov");
+        let mut body = format!("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:{maximum}\n#EXT-X-PLAYLIST-TYPE:VOD\n");
+        let has_init = track.init.is_some();
+        if has_init {
+            self.resources.insert(staged.path(first), Some(*b"moov"));
+            writeln!(body, "#EXT-X-MAP:URI=\"{first}.media\"").map_err(format_error)?;
+        }
+        let mut previous_key = None;
         for (index, segment) in track.segments.iter().enumerate() {
-            let index = first + index + 1;
-            self.resources.insert(staged.path(index), *b"moof");
-            writeln!(body, "#EXTINF:{},\n{index}.media", segment.duration)
-                .map_err(|error| VideoError::Mux(hls_transmux::Error::muxing(error.to_string())))?;
+            let index = first + index + usize::from(has_init);
+            self.resources
+                .insert(staged.path(index), has_init.then_some(*b"moof"));
+            if segment.key.as_ref() != previous_key {
+                if let Some(key) = &segment.key {
+                    let id = keys.id(&key.url)?;
+                    let iv = u128::from_be_bytes(key.iv);
+                    writeln!(
+                        body,
+                        "#EXT-X-KEY:METHOD=AES-128,URI=\"{id}.key\",IV=0x{iv:032x}"
+                    )
+                    .map_err(format_error)?;
+                } else {
+                    body.push_str("#EXT-X-KEY:METHOD=NONE\n");
+                }
+                previous_key = segment.key.as_ref();
+            }
+            // The staged playlist parser accepts up to nine fractional digits.
+            let duration = segment.duration;
+            writeln!(body, "#EXTINF:{duration:.9},\n{index}.media").map_err(format_error)?;
         }
         body.push_str("#EXT-X-ENDLIST\n");
         self.playlists.insert(playlist, body);
         Ok(())
     }
+}
+
+fn format_error(error: std::fmt::Error) -> VideoError {
+    VideoError::Mux(hls_transmux::Error::muxing(error.to_string()))
 }
 
 impl Source for LocalSource {
@@ -173,7 +320,10 @@ impl Source for LocalSource {
                 return Err(hls_transmux::Error::invalid("invalid staged segment"));
             }
             let bytes = fs::read(path).await?;
-            if !contains_box(&bytes, expected) {
+            if expected
+                .as_ref()
+                .is_some_and(|expected| !contains_box(&bytes, expected))
+            {
                 return Err(hls_transmux::Error::Unsupported(
                     "expected fragmented MP4".to_owned(),
                 ));
@@ -208,4 +358,48 @@ fn contains_box(mut bytes: &[u8], expected: &[u8; 4]) -> bool {
         bytes = &bytes[length..];
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::features::video_downloads::{MediaSegment, Resource};
+    use crate::ids::DownloadId;
+
+    #[test]
+    fn staged_playlist_duration_can_be_read_by_the_muxer() {
+        let staged = Staging::new(
+            Path::new("staging"),
+            DownloadId::from_uuid(uuid::Uuid::nil()),
+        );
+        let playlist = staged.dir.join("audio.m3u8");
+        let track = Track {
+            init: None,
+            segments: vec![MediaSegment {
+                resource: Resource {
+                    url: "https://example.test/audio.ts".parse().unwrap(),
+                    range: None,
+                },
+                duration: f64::from(1.557333_f32),
+                key: None,
+            }],
+        };
+        let mut source = LocalSource {
+            playlists: HashMap::new(),
+            resources: HashMap::new(),
+        };
+        source
+            .add_track(&staged, playlist.clone(), &track, 0, &Keys::default())
+            .unwrap();
+        let content = source.playlists.remove(&playlist).unwrap();
+
+        parse_playlist_snapshot(
+            &TextResource {
+                content,
+                location: SourceLocation::File(playlist),
+            },
+            PlaylistContext::new(InputId::new("audio").unwrap(), 0),
+        )
+        .unwrap();
+    }
 }

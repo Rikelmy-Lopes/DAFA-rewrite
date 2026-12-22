@@ -3,6 +3,8 @@
 mod dash;
 mod engine;
 mod hls;
+mod hls_inspection;
+mod keys;
 mod manifest;
 mod mux;
 mod staging;
@@ -14,6 +16,7 @@ use crate::logging::redact_url;
 use crate::ports::net::{ByteRange, HttpError, HttpOrigin};
 
 pub use engine::{VideoEngine, VideoProgress, VideoRequest};
+pub use hls_inspection::{HlsPlaylist, HlsRole};
 
 /// Supported manifest formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +53,9 @@ pub struct VideoSource {
     /// Browser origin observed by File Finder, if available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<HttpOrigin>,
+    /// Exact child playlist required when downloading a matched HLS variant with audio.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hls_variant: Option<Url>,
 }
 
 /// Why the video could not be prepared or transferred.
@@ -80,6 +86,15 @@ pub enum VideoError {
     /// The input uses an unsupported format or feature.
     #[error("unsupported video format")]
     Unsupported,
+    /// The server did not provide an accessible HLS key.
+    #[error("could not read HLS key at {endpoint}: {source}")]
+    KeyAccess {
+        /// Redacted key endpoint.
+        endpoint: String,
+        /// HTTP failure reported by the adapter.
+        #[source]
+        source: HttpError,
+    },
     /// A previously selected resolution is no longer offered.
     #[error("selected video resolution is unavailable")]
     ResolutionUnavailable,
@@ -89,6 +104,9 @@ pub enum VideoError {
     /// The tracks could not be written to MP4.
     #[error("could not assemble MP4")]
     Mux(#[source] hls_transmux::Error),
+    /// The encrypted tracks could not be decrypted or assembled.
+    #[error("could not assemble encrypted HLS")]
+    KeyedMux(#[source] Box<hls_transmux::KeyedSessionError>),
     /// The MP4 writer reported an unsupported input.
     #[error("could not assemble MP4")]
     UnsupportedMux(#[source] hls_transmux::Error),
@@ -118,11 +136,12 @@ impl VideoError {
     pub const fn message_key(&self) -> &'static str {
         match self {
             Self::Http { .. } => "errors.download.transfer",
+            Self::KeyAccess { .. } => "errors.video.key_access",
             Self::Invalid | Self::InvalidResponse { .. } => "errors.video.invalid",
             Self::Unsupported | Self::UnsupportedMux(_) => "errors.video.unsupported",
             Self::ResolutionUnavailable => "errors.video.resolution_unavailable",
             Self::Storage(_) => "errors.download.storage",
-            Self::Mux(_) => "errors.video.mux",
+            Self::Mux(_) | Self::KeyedMux(_) => "errors.video.mux",
             Self::Cancelled => "errors.download.cancelled",
         }
     }
@@ -141,12 +160,28 @@ struct Resource {
 struct MediaSegment {
     resource: Resource,
     duration: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key: Option<SegmentKey>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SegmentKey {
+    url: Url,
+    iv: [u8; 16],
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Track {
-    init: Resource,
+    init: Option<Resource>,
     segments: Vec<MediaSegment>,
+}
+
+impl Track {
+    fn resources(&self) -> impl Iterator<Item = &Resource> {
+        self.init
+            .iter()
+            .chain(self.segments.iter().map(|segment| &segment.resource))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

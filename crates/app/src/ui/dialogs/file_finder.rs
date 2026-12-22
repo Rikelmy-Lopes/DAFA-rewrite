@@ -3,6 +3,7 @@
 use std::{borrow::Cow, num::NonZeroU32};
 
 use dafa_core::features::file_finder::{ManifestKind, ScanCoverage};
+use dafa_core::features::video_downloads::HlsRole;
 use eframe::egui;
 use url::Url;
 
@@ -52,14 +53,14 @@ pub fn show(view_model: &mut ViewModel, context: &egui::Context) {
         settings.depth = depth;
     }
     view_model.set_file_finder_settings(settings);
-    if let Some(url) = selected {
-        view_model.download_found_file(url);
+    if let Some((url, with_audio)) = selected {
+        view_model.download_found_file(url, with_audio);
     } else if close || modal.should_close() {
         view_model.close_file_finder();
     }
 }
 
-fn show_results(ui: &mut egui::Ui, view_model: &ViewModel, height: f32) -> Option<String> {
+fn show_results(ui: &mut egui::Ui, view_model: &ViewModel, height: f32) -> Option<(String, bool)> {
     let settings = view_model.file_finder_settings();
     if !settings.images && !settings.files && !settings.videos {
         ui.label(view_model.translate("browser.find_files.no_filters"));
@@ -81,7 +82,9 @@ fn show_results(ui: &mut egui::Ui, view_model: &ViewModel, height: f32) -> Optio
     if let Some(status) = status {
         ui.label(view_model.translate(status));
     }
-    let row_height = ui.text_style_height(&egui::TextStyle::Body);
+    let row_height = ui
+        .text_style_height(&egui::TextStyle::Body)
+        .max(ui.spacing().interact_size.y);
     let layout = egui::Layout::top_down_justified(egui::Align::Min);
     ui.with_layout(layout, |ui| {
         egui::ScrollArea::vertical()
@@ -91,18 +94,24 @@ fn show_results(ui: &mut egui::Ui, view_model: &ViewModel, height: f32) -> Optio
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                 let mut selected = None;
                 for url in &results.urls[rows] {
-                    let label = url_label(url);
-                    let manifest_key = match results.manifest_kind(url) {
-                        Some(ManifestKind::Hls) => Some("browser.find_files.hls_manifest"),
-                        Some(ManifestKind::Dash) => Some("browser.find_files.dash_manifest"),
-                        None => None,
-                    };
-                    let label = match manifest_key {
-                        Some(key) => Cow::Owned(view_model.translate(key).replace("{url}", &label)),
-                        None => label,
-                    };
-                    if ui.link(label).on_hover_text(url).clicked() {
-                        selected = Some(url.clone());
+                    let action = ui.horizontal(|ui| match results.manifest_kind(url) {
+                        Some(ManifestKind::Hls) => show_hls_result(ui, view_model, url),
+                        kind => {
+                            let label = url_label(url);
+                            let label = if kind == Some(ManifestKind::Dash) {
+                                Cow::Owned(
+                                    view_model
+                                        .translate("browser.find_files.dash_manifest")
+                                        .replace("{url}", &label),
+                                )
+                            } else {
+                                label
+                            };
+                            ui.link(label).on_hover_text(url).clicked().then_some(false)
+                        }
+                    });
+                    if let Some(with_audio) = action.inner {
+                        selected = Some((url.clone(), with_audio));
                     }
                 }
                 selected
@@ -110,6 +119,33 @@ fn show_results(ui: &mut egui::Ui, view_model: &ViewModel, height: f32) -> Optio
             .inner
     })
     .inner
+}
+
+fn show_hls_result(ui: &mut egui::Ui, view_model: &ViewModel, url: &str) -> Option<bool> {
+    let role = view_model.hls_role(url);
+    let key = match role {
+        HlsRole::Master(Some(_)) => "browser.find_files.hls_master_audio",
+        HlsRole::Master(None) => "browser.find_files.hls_master",
+        HlsRole::Media(_) => "browser.find_files.hls_media",
+        HlsRole::Audio => "browser.find_files.hls_audio",
+        HlsRole::Subtitles => "browser.find_files.hls_subtitles",
+        HlsRole::Unknown => "browser.find_files.hls_manifest",
+    };
+    let mut kind = view_model.translate(key);
+    if let HlsRole::Master(Some(name)) = role {
+        kind = kind.replace("{language}", name);
+    }
+    let label = format!("{kind}: {}", url_label(url));
+    if matches!(role, HlsRole::Audio | HlsRole::Subtitles) {
+        ui.label(label).on_hover_text(url);
+        return None;
+    }
+    let with_audio = matches!(role, HlsRole::Media(Some(_)))
+        && ui
+            .button(view_model.translate("browser.find_files.hls_download_with_audio"))
+            .clicked();
+    let direct = ui.link(label).on_hover_text(url).clicked();
+    (with_audio || direct).then_some(with_audio)
 }
 
 fn url_label(url: &str) -> Cow<'_, str> {

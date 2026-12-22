@@ -23,9 +23,10 @@ use crate::features::downloads::model::state::{DownloadState, TransitionError};
 use crate::features::downloads::service::runner::{checkpoint_bytes, start_ready, Shared};
 use crate::features::downloads::service::{DownloadPreview, DownloadPreviewKind, DownloadsService};
 use crate::features::downloads::url::parse_source;
-use crate::features::video_downloads::{VideoError, VideoFormat, VideoSource};
+use crate::features::video_downloads::{HlsPlaylist, VideoError, VideoFormat, VideoSource};
 use crate::ids::DownloadId;
 use crate::logging::{format_error_chain, redact_url};
+use crate::ports::net::HttpOrigin;
 use url::Url;
 
 /// File cleanup selected for one removal.
@@ -40,6 +41,17 @@ enum RemovalPolicy {
 }
 
 impl DownloadsService {
+    /// Reads HLS playlist metadata for File Finder without queueing a download.
+    ///
+    /// Returns an error when playlist metadata cannot be read.
+    pub async fn inspect_hls(
+        &self,
+        url: &Url,
+        origin: Option<&HttpOrigin>,
+    ) -> Result<HlsPlaylist, VideoError> {
+        self.shared.video.inspect_hls(url, origin).await
+    }
+
     /// Returns every destination and incomplete path currently owned by the
     /// queue.
     fn occupied_paths(&self) -> Result<HashSet<PathBuf>, DownloadError> {
@@ -91,6 +103,7 @@ impl DownloadsService {
                     &url,
                     format,
                     source.and_then(|source| source.origin.as_ref()),
+                    source.and_then(|source| source.hls_variant.as_ref()),
                 )
                 .await
                 .map_err(video_error)?;
@@ -249,13 +262,14 @@ impl DownloadsService {
         let resolutions = self
             .shared
             .video
-            .resolutions(url, format, None)
+            .resolutions(url, format, None, None)
             .await
             .map_err(video_error)?;
         Ok(Some(VideoSource {
             format,
             resolution: resolutions.last().copied(),
             origin: None,
+            hls_variant: None,
         }))
     }
 
@@ -656,6 +670,7 @@ mod tests {
             format: VideoFormat::Dash,
             resolution: Some(720),
             origin: None,
+            hls_variant: None,
         });
 
         fixture.service.apply(&video).await.expect("enqueue video");

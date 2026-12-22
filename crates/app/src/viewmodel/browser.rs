@@ -136,7 +136,7 @@ impl ViewModel {
     }
 
     fn queue_navigation(&mut self, command: BrowserCommand) {
-        self.browser.finder.scan.reset();
+        self.browser.finder.reset();
         self.browser.finder.refresh();
         self.browser.commands.push(command);
     }
@@ -170,7 +170,7 @@ impl ViewModel {
             match message {
                 BrowserMessage::LoadStarted => {
                     self.browser.loading = true;
-                    self.browser.finder.scan.reset();
+                    self.browser.finder.reset();
                 }
                 BrowserMessage::Loaded(url) => {
                     self.browser.loading = false;

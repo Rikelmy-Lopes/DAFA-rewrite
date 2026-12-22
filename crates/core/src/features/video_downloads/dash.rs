@@ -199,12 +199,16 @@ impl<'a, 'input> Representation<'a, 'input> {
                     .checked_add(index as u64)
                     .ok_or(VideoError::Invalid)?;
                 Ok(MediaSegment {
+                    key: None,
                     resource: self.template_resource(media, number, time)?,
                     duration: duration as f64 / timescale as f64,
                 })
             })
             .collect::<Result<_, VideoError>>()?;
-        Ok(Track { init, segments })
+        Ok(Track {
+            init: Some(init),
+            segments,
+        })
     }
 
     fn template_resource(
@@ -253,6 +257,7 @@ impl<'a, 'input> Representation<'a, 'input> {
             .zip(times)
             .map(|(node, (_, duration))| {
                 Ok(MediaSegment {
+                    key: None,
                     resource: resource(
                         &self.base,
                         node.attribute("media"),
@@ -262,7 +267,10 @@ impl<'a, 'input> Representation<'a, 'input> {
                 })
             })
             .collect::<Result<_, VideoError>>()?;
-        Ok(Track { init, segments })
+        Ok(Track {
+            init: Some(init),
+            segments,
+        })
     }
 }
 

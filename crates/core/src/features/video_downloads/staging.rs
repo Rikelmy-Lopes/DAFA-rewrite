@@ -108,8 +108,9 @@ mod tests {
         let mut plan = Plan {
             resolution: Some(720),
             video: Track {
-                init: resource.clone(),
+                init: Some(resource.clone()),
                 segments: vec![MediaSegment {
+                    key: None,
                     resource: resource.clone(),
                     duration: 1.0,
                 }],

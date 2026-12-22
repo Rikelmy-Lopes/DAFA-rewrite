@@ -242,6 +242,7 @@ impl ViewModel {
                     format,
                     resolution: None,
                     origin: None,
+                    hls_variant: None,
                 })
         });
         self.pending.push_back(PendingDownload::from_url(

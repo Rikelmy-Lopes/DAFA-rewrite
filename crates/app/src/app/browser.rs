@@ -35,7 +35,7 @@ pub fn sync_webview(
             }
         }
         if !enabled && webview.take().is_some() {
-            view_model.file_scan().reset();
+            view_model.reset_file_finder();
         }
         return;
     }

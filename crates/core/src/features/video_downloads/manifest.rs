@@ -23,9 +23,10 @@ impl Manifests<'_> {
         url: &Url,
         format: VideoFormat,
         selection: Option<Option<u32>>,
+        variant: Option<&Url>,
     ) -> Result<Discovery, VideoError> {
         match format {
-            VideoFormat::Hls => hls::plans(self, url, selection).await,
+            VideoFormat::Hls => hls::plans(self, url, selection, variant).await,
             VideoFormat::Dash => {
                 let (base, body) = self.read(url).await?;
                 dash::plans(&base, &body, selection)

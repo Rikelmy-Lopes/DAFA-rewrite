@@ -13,9 +13,10 @@ use tokio::io::AsyncWriteExt;
 use tokio::time::Instant;
 use url::Url;
 
+use super::keys::Keys;
 use super::manifest::{cancelled, check_cancel, Manifests};
 use super::staging::{publish, Staging, MAX_RESOURCE_BYTES};
-use super::{mux, Plan, Resource, VideoError, VideoFormat, VideoSource};
+use super::{mux, HlsPlaylist, Plan, Resource, VideoError, VideoFormat, VideoSource};
 use crate::ids::DownloadId;
 use crate::ports::net::{HttpError, HttpOrigin, HttpPort, Pacing};
 
@@ -64,6 +65,31 @@ impl VideoEngine {
         Self { http, pacing, root }
     }
 
+    /// Inspects one playlist without following any of its rendition or segment links.
+    ///
+    /// Returns an error when the playlist cannot be read or parsed.
+    pub async fn inspect_hls(
+        &self,
+        url: &Url,
+        origin: Option<&HttpOrigin>,
+    ) -> Result<HlsPlaylist, VideoError> {
+        let manifests = Manifests {
+            http: &*self.http,
+            cancel: &AtomicBool::new(false),
+            origin,
+        };
+        let (endpoint, body) = tokio::time::timeout(Duration::from_secs(5), manifests.read(url))
+            .await
+            .map_err(|_| {
+                VideoError::http(
+                    "video manifest",
+                    url,
+                    HttpError::Transport("inspection timed out".into()),
+                )
+            })??;
+        HlsPlaylist::parse(endpoint, &body)
+    }
+
     /// Returns selectable resolutions in ascending order.
     ///
     /// An empty list means the stream has no declared resolution.
@@ -76,6 +102,7 @@ impl VideoEngine {
         url: &Url,
         format: VideoFormat,
         origin: Option<&HttpOrigin>,
+        variant: Option<&Url>,
     ) -> Result<Vec<u32>, VideoError> {
         let cancel = AtomicBool::new(false);
         let manifests = Manifests {
@@ -84,7 +111,7 @@ impl VideoEngine {
             origin,
         };
         let mut resolutions: Vec<_> = manifests
-            .plans(url, format, None)
+            .plans(url, format, None, variant)
             .await?
             .resolutions
             .into_iter()
@@ -117,11 +144,13 @@ impl VideoEngine {
                 &request.url,
                 request.source.format,
                 Some(request.source.resolution),
+                request.source.hls_variant.as_ref(),
             )
             .await?
             .selected
             .ok_or(VideoError::ResolutionUnavailable)?;
         let staging = Staging::new(&self.root, request.id);
+        let keys = Keys::load(&plan, &*self.http, request.source.origin.as_ref(), cancel).await?;
         staging.prepare(&plan).await?;
         let work = Work {
             engine: self,
@@ -133,7 +162,7 @@ impl VideoEngine {
             started,
         };
         work.download(&plan).await?;
-        mux::write_mp4(&plan, &staging, &request.output, cancel).await
+        mux::write_mp4(&plan, &staging, &request.output, cancel, keys).await
     }
 
     /// Removes staged files for a completed or removed video job.
@@ -331,10 +360,7 @@ impl Work<'_> {
 fn resources(plan: &Plan) -> impl Iterator<Item = &Resource> {
     std::iter::once(&plan.video)
         .chain(plan.audio.iter())
-        .flat_map(|track| {
-            std::iter::once(&track.init)
-                .chain(track.segments.iter().map(|segment| &segment.resource))
-        })
+        .flat_map(super::Track::resources)
 }
 
 #[cfg(test)]
@@ -342,6 +368,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use bytes::Bytes;
+    use tokio::fs;
 
     use super::*;
     use crate::dispatch::BoxFuture;
@@ -355,12 +382,25 @@ mod tests {
     const MASTER: &str = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100,RESOLUTION=640x360\n/watch\n\
         #EXT-X-STREAM-INF:BANDWIDTH=200,RESOLUTION=640x360\n/watch\n\
         #EXT-X-STREAM-INF:BANDWIDTH=300,RESOLUTION=1280x720\n/watch\n";
+    const MASTER_WITH_AUDIO: &str = "#EXTM3U\n\
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"tracks\",NAME=\"Italian\",URI=\"other.m3u8\"\n\
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"tracks\",NAME=\"English\",DEFAULT=YES,URI=\"audio.m3u8\"\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=100,RESOLUTION=640x360,AUDIO=\"tracks\"\nclear.m3u8\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=300,RESOLUTION=640x360,AUDIO=\"tracks\"\nother.m3u8\n";
+    const AUDIO_TS: &str = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n\
+        #EXTINF:1,\naudio.ts\n#EXT-X-ENDLIST\n";
+    const CLEAR_TS: &str = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n\
+        #EXTINF:2,\nclear.ts\n#EXT-X-ENDLIST\n";
+    const ENCRYPTED_TS: &str = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:7\n\
+        #EXT-X-KEY:METHOD=AES-128,URI=\"keys/video?token=private\"\n\
+        #EXTINF:2,\nencrypted.ts\n#EXT-X-ENDLIST\n";
 
     #[derive(Default)]
     struct MediaServer {
         inits: AtomicUsize,
         media: AtomicUsize,
         required_origin: Option<HttpOrigin>,
+        deny_key: bool,
     }
 
     impl HttpPort for MediaServer {
@@ -389,6 +429,9 @@ mod tests {
                 let mut final_url = url.clone();
                 let (status, actual, body): (_, _, &'static [u8]) = match url.path() {
                     "/master" => (200, None, MASTER.as_bytes()),
+                    "/master-with-audio" => (200, None, MASTER_WITH_AUDIO.as_bytes()),
+                    "/audio.m3u8" => (200, None, AUDIO_TS.as_bytes()),
+                    "/audio.ts" => (200, None, include_bytes!("fixtures/audio.ts")),
                     "/denied" => {
                         final_url.set_path("/redirected/master.m3u8");
                         (403, None, b"")
@@ -396,6 +439,24 @@ mod tests {
                     "/watch" => {
                         final_url.set_path("/redirected/playlist");
                         (200, None, PLAYLIST.as_bytes())
+                    }
+                    "/clear.m3u8" => (200, None, CLEAR_TS.as_bytes()),
+                    "/encrypted.m3u8" => {
+                        final_url.set_path("/redirected/video.m3u8");
+                        (200, None, ENCRYPTED_TS.as_bytes())
+                    }
+                    "/clear.ts" => (200, None, include_bytes!("fixtures/video.ts")),
+                    "/redirected/encrypted.ts" => {
+                        (200, None, include_bytes!("fixtures/video.ts.aes"))
+                    }
+                    "/redirected/keys/video" => {
+                        assert_eq!(url.query(), Some("token=private"));
+                        assert!(range.is_none());
+                        if self.deny_key {
+                            (403, None, b"")
+                        } else {
+                            (200, None, b"synthetic-key-01")
+                        }
                     }
                     "/redirected/init" => {
                         self.inits.fetch_add(1, Ordering::Relaxed);
@@ -444,6 +505,136 @@ mod tests {
         }
     }
 
+    async fn transfer_ts(
+        root: &std::path::Path,
+        manifest: &str,
+        deny_key: bool,
+    ) -> Result<std::path::PathBuf, VideoError> {
+        let origin = HttpOrigin::parse("https://player.example").unwrap();
+        let engine = VideoEngine::new(
+            Arc::new(MediaServer {
+                required_origin: Some(origin.clone()),
+                deny_key,
+                ..MediaServer::default()
+            }),
+            Arc::new(Meter::default()),
+            root.join("stage"),
+        );
+        let request = VideoRequest {
+            id: DownloadId::from_uuid(uuid::Uuid::nil()),
+            url: Url::parse(manifest).unwrap(),
+            source: VideoSource {
+                format: VideoFormat::Hls,
+                resolution: None,
+                origin: Some(origin),
+                hls_variant: None,
+            },
+            output: root.join("video.mp4.part"),
+            parallelism: 1,
+        };
+        engine
+            .transfer(&request, &Arc::new(AtomicBool::new(false)), &|_| {})
+            .await?;
+        Ok(request.output)
+    }
+
+    #[tokio::test]
+    async fn clear_ts_is_remuxed_to_mp4_without_an_init_segment() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = transfer_ts(directory.path(), "https://example.test/clear.m3u8", false)
+            .await
+            .unwrap();
+
+        assert_eq!(&fs::read(path).await.unwrap()[4..8], b"ftyp");
+    }
+
+    #[tokio::test]
+    async fn paired_variant_keeps_the_selected_video_and_muxes_default_audio() {
+        let directory = tempfile::tempdir().unwrap();
+        let engine = VideoEngine::new(
+            Arc::new(MediaServer::default()),
+            Arc::new(Meter::default()),
+            directory.path().join("stage"),
+        );
+        let url = Url::parse("https://example.test/master-with-audio").unwrap();
+        let variant = url.join("clear.m3u8").unwrap();
+        // The fake rejects requests for the non-default audio and the higher bandwidth variant.
+        let resolutions = engine
+            .resolutions(&url, VideoFormat::Hls, None, Some(&variant))
+            .await
+            .unwrap();
+        let request = VideoRequest {
+            id: DownloadId::from_uuid(uuid::Uuid::nil()),
+            url,
+            source: VideoSource {
+                format: VideoFormat::Hls,
+                resolution: resolutions.last().copied(),
+                origin: None,
+                hls_variant: Some(variant),
+            },
+            output: directory.path().join("paired.mp4.part"),
+            parallelism: 2,
+        };
+
+        engine
+            .transfer(&request, &Arc::new(AtomicBool::new(false)), &|_| {})
+            .await
+            .unwrap();
+
+        let mp4 = fs::read(request.output).await.unwrap();
+        assert!(mp4.windows(4).any(|box_type| box_type == b"avc1"));
+        assert!(mp4.windows(4).any(|box_type| box_type == b"mp4a"));
+    }
+
+    #[tokio::test]
+    async fn paired_variant_cannot_fall_back_to_a_different_child() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = VideoEngine::new(
+            Arc::new(MediaServer::default()),
+            Arc::new(Meter::default()),
+            root.path().join("stage"),
+        );
+        let url = Url::parse("https://example.test/master-with-audio").unwrap();
+        let missing = url.join("missing.m3u8").unwrap();
+
+        let result = engine
+            .resolutions(&url, VideoFormat::Hls, None, Some(&missing))
+            .await;
+
+        assert!(matches!(result, Err(VideoError::ResolutionUnavailable)));
+    }
+
+    #[tokio::test]
+    async fn encrypted_ts_is_remuxed_with_the_authorized_key_and_sequence_iv() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = transfer_ts(
+            directory.path(),
+            "https://example.test/encrypted.m3u8",
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(&fs::read(path).await.unwrap()[4..8], b"ftyp");
+    }
+
+    #[tokio::test]
+    async fn denied_hls_key_reports_access_error_without_the_query() {
+        let directory = tempfile::tempdir().unwrap();
+        let error = transfer_ts(
+            directory.path(),
+            "https://example.test/encrypted.m3u8",
+            true,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(&error, VideoError::KeyAccess {
+            endpoint,
+            source: HttpError::Status(403),
+        } if endpoint == "https://example.test/redirected/keys/video"));
+    }
+
     #[tokio::test]
     async fn retry_keeps_staged_init_and_rejects_a_wrong_response_range() {
         let directory = tempfile::tempdir().unwrap();
@@ -461,6 +652,7 @@ mod tests {
                 format: VideoFormat::Hls,
                 resolution: Some(720),
                 origin: Some(origin),
+                hls_variant: None,
             },
             output: directory.path().join("video.mp4.part"),
             parallelism: 1,
@@ -492,7 +684,7 @@ mod tests {
         let url = Url::parse("https://example.test/master").unwrap();
 
         let offered = engine
-            .resolutions(&url, VideoFormat::Hls, None)
+            .resolutions(&url, VideoFormat::Hls, None, None)
             .await
             .unwrap();
 
@@ -513,9 +705,9 @@ mod tests {
         );
         let url = Url::parse("https://example.test/master").unwrap();
 
-        let missing_origin = engine.resolutions(&url, VideoFormat::Hls, None).await;
+        let missing_origin = engine.resolutions(&url, VideoFormat::Hls, None, None).await;
         let correct_origin = engine
-            .resolutions(&url, VideoFormat::Hls, Some(&origin))
+            .resolutions(&url, VideoFormat::Hls, Some(&origin), None)
             .await;
 
         assert!(matches!(
@@ -539,7 +731,7 @@ mod tests {
         let url = Url::parse("https://example.test/denied?token=secret").unwrap();
 
         let error = engine
-            .resolutions(&url, VideoFormat::Hls, None)
+            .resolutions(&url, VideoFormat::Hls, None, None)
             .await
             .unwrap_err();
 

@@ -1,11 +1,15 @@
 //! File finder modal and preference intents.
 
-use std::time::Instant;
+use std::{collections::BTreeMap, sync::Arc, time::Instant};
 
+use dafa_core::features::downloads::service::DownloadsService;
 use dafa_core::features::file_finder::{FileScan, ManifestKind, ScanResults};
 use dafa_core::features::settings::commands::SetFileFinder;
 use dafa_core::features::settings::model::FileFinderSettings;
-use dafa_core::features::video_downloads::{VideoFormat, VideoSource};
+use dafa_core::features::video_downloads::{HlsPlaylist, HlsRole, VideoFormat, VideoSource};
+use dafa_core::ports::net::HttpOrigin;
+use tokio::{runtime::Handle, task::JoinSet};
+use url::Url;
 
 use super::ViewModel;
 
@@ -13,6 +17,13 @@ pub(super) struct FileFinder {
     pub(super) settings: FileFinderSettings,
     pub(super) scan: FileScan,
     open: bool,
+    playlists: BTreeMap<String, Inspection>,
+    inspections: JoinSet<(String, Option<HttpOrigin>, Option<HlsPlaylist>)>,
+}
+
+struct Inspection {
+    origin: Option<HttpOrigin>,
+    playlist: Option<HlsPlaylist>,
 }
 
 impl FileFinder {
@@ -21,12 +32,81 @@ impl FileFinder {
             settings,
             scan: FileScan::default(),
             open: false,
+            playlists: BTreeMap::new(),
+            inspections: JoinSet::new(),
         }
     }
 
     pub(super) fn refresh(&mut self) {
         if self.settings.images || self.settings.files || self.settings.videos {
             self.scan.refresh(Instant::now());
+        }
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.scan.reset();
+        self.playlists.clear();
+        self.inspections = JoinSet::new();
+    }
+
+    fn poll_hls(&mut self, service: &Arc<DownloadsService>, runtime: &Handle) {
+        const CONCURRENT_INSPECTIONS: usize = 4;
+
+        while let Some(result) = self.inspections.try_join_next() {
+            match result {
+                Ok((url, origin, playlist)) => {
+                    if let Some(entry) = self.playlists.get_mut(&url).filter(|e| e.origin == origin)
+                    {
+                        entry.playlist = playlist;
+                    }
+                }
+                Err(error) => tracing::warn!(%error, "HLS inspection task stopped"),
+            }
+        }
+        let Some(results) = self
+            .scan
+            .results()
+            .filter(|_| self.open && self.settings.videos)
+        else {
+            return;
+        };
+        self.playlists.retain(|url, entry| {
+            results.manifest_kind(url) == Some(ManifestKind::Hls)
+                && results.manifest_origin(url) == entry.origin.as_ref()
+        });
+        for raw in &results.urls {
+            if self.inspections.len() >= CONCURRENT_INSPECTIONS {
+                break;
+            }
+            if results.manifest_kind(raw) != Some(ManifestKind::Hls)
+                || self.playlists.contains_key(raw)
+            {
+                continue;
+            }
+            let Ok(url) = Url::parse(raw) else {
+                continue;
+            };
+            let origin = results.manifest_origin(raw).cloned();
+            self.playlists.insert(
+                raw.clone(),
+                Inspection {
+                    origin: origin.clone(),
+                    playlist: None,
+                },
+            );
+            let service = Arc::clone(service);
+            let raw = raw.clone();
+            self.inspections.spawn_on(
+                async move {
+                    let playlist = service
+                        .inspect_hls(&url, origin.as_ref())
+                        .await
+                        .map_err(|error| tracing::debug!(%error, "could not inspect HLS playlist"))
+                        .ok();
+                    (raw, origin, playlist)
+                },
+                runtime,
+            );
         }
     }
 }
@@ -64,7 +144,7 @@ impl ViewModel {
             return;
         }
         finder.settings = settings;
-        finder.scan.reset();
+        finder.reset();
         finder.refresh();
         self.dispatch(Box::new(SetFileFinder { value: settings }), None);
     }
@@ -88,8 +168,34 @@ impl ViewModel {
         self.browser.finder.scan.in_progress()
     }
 
-    /// Opens the existing download dialog for a selected result.
-    pub fn download_found_file(&mut self, url: String) {
+    pub(super) fn poll_hls(&mut self) {
+        self.browser
+            .finder
+            .poll_hls(&self.downloads_service, &self.runtime);
+    }
+
+    /// Returns an inspected HLS result's role and its verified master, when available.
+    pub fn hls_role(&self, url: &str) -> HlsRole<'_> {
+        let playlists = &self.browser.finder.playlists;
+        HlsPlaylist::role(
+            url,
+            playlists.get(url).and_then(|entry| entry.playlist.as_ref()),
+            playlists
+                .iter()
+                .filter_map(|(url, entry)| Some((url.as_str(), entry.playlist.as_ref()?))),
+        )
+    }
+
+    /// Opens the download dialog for a URL or its verified master and variant.
+    pub fn download_found_file(&mut self, url: String, with_audio: bool) {
+        let (url, hls_variant) = if with_audio {
+            let HlsRole::Media(Some((master, variant))) = self.hls_role(&url) else {
+                return;
+            };
+            (master.to_owned(), Some(variant.clone()))
+        } else {
+            (url, None)
+        };
         let source = self.file_scan_results().and_then(|results| {
             let format = match results.manifest_kind(&url)? {
                 ManifestKind::Hls => VideoFormat::Hls,
@@ -99,8 +205,12 @@ impl ViewModel {
                 format,
                 resolution: None,
                 origin: results.manifest_origin(&url).cloned(),
+                hls_variant,
             })
         });
+        if with_audio && source.is_none() {
+            return;
+        }
         self.close_file_finder();
         self.push_pending(url, source);
     }
@@ -108,5 +218,10 @@ impl ViewModel {
     /// Gives the composition root access to the headless scan session.
     pub(crate) fn file_scan(&mut self) -> &mut FileScan {
         &mut self.browser.finder.scan
+    }
+
+    /// Clears results when the native browser is removed.
+    pub(crate) fn reset_file_finder(&mut self) {
+        self.browser.finder.reset();
     }
 }

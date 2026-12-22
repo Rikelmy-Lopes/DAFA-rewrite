@@ -280,14 +280,15 @@ mod tests {
     }
 
     #[test]
-    fn restore_keeps_the_selected_video_resolution_and_origin() {
+    fn restore_keeps_the_selected_video_resolution_origin_and_variant() {
         let (_directory, store) = store();
         let mut queue = Queue::new();
         let mut item = download(1, DownloadState::Paused, 10);
         let source = VideoSource {
-            format: crate::features::video_downloads::VideoFormat::Dash,
+            format: crate::features::video_downloads::VideoFormat::Hls,
             resolution: Some(720),
             origin: crate::ports::net::HttpOrigin::parse("https://player.example"),
+            hls_variant: Some(url::Url::parse("https://cdn.example/video.m3u8").unwrap()),
         };
         item.video = Some(source.clone());
         queue.add(item);
@@ -304,6 +305,7 @@ mod tests {
             serde_json::from_str(r#"{"format":"hls","resolution":720}"#).unwrap();
 
         assert_eq!(source.origin, None);
+        assert_eq!(source.hls_variant, None);
     }
 
     #[test]
