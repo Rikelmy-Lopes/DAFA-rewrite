@@ -11,12 +11,12 @@ use hls_transmux::crypto::key::{KeySession, KeySessionOptions};
 use hls_transmux::crypto::resource::ResourceOptions;
 use hls_transmux::playlist::{InputId, PlaylistContext};
 use hls_transmux::{
-    parse_playlist_snapshot, HlsInput, HlsInputs, KeyedInput, KeyedInputs, KeyedPrepareOptions,
-    KeyedPreparedTransmux, KeyedSessionError, KeyedSessionErrorKind, PrepareOptions, PreparedInfo,
-    PreparedTransmux, Source, SourceLocation, TextResource,
+    parse_playlist_snapshot, FileOutputOptions, HlsInput, HlsInputs, KeyedInput, KeyedInputs,
+    KeyedPrepareOptions, KeyedPreparedTransmux, KeyedSessionError, KeyedSessionErrorKind,
+    OutputFormat, PrepareOptions, PreparedInfo, PreparedTransmux, Source, SourceLocation,
+    TextResource,
 };
-use tokio::fs::{self, File};
-use tokio::io::AsyncWriteExt;
+use tokio::fs;
 
 use super::keys::{Clock, Keys};
 use super::manifest::{cancelled, check_cancel};
@@ -51,25 +51,7 @@ pub(super) async fn write_mp4(
     {
         return Err(VideoError::Unsupported);
     }
-    if let Some(parent) = output
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        fs::create_dir_all(parent).await?;
-    }
-    let mut output = File::create(output).await?;
-    match prepared {
-        Prepared::Clear(prepared) => {
-            prepared.write_to(&mut output).await?;
-        }
-        Prepared::Keyed(prepared) => {
-            prepared.write_to(&mut output).await?;
-        }
-    }
-    output.flush().await?;
-    output.sync_all().await?;
-    check_cancel(cancel)?;
-    Ok(output.metadata().await?.len())
+    prepared.finalize(output, cancel).await
 }
 
 enum Prepared {
@@ -83,6 +65,34 @@ impl Prepared {
             Self::Clear(prepared) => prepared.info(),
             Self::Keyed(prepared) => prepared.info(),
         }
+    }
+
+    async fn finalize(self, output: &Path, cancel: &AtomicBool) -> Result<u64, VideoError> {
+        let output = std::path::absolute(output)?;
+        let parent = output.parent().ok_or(VideoError::Invalid)?;
+        let filename = output.file_name().ok_or(VideoError::Invalid)?;
+        fs::create_dir_all(parent).await?;
+
+        // The finalizer can leave an intermediate file on failure; keep it out of the destination.
+        let scratch = tempfile::tempdir_in(parent)?;
+        let path = scratch.path().join(filename);
+        // Finalize to a classic MP4 for players that struggle with separate track fragments.
+        let options = FileOutputOptions::default().with_format(OutputFormat::StreamingMp4);
+        match self {
+            Self::Clear(prepared) => {
+                prepared.write_to_file(&path, options).await?;
+            }
+            Self::Keyed(prepared) => {
+                prepared.write_to_file(&path, options).await?;
+            }
+        }
+        let file = fs::OpenOptions::new().write(true).open(&path).await?;
+        let size = file.metadata().await?.len();
+        file.sync_all().await?;
+        drop(file);
+        check_cancel(cancel)?;
+        fs::rename(path, output).await?;
+        Ok(size)
     }
 }
 

@@ -387,6 +387,9 @@ mod tests {
         #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"tracks\",NAME=\"English\",DEFAULT=YES,URI=\"audio.m3u8\"\n\
         #EXT-X-STREAM-INF:BANDWIDTH=100,RESOLUTION=640x360,AUDIO=\"tracks\"\nclear.m3u8\n\
         #EXT-X-STREAM-INF:BANDWIDTH=300,RESOLUTION=640x360,AUDIO=\"tracks\"\nother.m3u8\n";
+    const KEYED_MASTER_WITH_AUDIO: &str = "#EXTM3U\n\
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"tracks\",NAME=\"English\",DEFAULT=YES,URI=\"audio.m3u8\"\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=100,AUDIO=\"tracks\"\nencrypted.m3u8\n";
     const AUDIO_TS: &str = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n\
         #EXTINF:1,\naudio.ts\n#EXT-X-ENDLIST\n";
     const CLEAR_TS: &str = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n\
@@ -430,6 +433,7 @@ mod tests {
                 let (status, actual, body): (_, _, &'static [u8]) = match url.path() {
                     "/master" => (200, None, MASTER.as_bytes()),
                     "/master-with-audio" => (200, None, MASTER_WITH_AUDIO.as_bytes()),
+                    "/keyed-master-with-audio" => (200, None, KEYED_MASTER_WITH_AUDIO.as_bytes()),
                     "/audio.m3u8" => (200, None, AUDIO_TS.as_bytes()),
                     "/audio.ts" => (200, None, include_bytes!("fixtures/audio.ts")),
                     "/denied" => {
@@ -584,6 +588,7 @@ mod tests {
         let mp4 = fs::read(request.output).await.unwrap();
         assert!(mp4.windows(4).any(|box_type| box_type == b"avc1"));
         assert!(mp4.windows(4).any(|box_type| box_type == b"mp4a"));
+        assert!(!mp4.windows(4).any(|box_type| box_type == b"moof"));
     }
 
     #[tokio::test]
@@ -616,6 +621,23 @@ mod tests {
         .unwrap();
 
         assert_eq!(&fs::read(path).await.unwrap()[4..8], b"ftyp");
+    }
+
+    #[tokio::test]
+    async fn keyed_master_with_separate_audio_writes_a_classic_mp4() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = transfer_ts(
+            directory.path(),
+            "https://example.test/keyed-master-with-audio",
+            false,
+        )
+        .await
+        .unwrap();
+
+        let mp4 = fs::read(path).await.unwrap();
+        assert!(mp4.windows(4).any(|box_type| box_type == b"avc1"));
+        assert!(mp4.windows(4).any(|box_type| box_type == b"mp4a"));
+        assert!(!mp4.windows(4).any(|box_type| box_type == b"moof"));
     }
 
     #[tokio::test]
