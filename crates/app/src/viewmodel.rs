@@ -639,8 +639,8 @@ impl ViewModel {
     }
 }
 
-/// Returns the filename a URL suggests, for the confirmation preview.
-fn preview_name(url: &str) -> String {
+/// Returns the filename a URL suggests before resolving the download.
+pub(crate) fn preview_name(url: &str) -> String {
     Url::parse(url)
         .ok()
         .and_then(|parsed| filename_from_url(&parsed))

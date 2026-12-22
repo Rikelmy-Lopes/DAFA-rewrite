@@ -186,16 +186,8 @@ impl ViewModel {
         )
     }
 
-    /// Opens the download dialog for a URL or its verified master and variant.
-    pub fn download_found_file(&mut self, url: String, with_audio: bool) {
-        let (url, hls_variant) = if with_audio {
-            let HlsRole::Media(Some((master, variant))) = self.hls_role(&url) else {
-                return;
-            };
-            (master.to_owned(), Some(variant.clone()))
-        } else {
-            (url, None)
-        };
+    /// Opens the download dialog for the selected URL.
+    pub fn download_found_file(&mut self, url: String) {
         let source = self.file_scan_results().and_then(|results| {
             let format = match results.manifest_kind(&url)? {
                 ManifestKind::Hls => VideoFormat::Hls,
@@ -205,12 +197,9 @@ impl ViewModel {
                 format,
                 resolution: None,
                 origin: results.manifest_origin(&url).cloned(),
-                hls_variant,
+                hls_variant: None,
             })
         });
-        if with_audio && source.is_none() {
-            return;
-        }
         self.close_file_finder();
         self.push_pending(url, source);
     }

@@ -1,13 +1,15 @@
 //! File finder modal controls and results.
 
-use std::{borrow::Cow, num::NonZeroU32};
+use std::num::NonZeroU32;
 
 use dafa_core::features::file_finder::{ManifestKind, ScanCoverage};
 use dafa_core::features::video_downloads::HlsRole;
 use eframe::egui;
-use url::Url;
 
-use crate::viewmodel::ViewModel;
+use crate::{
+    theme::Theme,
+    viewmodel::{preview_name, ViewModel},
+};
 
 /// Shows the file finder and handles changes to filters or the selected URL.
 pub fn show(view_model: &mut ViewModel, context: &egui::Context) {
@@ -19,18 +21,20 @@ pub fn show(view_model: &mut ViewModel, context: &egui::Context) {
         let size = context.content_rect().size();
         ui.set_width((size.x * 0.8).min(600.0));
         ui.heading(view_model.file_finder_label());
-        ui.checkbox(
-            &mut settings.images,
-            view_model.translate("browser.find_files.images"),
-        );
-        ui.checkbox(
-            &mut settings.files,
-            view_model.translate("browser.find_files.files"),
-        );
-        ui.checkbox(
-            &mut settings.videos,
-            view_model.translate("browser.find_files.videos"),
-        );
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(
+                &mut settings.images,
+                view_model.translate("browser.find_files.images"),
+            );
+            ui.checkbox(
+                &mut settings.files,
+                view_model.translate("browser.find_files.files"),
+            );
+            ui.checkbox(
+                &mut settings.videos,
+                view_model.translate("browser.find_files.videos"),
+            );
+        });
         ui.horizontal(|ui| {
             let label = ui.label(view_model.translate("browser.find_files.depth"));
             ui.add(
@@ -53,14 +57,14 @@ pub fn show(view_model: &mut ViewModel, context: &egui::Context) {
         settings.depth = depth;
     }
     view_model.set_file_finder_settings(settings);
-    if let Some((url, with_audio)) = selected {
-        view_model.download_found_file(url, with_audio);
+    if let Some(url) = selected {
+        view_model.download_found_file(url);
     } else if close || modal.should_close() {
         view_model.close_file_finder();
     }
 }
 
-fn show_results(ui: &mut egui::Ui, view_model: &ViewModel, height: f32) -> Option<(String, bool)> {
+fn show_results(ui: &mut egui::Ui, view_model: &ViewModel, height: f32) -> Option<String> {
     let settings = view_model.file_finder_settings();
     if !settings.images && !settings.files && !settings.videos {
         ui.label(view_model.translate("browser.find_files.no_filters"));
@@ -82,46 +86,81 @@ fn show_results(ui: &mut egui::Ui, view_model: &ViewModel, height: f32) -> Optio
     if let Some(status) = status {
         ui.label(view_model.translate(status));
     }
-    let row_height = ui
-        .text_style_height(&egui::TextStyle::Body)
-        .max(ui.spacing().interact_size.y);
-    let layout = egui::Layout::top_down_justified(egui::Align::Min);
-    ui.with_layout(layout, |ui| {
-        egui::ScrollArea::vertical()
-            .max_height(height)
-            .auto_shrink([false, true])
-            .show_rows(ui, row_height, results.urls.len(), |ui, rows| {
-                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                let mut selected = None;
-                for url in &results.urls[rows] {
-                    let action = ui.horizontal(|ui| match results.manifest_kind(url) {
-                        Some(ManifestKind::Hls) => show_hls_result(ui, view_model, url),
-                        kind => {
-                            let label = url_label(url);
-                            let label = if kind == Some(ManifestKind::Dash) {
-                                Cow::Owned(
-                                    view_model
-                                        .translate("browser.find_files.dash_manifest")
-                                        .replace("{url}", &label),
-                                )
-                            } else {
-                                label
-                            };
-                            ui.link(label).on_hover_text(url).clicked().then_some(false)
-                        }
-                    });
-                    if let Some(with_audio) = action.inner {
-                        selected = Some((url.clone(), with_audio));
-                    }
+    let theme = Theme::for_dark(ui.visuals().dark_mode);
+    let row_height = ui.text_style_height(&egui::TextStyle::Small)
+        + ui.text_style_height(&egui::TextStyle::Body)
+        + 3.0 * theme.spacing.xs;
+    egui::ScrollArea::vertical()
+        .max_height(height)
+        .auto_shrink([false, true])
+        .show_rows(ui, row_height, results.urls.len(), |ui, rows| {
+            let mut selected = None;
+            for url in &results.urls[rows] {
+                let (detail, downloadable) = match results.manifest_kind(url) {
+                    Some(ManifestKind::Hls) => hls_detail(view_model, url),
+                    Some(ManifestKind::Dash) => (
+                        Some(view_model.translate("browser.find_files.dash_manifest")),
+                        true,
+                    ),
+                    None => (None, true),
+                };
+                let mut filename = preview_name(url);
+                if let Some(detail) = detail {
+                    filename = format!("{filename} · {detail}");
                 }
-                selected
-            })
-            .inner
-    })
-    .inner
+                if show_result(ui, &theme, url, &filename, row_height, downloadable) {
+                    selected = Some(url.clone());
+                }
+            }
+            selected
+        })
+        .inner
 }
 
-fn show_hls_result(ui: &mut egui::Ui, view_model: &ViewModel, url: &str) -> Option<bool> {
+fn show_result(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    url: &str,
+    filename: &str,
+    row_height: f32,
+    downloadable: bool,
+) -> bool {
+    let sense = if downloadable {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, mut response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), row_height), sense);
+    let mut border = theme.palette.border;
+    if downloadable {
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, filename));
+        if response.contains_pointer() || response.has_focus() {
+            border = theme.palette.accent;
+        }
+        response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    ui.painter().rect_stroke(
+        rect,
+        egui::CornerRadius::same(theme.shape.corner),
+        egui::Stroke::new(theme.shape.border, border),
+        egui::StrokeKind::Inside,
+    );
+    let content = rect.shrink2(egui::vec2(theme.spacing.md, theme.spacing.xs));
+    let mut row_ui = ui.new_child(egui::UiBuilder::new().max_rect(content));
+    row_ui.spacing_mut().item_spacing.y = theme.spacing.xs;
+    row_ui.add(
+        egui::Label::new(egui::RichText::new(url).small().color(theme.palette.muted))
+            .truncate()
+            .selectable(false),
+    );
+    row_ui.add(egui::Label::new(filename).truncate().selectable(false));
+    response
+        .on_hover_text(format!("{url}\n{filename}"))
+        .clicked()
+}
+
+fn hls_detail(view_model: &ViewModel, url: &str) -> (Option<String>, bool) {
     let role = view_model.hls_role(url);
     let key = match role {
         HlsRole::Master(Some(_)) => "browser.find_files.hls_master_audio",
@@ -131,45 +170,12 @@ fn show_hls_result(ui: &mut egui::Ui, view_model: &ViewModel, url: &str) -> Opti
         HlsRole::Subtitles => "browser.find_files.hls_subtitles",
         HlsRole::Unknown => "browser.find_files.hls_manifest",
     };
-    let mut kind = view_model.translate(key);
+    let mut detail = view_model.translate(key);
     if let HlsRole::Master(Some(name)) = role {
-        kind = kind.replace("{language}", name);
+        detail = detail.replace("{language}", name);
     }
-    let label = format!("{kind}: {}", url_label(url));
-    if matches!(role, HlsRole::Audio | HlsRole::Subtitles) {
-        ui.label(label).on_hover_text(url);
-        return None;
-    }
-    let with_audio = matches!(role, HlsRole::Media(Some(_)))
-        && ui
-            .button(view_model.translate("browser.find_files.hls_download_with_audio"))
-            .clicked();
-    let direct = ui.link(label).on_hover_text(url).clicked();
-    (with_audio || direct).then_some(with_audio)
-}
-
-fn url_label(url: &str) -> Cow<'_, str> {
-    const ORIGIN_CHARS: usize = 30;
-    const FILENAME_CHARS: usize = 23;
-    const LABEL_CHARS: usize = ORIGIN_CHARS + 3 + FILENAME_CHARS;
-
-    if url.chars().nth(LABEL_CHARS).is_none() {
-        return Cow::Borrowed(url);
-    }
-    let Ok(parsed) = Url::parse(url) else {
-        return Cow::Borrowed(url);
-    };
-    let origin = parsed.origin().ascii_serialization();
-    let filename = parsed
-        .path_segments()
-        .and_then(|mut segments| segments.rfind(|segment| !segment.is_empty()))
-        .unwrap_or_default();
-    // Keep the extension visible when the filename is long.
-    let start = filename
-        .char_indices()
-        .rev()
-        .nth(FILENAME_CHARS - 1)
-        .map_or(0, |(index, _)| index);
-    let filename = &filename[start..];
-    Cow::Owned(format!("{origin:.ORIGIN_CHARS$}...{filename}"))
+    (
+        Some(detail),
+        !matches!(role, HlsRole::Audio | HlsRole::Subtitles),
+    )
 }

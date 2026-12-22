@@ -253,13 +253,21 @@ mod tests {
             "browser.find_files.hls_media",
             "browser.find_files.hls_audio",
             "browser.find_files.hls_subtitles",
-            "browser.find_files.hls_download_with_audio",
-            "browser.find_files.dash_manifest",
             "browser.find_files.failed",
             "browser.find_files.close",
         ] {
             assert!(catalog.translate(key).is_ok(), "missing key: {key}");
         }
+    }
+
+    #[test]
+    fn file_finder_dash_detail_does_not_include_a_url_placeholder() {
+        let catalog = Catalog::english().expect("embedded catalog loads");
+
+        assert_eq!(
+            catalog.translate("browser.find_files.dash_manifest"),
+            Ok("DASH manifest (file only)")
+        );
     }
 
     #[test]
