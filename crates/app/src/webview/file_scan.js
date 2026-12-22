@@ -77,13 +77,14 @@
             const scheme = call(protocol, url);
             if (scheme !== "http:" && scheme !== "https:") return;
             if (pattern && !call(exec, pattern, call(pathname, url))) return;
+            const value = call(href, url);
+            if (call(seenHas, seen, value)) return;
             if (++candidates > maxCandidates) {
                 gaps |= candidateLimit;
                 stopped = true;
                 return;
             }
-            const value = call(href, url);
-            if (call(seenHas, seen, value)) return;
+            call(seenAdd, seen, value);
             if (urls.length >= maxUrls) {
                 gaps |= urlLimit;
                 return;
@@ -95,7 +96,6 @@
                 return;
             }
             size += written + 1;
-            call(seenAdd, seen, value);
             urls[urls.length] = value;
         }
 

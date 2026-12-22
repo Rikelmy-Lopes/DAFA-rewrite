@@ -126,6 +126,14 @@ impl FileScan {
         });
     }
 
+    /// Requeues a dispatch while the adapter is still finishing an older scan.
+    pub fn dispatch_deferred(&mut self, id: ScanId, now: Instant) {
+        if matches!(self.phase, Some(Phase::Queued(waiting)) if waiting == id) {
+            self.phase = None;
+            self.scheduled.get_or_insert(now);
+        }
+    }
+
     /// Reports rejection by the adapter immediately.
     pub fn dispatch_failed(&mut self, id: ScanId) {
         if matches!(self.phase, Some(Phase::Queued(waiting)) if waiting == id) {
@@ -472,6 +480,29 @@ mod tests {
         scan.reopen(now);
 
         assert_ne!(scan.next(now).unwrap(), rejected);
+    }
+
+    #[test]
+    fn filter_change_retries_when_the_previous_scan_keeps_the_adapter_busy() {
+        let now = Instant::now();
+        let mut scan = FileScan::default();
+        let old = start(&mut scan, now, 1);
+        scan.reset();
+        scan.refresh(now);
+        let deferred = scan.next(now).unwrap();
+
+        scan.dispatch_deferred(deferred, now);
+        assert!(scan.in_progress());
+        let retry = scan.next(now).unwrap();
+        scan.accepted(retry, 1, now);
+        scan.reply(old, 0, now, files("https://example.test/old.png"));
+        scan.reply(retry, 0, now, files("https://example.test/new.zip"));
+        scan.advance(now);
+
+        assert_eq!(
+            scan.results().unwrap().urls,
+            ["https://example.test/new.zip"]
+        );
     }
 
     #[test]

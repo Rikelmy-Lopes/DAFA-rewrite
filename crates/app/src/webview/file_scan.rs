@@ -55,16 +55,16 @@ impl Document {
         self.revision.get() == revision && self.attached()
     }
 
+    pub(super) fn is_busy(&self) -> bool {
+        self.evaluating.get() || self.evaluations.get() >= MAX_DOCUMENTS
+    }
+
     pub(super) fn begin(self: &Rc<Self>) -> Result<Evaluation, String> {
-        let active = self.evaluations.get();
-        if !self.ready.get()
-            || !self.attached()
-            || active >= MAX_DOCUMENTS
-            || self.evaluating.replace(true)
-        {
+        if !self.ready.get() || !self.attached() || self.is_busy() {
             return Err("scanner document is loading or busy".into());
         }
-        self.evaluations.set(active + 1);
+        self.evaluating.set(true);
+        self.evaluations.set(self.evaluations.get() + 1);
         Ok(Evaluation(Rc::clone(self)))
     }
 
