@@ -2,9 +2,10 @@
 
 use std::time::Instant;
 
-use dafa_core::features::file_finder::{FileScan, ScanResults};
+use dafa_core::features::file_finder::{FileScan, ManifestKind, ScanResults};
 use dafa_core::features::settings::commands::SetFileFinder;
 use dafa_core::features::settings::model::FileFinderSettings;
+use dafa_core::features::video_downloads::{VideoFormat, VideoSource};
 
 use super::ViewModel;
 
@@ -89,8 +90,19 @@ impl ViewModel {
 
     /// Opens the existing download dialog for a selected result.
     pub fn download_found_file(&mut self, url: String) {
+        let source = self.file_scan_results().and_then(|results| {
+            let format = match results.manifest_kind(&url)? {
+                ManifestKind::Hls => VideoFormat::Hls,
+                ManifestKind::Dash => VideoFormat::Dash,
+            };
+            Some(VideoSource {
+                format,
+                resolution: None,
+                origin: results.manifest_origin(&url).cloned(),
+            })
+        });
         self.close_file_finder();
-        self.push_pending(url);
+        self.push_pending(url, source);
     }
 
     /// Gives the composition root access to the headless scan session.

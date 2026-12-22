@@ -177,6 +177,7 @@ pub fn bootstrap() -> Result<Bootstrap, ComposeError> {
     let downloads = Arc::new(DownloadsService::new(DownloadsPorts {
         state: Arc::new(state_store),
         segments: Arc::new(segment_store),
+        video_segments_dir: paths.video_segments_dir(),
         http: Arc::new(ReqwestHttp::new()?),
         storage: Arc::new(StdStorage),
         probe: Arc::new(StdProbe),

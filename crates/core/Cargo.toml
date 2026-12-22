@@ -16,11 +16,15 @@ thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 tracing-appender.workspace = true
-url.workspace = true
 percent-encoding.workspace = true
 uuid.workspace = true
 time.workspace = true
 bytes.workspace = true
+futures-util = "0.3"
+hls-transmux = { version = "0.10", default-features = false }
+m3u8-rs = "6"
+roxmltree = "0.21"
+url = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
 tempfile = "3"

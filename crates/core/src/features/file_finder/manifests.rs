@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use url::Url;
 
 use crate::features::downloads::url::is_http_source;
+use crate::ports::net::HttpOrigin;
 
 const MAX_MANIFESTS: usize = 64;
 const MAX_URL_BYTES: usize = 4096;
@@ -47,9 +48,10 @@ impl ManifestKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Manifest {
     pub(super) kind: ManifestKind,
+    pub(super) origin: Option<HttpOrigin>,
     from_content_type: bool,
 }
 
@@ -62,6 +64,7 @@ fn classify(raw: &str, content_type: &str) -> Option<(Url, Manifest)> {
         url,
         Manifest {
             kind,
+            origin: None,
             from_content_type: mime.is_some(),
         },
     ))
@@ -139,6 +142,17 @@ impl ManifestCapture {
 
     /// Records a manifest response attributed to the active document.
     pub fn observe(&mut self, document: CaptureId, raw: &str, content_type: &str) {
+        self.observe_with_origin(document, raw, content_type, None);
+    }
+
+    /// Records a manifest and its attributed browser origin.
+    pub fn observe_with_origin(
+        &mut self,
+        document: CaptureId,
+        raw: &str,
+        content_type: &str,
+        origin: Option<HttpOrigin>,
+    ) {
         if !self.accepts(document) {
             return;
         }
@@ -146,7 +160,7 @@ impl ManifestCapture {
             self.mark_incomplete(ManifestCaptureGap::UrlSizeLimit);
             return;
         }
-        let Some((url, manifest)) = classify(raw, content_type) else {
+        let Some((url, mut manifest)) = classify(raw, content_type) else {
             return;
         };
         if url.as_str().len() > MAX_URL_BYTES {
@@ -157,11 +171,15 @@ impl ManifestCapture {
             self.mark_incomplete(ManifestCaptureGap::ManifestLimit);
             return;
         }
-        let changed = match self.manifests.get(url.as_str()) {
-            Some(previous) if previous.from_content_type && !manifest.from_content_type => false,
-            previous => previous != Some(&manifest),
-        };
-        if changed {
+        let previous = self.manifests.get(url.as_str());
+        manifest.origin = origin.or_else(|| previous.and_then(|entry| entry.origin.clone()));
+        if let Some(previous) = previous.filter(|entry| entry.from_content_type) {
+            if !manifest.from_content_type {
+                manifest.kind = previous.kind;
+                manifest.from_content_type = true;
+            }
+        }
+        if previous != Some(&manifest) {
             self.manifests.insert(url.into(), manifest);
             self.changed();
         }

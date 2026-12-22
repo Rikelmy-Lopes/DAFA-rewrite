@@ -14,25 +14,10 @@ use thiserror::Error;
 
 pub use engine::{RetryPolicy, TransferEngine, TransferOutcome, TransferRequest};
 
-use crate::dispatch::BoxFuture;
 use crate::ids::DownloadId;
 use crate::ports::fs::StorageError;
 use crate::ports::net::HttpError;
-
-/// Applies backpressure to a running transfer.
-pub trait Pacing: Send + Sync {
-    /// Waits until `bytes` may be transferred for one download.
-    fn pace<'a>(&'a self, id: DownloadId, bytes: u64) -> BoxFuture<'a, ()>;
-
-    /// Waits for permission to transfer a nonzero portion of the requested bytes.
-    fn grant<'a>(&'a self, id: DownloadId, requested: NonZeroUsize) -> BoxFuture<'a, NonZeroUsize> {
-        Box::pin(async move {
-            self.pace(id, u64::try_from(requested.get()).unwrap_or(u64::MAX))
-                .await;
-            requested
-        })
-    }
-}
+pub use crate::ports::net::Pacing;
 
 async fn granted_length(
     pacing: Option<&dyn Pacing>,
@@ -203,6 +188,14 @@ pub enum TransferError {
     /// The user cancelled the transfer.
     #[error("transfer cancelled")]
     Cancelled,
+    /// A video transfer failed with a diagnostic and a UI translation key.
+    #[error("video transfer failed: {diagnostic}")]
+    Video {
+        /// Localized message shown in the Downloads tab.
+        message_key: &'static str,
+        /// Technical cause rendered in the log.
+        diagnostic: String,
+    },
 }
 
 /// Polls cancellation while awaiting transfer work, dropping the work on cancel.
@@ -236,6 +229,7 @@ impl TransferError {
             Self::Http(HttpError::Status(status)) => *status >= 500 || *status == 429,
             Self::Http(HttpError::Body(_) | HttpError::UnexpectedHtml)
             | Self::Storage(_)
+            | Self::Video { .. }
             | Self::Cancelled => false,
         }
     }

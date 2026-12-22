@@ -45,6 +45,7 @@ mod use_cases;
 #[cfg(test)]
 mod test_support;
 
+use crate::features::video_downloads::{VideoEngine, VideoSource};
 pub use handlers::{command_ids, register_handlers};
 
 /// Ports and settings that the downloads service needs.
@@ -53,6 +54,8 @@ pub struct DownloadsPorts {
     pub state: Arc<dyn DownloadStatePersistence>,
     /// Segment persistence.
     pub segments: Arc<dyn SegmentPersistence>,
+    /// Directory for per-job video staging.
+    pub video_segments_dir: PathBuf,
     /// HTTP transport.
     pub http: Arc<dyn HttpPort>,
     /// Byte storage.
@@ -82,6 +85,10 @@ pub struct DownloadView {
     pub id: DownloadId,
     /// Source URL.
     pub source_url: String,
+    /// Selected video source, if this is a manifest download.
+    pub video: Option<VideoSource>,
+    /// Whether the running video job is writing the final MP4.
+    pub finalizing: bool,
     /// Resolved file name.
     pub filename: String,
     /// Destination file path.
@@ -128,6 +135,8 @@ impl From<&Download> for DownloadView {
         Self {
             id: download.id,
             source_url: download.source_url.to_string(),
+            video: download.video.clone(),
+            finalizing: false,
             filename: download.filename.clone(),
             destination: download.destination.clone(),
             state: download.state,
@@ -150,8 +159,23 @@ impl From<&Download> for DownloadView {
 pub struct DownloadPreview {
     /// Final filename inside the destination directory.
     pub filename: String,
-    /// Total size reported by the server.
-    pub total_size: Option<u64>,
+    /// Metadata specific to the type of download.
+    pub kind: DownloadPreviewKind,
+}
+
+/// Source-specific metadata resolved before queueing a download.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DownloadPreviewKind {
+    /// A direct-file download.
+    File {
+        /// Total size reported by the server.
+        total_size: Option<u64>,
+    },
+    /// An HLS or DASH video download.
+    Video {
+        /// Available resolutions in ascending order, if declared.
+        resolutions: Vec<u32>,
+    },
 }
 
 /// Outcome of restoring the queue at startup.
@@ -194,12 +218,18 @@ impl DownloadsService {
         .with_checkpoint(Arc::clone(&checkpoint) as Arc<dyn SegmentCheckpoint>)
         .with_resume(checkpoint as Arc<dyn ResumeSource>)
         .with_pacing(Arc::clone(&ports.bandwidth) as Arc<dyn Pacing>);
+        let video = VideoEngine::new(
+            ports.http.clone(),
+            ports.bandwidth.clone(),
+            ports.video_segments_dir,
+        );
         let shared = Shared {
             queue: Mutex::new(Queue::new()),
             max_concurrent: AtomicU32::new(ports.max_concurrent.max(1)),
             state: ports.state,
             segments: ports.segments,
             engine,
+            video,
             http: ports.http,
             storage: ports.storage,
             probe: ports.probe,
@@ -210,7 +240,9 @@ impl DownloadsService {
             segment_count: AtomicU32::new(ports.segment_count.max(1)),
             bandwidth: ports.bandwidth,
             activities: Mutex::new(HashMap::new()),
+            finalizing: Mutex::new(std::collections::HashSet::new()),
             cancels: Mutex::new(HashMap::new()),
+            removing_video: Mutex::new(std::collections::HashSet::new()),
             next_run: AtomicU64::new(0),
             shutting_down: AtomicBool::new(false),
             tasks: Mutex::new(Vec::new()),
@@ -346,6 +378,11 @@ impl DownloadsService {
             Ok(())
         } else if let Some(retry) = any.downcast_ref::<RetryDownload>() {
             self.retry(retry.id)?;
+            Ok(())
+        } else if let Some(retry) =
+            any.downcast_ref::<crate::features::downloads::commands::RetryVideoDownload>()
+        {
+            self.retry_video(retry.id, retry.resolution)?;
             Ok(())
         } else if let Some(remove) = any.downcast_ref::<RemoveDownload>() {
             self.remove(remove.id).await?;

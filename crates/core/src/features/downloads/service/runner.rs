@@ -1,6 +1,6 @@
 //! Shared service state and background transfer lifecycle.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,6 +15,7 @@ use crate::features::downloads::events::{
     DownloadCompleted, DownloadFailed, DownloadPaused, DownloadStarted, QueueChanged,
 };
 use crate::features::downloads::model::download::Download;
+use crate::features::downloads::model::progress::Progress;
 use crate::features::downloads::model::queue::Queue;
 use crate::features::downloads::model::segment::split;
 use crate::features::downloads::model::state::DownloadState;
@@ -26,6 +27,7 @@ use crate::features::downloads::transfer::{
     ProgressListener, ProgressUpdate, SharedConcurrency, TransferEngine, TransferError,
     TransferOutcome, TransferRequest,
 };
+use crate::features::video_downloads::{VideoEngine, VideoError, VideoProgress, VideoRequest};
 use crate::ids::{DownloadId, IdSource};
 use crate::logging::{format_error_chain, redact_url};
 use crate::ports::fs::{StorageError, StoragePort};
@@ -38,6 +40,7 @@ pub(super) struct Shared {
     pub(super) state: Arc<dyn DownloadStatePersistence>,
     pub(super) segments: Arc<dyn SegmentPersistence>,
     pub(super) engine: TransferEngine,
+    pub(super) video: VideoEngine,
     pub(super) http: Arc<dyn HttpPort>,
     pub(super) storage: Arc<dyn StoragePort>,
     pub(super) probe: Arc<dyn FileProbe>,
@@ -48,7 +51,9 @@ pub(super) struct Shared {
     pub(super) segment_count: AtomicU32,
     pub(super) bandwidth: Arc<BandwidthGovernor>,
     pub(super) activities: Mutex<HashMap<DownloadId, Arc<SharedConcurrency>>>,
+    pub(super) finalizing: Mutex<HashSet<DownloadId>>,
     pub(super) cancels: Mutex<HashMap<DownloadId, CancelHandle>>,
+    pub(super) removing_video: Mutex<HashSet<DownloadId>>,
     pub(super) next_run: AtomicU64,
     pub(super) shutting_down: AtomicBool,
     pub(super) tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -69,9 +74,24 @@ pub(super) struct CancelHandle {
 /// Transfer parameters registered with the service before work starts.
 pub(super) struct PreparedRun {
     run: RunId,
-    pub(super) request: TransferRequest,
+    request: RunRequest,
     cancel: Arc<AtomicBool>,
     completion: oneshot::Sender<()>,
+}
+
+enum RunRequest {
+    File(TransferRequest),
+    Video(VideoRequest, time::Duration),
+}
+
+#[cfg(test)]
+impl PreparedRun {
+    pub(super) fn file_request(&self) -> Option<&TransferRequest> {
+        match &self.request {
+            RunRequest::File(request) => Some(request),
+            RunRequest::Video(..) => None,
+        }
+    }
 }
 
 /// Mirrors engine progress into the in-memory queue so queries stay current.
@@ -99,12 +119,26 @@ impl Shared {
                 view.segments_max = activity.configured();
             }
         }
+        view.finalizing = download.state == DownloadState::Running
+            && self
+                .finalizing
+                .lock()
+                .is_ok_and(|active| active.contains(&download.id));
         view
     }
 
     pub(super) fn forget_activity(&self, id: DownloadId) {
         if let Ok(mut activities) = self.activities.lock() {
             activities.remove(&id);
+        }
+        if let Ok(mut active) = self.finalizing.lock() {
+            active.remove(&id);
+        }
+    }
+
+    pub(super) async fn remove_video_staging(&self, id: DownloadId) {
+        if let Err(error) = self.video.remove_staging(id).await {
+            tracing::warn!(id = %id, %error, "video staging could not be removed");
         }
     }
 
@@ -226,6 +260,57 @@ impl Shared {
                 return None;
             }
         };
+        let concurrency = Arc::new(SharedConcurrency::new(download.segment_count.max(1)));
+        let request = match download.video.clone() {
+            Some(source) => RunRequest::Video(
+                VideoRequest {
+                    id,
+                    source,
+                    url: download.source_url.clone(),
+                    output: download.part_path(),
+                    parallelism: download.segment_count,
+                },
+                download.progress.elapsed(),
+            ),
+            None => RunRequest::File(self.prepare_file(download, concurrency.clone())),
+        };
+        let run = RunId(self.next_run.fetch_add(1, Ordering::Relaxed) + 1);
+        let cancel = Arc::new(AtomicBool::new(cancel_flag));
+        let (completion, finished) = oneshot::channel();
+        self.bandwidth.register(id, download.bandwidth_limit);
+        let Ok(mut cancels) = self.cancels.lock() else {
+            tracing::warn!(id = %id, "download could not start: cancel lock is poisoned");
+            self.bandwidth.unregister(id);
+            return None;
+        };
+        cancels.insert(
+            id,
+            CancelHandle {
+                run,
+                cancel: Arc::clone(&cancel),
+                finished,
+            },
+        );
+        drop(cancels);
+        if let Ok(mut activities) = self.activities.lock() {
+            activities.insert(id, concurrency);
+        } else {
+            tracing::warn!(id = %id, "segment activity could not be recorded");
+        }
+        Some(PreparedRun {
+            run,
+            request,
+            cancel,
+            completion,
+        })
+    }
+
+    fn prepare_file(
+        &self,
+        download: &mut Download,
+        concurrency: Arc<SharedConcurrency>,
+    ) -> TransferRequest {
+        let id = download.id;
         let saved = match self.segments.load(id) {
             Ok(SegmentLoad::Loaded(segments)) => segments,
             Ok(SegmentLoad::Missing) => Vec::new(),
@@ -265,7 +350,6 @@ impl Shared {
         } else {
             plan.segments
         };
-        let concurrency = Arc::new(SharedConcurrency::new(download.segment_count.max(1)));
         // Single-stream resumes only from bytes verified on disk. Persisted
         // progress can lag a hard kill or lead a shortened partial file, and
         // segmented mode ignores this field because it derives offsets from
@@ -299,7 +383,7 @@ impl Shared {
                 );
             }
         }
-        let request = TransferRequest {
+        TransferRequest {
             id,
             url: download.source_url.clone(),
             destination: part,
@@ -309,37 +393,8 @@ impl Shared {
             supports_ranges: download.supports_ranges,
             saved_segments,
             elapsed_base: elapsed,
-            concurrency: Arc::clone(&concurrency),
-        };
-        let run = RunId(self.next_run.fetch_add(1, Ordering::Relaxed) + 1);
-        let cancel = Arc::new(AtomicBool::new(cancel_flag));
-        let (completion, finished) = oneshot::channel();
-        self.bandwidth.register(id, download.bandwidth_limit);
-        let Ok(mut cancels) = self.cancels.lock() else {
-            tracing::warn!(id = %id, "download could not start: cancel lock is poisoned");
-            self.bandwidth.unregister(id);
-            return None;
-        };
-        cancels.insert(
-            id,
-            CancelHandle {
-                run,
-                cancel: Arc::clone(&cancel),
-                finished,
-            },
-        );
-        drop(cancels);
-        if let Ok(mut activities) = self.activities.lock() {
-            activities.insert(id, concurrency);
-        } else {
-            tracing::warn!(id = %id, "segment activity could not be recorded");
+            concurrency,
         }
-        Some(PreparedRun {
-            run,
-            request,
-            cancel,
-            completion,
-        })
     }
 
     pub(super) fn finish(
@@ -347,7 +402,7 @@ impl Shared {
         id: DownloadId,
         run: RunId,
         result: Result<TransferOutcome, TransferError>,
-    ) {
+    ) -> bool {
         let now = self.clock.now();
         let mut events: Vec<Arc<dyn Event>> = Vec::new();
         let mut delete_segments = false;
@@ -357,37 +412,39 @@ impl Shared {
                     id = %id,
                     "final download result could not be recorded because the queue lock is poisoned"
                 );
-                return;
+                return false;
             };
             if queue.get(id).is_none() {
                 tracing::debug!(id = %id, "final result arrived for a removed download");
-                return;
+                return false;
             }
             if !self.is_current_run(id, run) {
                 tracing::debug!(
                     id = %id,
                     "final result from a previous transfer run was ignored"
                 );
-                return;
+                return false;
             }
             let Some(download) = queue.get_mut(id) else {
-                return;
+                return false;
             };
             match result {
                 Ok(outcome) => {
                     let total = outcome.total.or_else(|| download.progress.total());
-                    let elapsed = download.progress.elapsed();
-                    let speed = download.progress.speed();
-                    if let Err(error) =
-                        download
-                            .progress
-                            .record(outcome.downloaded, total, elapsed, speed)
-                    {
-                        tracing::warn!(
-                            id = %id,
-                            error = %format_error_chain(&error),
-                            "final progress could not be recorded"
-                        );
+                    if download.video.is_none() {
+                        let elapsed = download.progress.elapsed();
+                        let speed = download.progress.speed();
+                        if let Err(error) =
+                            download
+                                .progress
+                                .record(outcome.downloaded, total, elapsed, speed)
+                        {
+                            tracing::warn!(
+                                id = %id,
+                                error = %format_error_chain(&error),
+                                "final progress could not be recorded"
+                            );
+                        }
                     }
                     if matches!(
                         download.state,
@@ -431,6 +488,14 @@ impl Shared {
                             .transition_to(DownloadState::Completed, now)
                             .is_ok()
                         {
+                            if download.video.is_some() {
+                                let elapsed = download.progress.elapsed();
+                                download.progress = Progress::new(total);
+                                let _ =
+                                    download
+                                        .progress
+                                        .record(outcome.downloaded, total, elapsed, 0);
+                            }
                             delete_segments = true;
                             tracing::info!(
                                 id = %id,
@@ -516,8 +581,8 @@ impl Shared {
             }
             self.forget_run(id, run);
             self.bandwidth.unregister(id);
+            self.forget_activity(id);
         }
-        self.forget_activity(id);
         if delete_segments {
             if let Err(error) = self.segments.delete(id) {
                 tracing::warn!(
@@ -532,6 +597,7 @@ impl Shared {
         }
         self.publish_queue_changed();
         start_ready(self);
+        delete_segments
     }
 }
 
@@ -546,7 +612,31 @@ pub(super) fn start_ready(shared: &Arc<Shared>) {
             tracing::warn!("queued downloads could not start because the queue lock is poisoned");
             return;
         };
-        let scheduler = Scheduler::new(shared.max_concurrent.load(Ordering::Relaxed));
+        let cancelled_video = shared.cancels.lock().map_or(0, |runs| {
+            queue
+                .ordered()
+                .iter()
+                .filter(|download| {
+                    download.video.is_some()
+                        && download.state == DownloadState::Cancelled
+                        && runs.contains_key(&download.id)
+                })
+                .count() as u32
+        });
+        let limit = shared
+            .max_concurrent
+            .load(Ordering::Relaxed)
+            .saturating_sub(cancelled_video)
+            .saturating_sub(
+                shared
+                    .removing_video
+                    .lock()
+                    .map_or(0, |runs| runs.len() as u32),
+            );
+        if limit == 0 {
+            return;
+        }
+        let scheduler = Scheduler::new(limit);
         loop {
             match scheduler.admit_next(&mut queue, now) {
                 Ok(Some(id)) => starts.push(id),
@@ -609,16 +699,105 @@ async fn run_transfer(shared: Arc<Shared>, id: DownloadId) {
         shared: Arc::clone(&shared),
         run,
     };
-    let result = shared
-        .engine
-        .transfer_with_progress(&request, cancel, Some(&progress))
-        .await;
-    shared.finish(id, run, result);
+    let (result, video) = match request {
+        RunRequest::File(request) => (
+            shared
+                .engine
+                .transfer_with_progress(&request, cancel, Some(&progress))
+                .await,
+            false,
+        ),
+        RunRequest::Video(request, elapsed) => {
+            (run_video(&progress, &request, elapsed, &cancel).await, true)
+        }
+    };
+    if shared.finish(id, run, result) && video {
+        shared.remove_video_staging(id).await;
+    }
+    if video
+        && shared
+            .removing_video
+            .lock()
+            .is_ok_and(|mut runs| runs.remove(&id))
+    {
+        start_ready(&shared);
+    }
     // Removal can delete the checkpoint once the transfer has stopped writing it.
     let _ = completion.send(());
 }
 
+async fn run_video(
+    progress: &QueueProgress,
+    request: &VideoRequest,
+    elapsed: time::Duration,
+    cancel: &Arc<AtomicBool>,
+) -> Result<TransferOutcome, TransferError> {
+    let update = |value| progress.video_update(request.id, elapsed, value);
+    let downloaded = progress
+        .shared
+        .video
+        .transfer(request, cancel, &update)
+        .await
+        .map_err(video_transfer_error)?;
+    Ok(TransferOutcome {
+        downloaded,
+        total: Some(downloaded),
+    })
+}
+
+fn video_transfer_error(error: VideoError) -> TransferError {
+    if matches!(error, VideoError::Cancelled) {
+        return TransferError::Cancelled;
+    }
+    TransferError::Video {
+        message_key: error.message_key(),
+        diagnostic: format_error_chain(&error),
+    }
+}
+
+impl QueueProgress {
+    fn video_update(&self, id: DownloadId, elapsed: time::Duration, value: VideoProgress) {
+        let Ok(mut queue) = self.shared.queue.lock() else {
+            return;
+        };
+        if !self.shared.is_current_run(id, self.run) {
+            return;
+        }
+        let Some(download) = queue.get_mut(id) else {
+            return;
+        };
+        if let Ok(activities) = self.shared.activities.lock() {
+            if let Some(activity) = activities.get(&id) {
+                activity.set_running(value.active);
+            }
+        }
+        if value.finalizing {
+            if let Ok(mut active) = self.shared.finalizing.lock() {
+                active.insert(id);
+            }
+        }
+        let elapsed =
+            elapsed + time::Duration::try_from(value.elapsed).unwrap_or(time::Duration::ZERO);
+        let recorded = if value.restored {
+            download
+                .progress
+                .reset(value.downloaded, None, elapsed, value.speed)
+        } else {
+            download
+                .progress
+                .record(value.downloaded, None, elapsed, value.speed)
+        };
+        if let Err(error) = recorded {
+            tracing::warn!(%id, %error, "video progress could not be recorded");
+        }
+        download.updated_at = self.shared.clock.now();
+    }
+}
+
 pub(super) fn checkpoint_bytes(shared: &Shared, download: &Download) -> u64 {
+    if download.video.is_some() {
+        return download.progress.downloaded();
+    }
     let loaded = match shared.segments.load(download.id) {
         Ok(SegmentLoad::Loaded(segments)) => Some(segments),
         Ok(SegmentLoad::Missing) => None,
@@ -683,6 +862,7 @@ fn transfer_error_key(error: &TransferError) -> &'static str {
         TransferError::Cancelled => "errors.download.cancelled",
         TransferError::Http(HttpError::UnexpectedHtml) => "errors.download.unexpected_html",
         TransferError::Http(_) => "errors.download.transfer",
+        TransferError::Video { message_key, .. } => message_key,
     }
 }
 
@@ -699,6 +879,20 @@ mod tests {
     use crate::features::downloads::service::test_support::*;
     use crate::ports::net::HttpError;
 
+    #[test]
+    fn video_failure_keeps_the_http_cause_and_ui_key() {
+        let error = video_transfer_error(VideoError::Http {
+            resource: "video segment",
+            endpoint: "https://example.test/segment.m4s".to_owned(),
+            source: HttpError::Status(403),
+        });
+
+        assert_eq!(transfer_error_key(&error), "errors.download.transfer");
+        assert_eq!(
+            format_error_chain(&error),
+            "video transfer failed: could not read video segment at https://example.test/segment.m4s: unexpected status: 403"
+        );
+    }
     #[tokio::test]
     async fn running_download_reports_live_progress() {
         let (signal, mut first_chunk) = mpsc::unbounded_channel();
@@ -1178,8 +1372,9 @@ mod tests {
             .prepare(id)
             .expect("prepared with maximum limit");
 
-        assert_eq!(prepared.request.segment_count, 4);
-        assert_eq!(prepared.request.concurrency.current(), 4);
+        let request = prepared.file_request().expect("direct-file request");
+        assert_eq!(request.segment_count, 4);
+        assert_eq!(request.concurrency.current(), 4);
     }
 
     #[tokio::test]

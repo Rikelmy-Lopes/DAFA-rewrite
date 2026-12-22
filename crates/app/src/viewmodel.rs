@@ -439,7 +439,7 @@ impl ViewModel {
         }
         self.downloads.manual_url.open = false;
         self.downloads.manual_url.invalid = false;
-        self.push_pending(url.to_owned());
+        self.push_pending(url.to_owned(), None);
     }
 
     /// Closes the manual URL dialog without queueing.
@@ -459,7 +459,14 @@ impl ViewModel {
         let Some(pending) = self.pending.front() else {
             return;
         };
-        if pending.is_resolving() {
+        if !pending.can_confirm() {
+            return;
+        }
+        if let Some((id, resolution)) = pending.video_retry() {
+            let command =
+                dafa_core::features::downloads::commands::RetryVideoDownload { id, resolution };
+            self.pending.pop_front();
+            self.dispatch(Box::new(command), None);
             return;
         }
         let filename = pending.filename();
@@ -468,6 +475,7 @@ impl ViewModel {
         }
         let command = EnqueueDownload {
             url: pending.url.clone(),
+            video: pending.video().cloned(),
             directory: Some(pending.directory.clone()),
             filename: Some(filename),
             segment_count: Some(pending.segment_count),
@@ -563,7 +571,7 @@ impl ViewModel {
         match action {
             DownloadAction::Pause(id) => self.dispatch(Box::new(PauseDownload { id }), None),
             DownloadAction::Resume(id) => self.dispatch(Box::new(ResumeDownload { id }), None),
-            DownloadAction::Retry(id) => self.dispatch(Box::new(RetryDownload { id }), None),
+            DownloadAction::Retry(id) => self.retry_download(id),
             DownloadAction::Cancel(id) => self.dispatch(Box::new(CancelDownload { id }), None),
             DownloadAction::Remove(id) => self.dispatch(
                 Box::new(RemoveDownloads {
@@ -581,6 +589,24 @@ impl ViewModel {
             ),
             DownloadAction::OpenFile(id) => self.open_download(id, false),
             DownloadAction::OpenFolder(id) => self.open_download(id, true),
+        }
+    }
+
+    fn retry_download(&mut self, id: DownloadId) {
+        let reselect = self
+            .downloads
+            .rows
+            .iter()
+            .find(|download| {
+                download.id == id
+                    && download.video.is_some()
+                    && download.last_error.as_deref() == Some("errors.video.resolution_unavailable")
+            })
+            .cloned();
+        if let Some(download) = reselect {
+            self.choose_video_resolution(&download);
+        } else {
+            self.dispatch(Box::new(RetryDownload { id }), None);
         }
     }
 
@@ -694,6 +720,7 @@ mod tests {
             PathBuf::from("downloads"),
             1,
             4,
+            None,
         );
 
         pending.set_file_name("renamed");
@@ -709,6 +736,7 @@ mod tests {
             PathBuf::from("downloads"),
             1,
             4,
+            None,
         );
         let mut stale_copy = current.clone();
         stale_copy.set_extension("rar");
@@ -727,6 +755,7 @@ mod tests {
             PathBuf::from("downloads"),
             1,
             4,
+            None,
         );
 
         pending.set_file_name("renamed");

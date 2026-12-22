@@ -560,7 +560,8 @@ mod tests {
 
         let prepared = fixture.service.shared.prepare(id).expect("prepare");
 
-        assert_eq!(prepared.request.resume_from, 9);
+        let request = prepared.file_request().expect("direct-file request");
+        assert_eq!(request.resume_from, 9);
         assert_eq!(
             fixture.service.download(id).expect("download").downloaded,
             9

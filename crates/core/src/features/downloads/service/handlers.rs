@@ -5,25 +5,12 @@ use std::sync::Arc;
 use crate::dispatch::{
     BoxFuture, Command, CommandError, CommandHandler, CommandId, Dispatcher, Event,
 };
-use crate::features::downloads::commands::{
-    CancelDownload, EnqueueDownload, PauseDownload, RemoveDownload, RemoveDownloads,
-    ResumeDownload, RetryDownload, SetDownloadBandwidthLimit,
-};
 use crate::features::downloads::service::DownloadsService;
 
 /// Registers every downloads command with the dispatcher.
 pub fn register_handlers(dispatcher: &Dispatcher, service: DownloadsService) {
     let handler: Arc<dyn CommandHandler> = Arc::new(DownloadsHandlers { service });
-    for id in [
-        EnqueueDownload::ID,
-        PauseDownload::ID,
-        ResumeDownload::ID,
-        CancelDownload::ID,
-        RetryDownload::ID,
-        RemoveDownload::ID,
-        RemoveDownloads::ID,
-        SetDownloadBandwidthLimit::ID,
-    ] {
+    for id in command_ids() {
         dispatcher.register(id, Arc::clone(&handler));
     }
 }
@@ -46,7 +33,7 @@ impl CommandHandler for DownloadsHandlers {
 
 /// Returns every downloads command identifier.
 #[must_use]
-pub fn command_ids() -> [CommandId; 8] {
+pub fn command_ids() -> [CommandId; 9] {
     crate::features::downloads::commands::command_ids()
 }
 

@@ -103,6 +103,7 @@ fn show_row(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme, downlo
             ui.spacing_mut().item_spacing.y = theme.spacing.xs;
             show_row_columns(ui, view_model, theme, download);
             if let Some(error) = &download.last_error {
+                let error = view_model.translate(error);
                 ui.add(
                     egui::Label::new(
                         RichText::new(format!(
@@ -469,10 +470,15 @@ fn show_progress(ui: &mut egui::Ui, view_model: &ViewModel, download: &DownloadV
 }
 
 fn show_state(ui: &mut egui::Ui, view_model: &ViewModel, theme: &Theme, download: &DownloadView) {
+    let key = if download.finalizing {
+        "downloads.state.finalizing"
+    } else {
+        download.state.label_key()
+    };
     column(ui, theme.metrics.columns.state, |ui| {
         ui.add(
             egui::Label::new(
-                RichText::new(view_model.translate(download.state.label_key()))
+                RichText::new(view_model.translate(key))
                     .color(state_color(download.state, theme))
                     .strong(),
             )

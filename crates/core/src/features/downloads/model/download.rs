@@ -8,6 +8,7 @@ use url::Url;
 use crate::features::downloads::model::filename::part_path;
 use crate::features::downloads::model::progress::Progress;
 use crate::features::downloads::model::state::{DownloadState, TransitionError};
+use crate::features::video_downloads::VideoSource;
 use crate::ids::DownloadId;
 
 /// One download owned by the queue.
@@ -17,6 +18,8 @@ pub struct Download {
     pub id: DownloadId,
     /// Source URL.
     pub source_url: Url,
+    /// Manifest information for a video download.
+    pub video: Option<VideoSource>,
     /// Destination file path.
     pub destination: PathBuf,
     /// Resolved file name.
@@ -53,6 +56,7 @@ impl Download {
         Self {
             id,
             source_url,
+            video: None,
             destination,
             filename,
             bandwidth_limit: None,

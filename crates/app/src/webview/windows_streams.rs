@@ -2,12 +2,13 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use dafa_core::features::file_finder::{
     CaptureId, FrameTargets, ManifestCapture, ManifestCaptureGap,
 };
+use dafa_core::ports::net::HttpOrigin;
 use serde::de::IgnoredAny;
 use serde::Deserialize;
 use serde_json::from_str;
@@ -47,7 +48,7 @@ struct ChildTarget {
 #[derive(Default)]
 struct Attribution {
     frames: BTreeMap<String, Frame>,
-    requests: BTreeSet<String>,
+    requests: BTreeMap<String, RequestOrigin>,
     document: Option<CaptureId>,
 }
 
@@ -57,6 +58,7 @@ struct Frame {
     id: String,
     parent_id: Option<String>,
     loader_id: String,
+    security_origin: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -117,6 +119,25 @@ struct RequestEvent<'a> {
 struct RequestStarted<'a> {
     request_id: &'a str,
     redirect_response: Option<IgnoredAny>,
+    #[serde(borrow)]
+    request: Request<'a>,
+}
+
+#[derive(Deserialize)]
+struct Request<'a> {
+    #[serde(borrow)]
+    headers: RequestHeaders<'a>,
+}
+
+#[derive(Deserialize)]
+struct RequestHeaders<'a> {
+    #[serde(borrow, rename = "Origin", alias = "origin")]
+    origin: Option<Cow<'a, str>>,
+}
+
+enum RequestOrigin {
+    Missing,
+    Present(Option<HttpOrigin>),
 }
 
 #[derive(Deserialize)]
@@ -408,19 +429,27 @@ impl Attribution {
         let Some(document) = capture.document() else {
             return;
         };
-        if !self.requests.remove(event.request_id) {
+        let Some(request_origin) = self.requests.remove(event.request_id) else {
             return;
-        }
+        };
         let response = event.response;
         if !(200..300).contains(&response.status) && response.status != 304 {
             return;
         }
-        let loader = event.frame_id.and_then(|frame| self.frames.get(frame));
-        if !event.loader_id.is_empty()
-            && loader.is_some_and(|frame| frame.loader_id == event.loader_id)
+        let frame = event.frame_id.and_then(|frame| self.frames.get(frame));
+        if let Some(frame) =
+            frame.filter(|frame| !event.loader_id.is_empty() && frame.loader_id == event.loader_id)
         {
-            capture.observe(document, &response.url, response.mime_type);
-        } else if (loader.is_none() || event.loader_id.is_empty())
+            let origin = match request_origin {
+                RequestOrigin::Present(origin) => origin,
+                // Same-origin manifest requests can omit Origin, while CDN media needs it.
+                RequestOrigin::Missing if event.resource_type != "Document" => {
+                    frame.security_origin.as_deref().and_then(HttpOrigin::parse)
+                }
+                RequestOrigin::Missing => None,
+            };
+            capture.observe_with_origin(document, &response.url, response.mime_type, origin);
+        } else if (frame.is_none() || event.loader_id.is_empty())
             && event.resource_type != "Document"
         {
             capture.omit_response(&response.url, response.mime_type);
@@ -442,11 +471,26 @@ fn subscribe_requests(view: &ICoreWebView2, targets: &Targets, capture: &Capture
                     return;
                 };
                 starting.update_document(capture);
+                let origin = event
+                    .request
+                    .headers
+                    .origin
+                    .as_deref()
+                    .map_or(RequestOrigin::Missing, |raw| {
+                        RequestOrigin::Present(HttpOrigin::parse(raw))
+                    });
                 if event.redirect_response.is_some() {
+                    if let RequestOrigin::Present(_) = origin {
+                        if let Some(previous) = starting.requests.get_mut(event.request_id) {
+                            *previous = origin;
+                        }
+                    }
                     return;
                 }
                 if starting.requests.len() < MAX_REQUESTS {
-                    starting.requests.insert(event.request_id.to_owned());
+                    starting
+                        .requests
+                        .insert(event.request_id.to_owned(), origin);
                 } else {
                     capture.mark_incomplete(ManifestCaptureGap::RequestLimit);
                 }

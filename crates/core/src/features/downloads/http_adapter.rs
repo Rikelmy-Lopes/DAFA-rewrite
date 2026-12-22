@@ -6,7 +6,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use reqwest::header::{
     HeaderMap, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
-    RANGE,
+    ORIGIN, RANGE,
 };
 use reqwest::StatusCode;
 use url::Url;
@@ -14,7 +14,8 @@ use url::Url;
 use crate::features::downloads::model::filename::filename_from_url;
 use crate::logging::{format_error_chain, redact_url};
 use crate::ports::net::{
-    ByteRange, HeadResponse, HttpError, HttpFuture, HttpPort, HttpResponse, ResponseBody,
+    ByteRange, HeadResponse, HttpError, HttpFuture, HttpOrigin, HttpPort, HttpResource,
+    HttpResponse, ResponseBody,
 };
 
 /// Upper bound for establishing a connection.
@@ -45,6 +46,25 @@ impl ReqwestHttp {
             .build()
             .map_err(|error| HttpError::Transport(format_error_chain(&error)))?;
         Ok(Self { client })
+    }
+
+    fn resource_request(
+        &self,
+        url: &Url,
+        range: Option<ByteRange>,
+        origin: Option<&HttpOrigin>,
+    ) -> reqwest::RequestBuilder {
+        let mut request = self.client.get(url.as_str());
+        if let Some(range) = range {
+            request = request.header(
+                RANGE,
+                format!("bytes={}-{}", range.start, range.end.saturating_sub(1)),
+            );
+        }
+        if let Some(origin) = origin {
+            request = request.header(ORIGIN, origin.as_str());
+        }
+        request
     }
 }
 
@@ -92,24 +112,32 @@ impl HttpPort for ReqwestHttp {
         url: &'a Url,
         range: Option<ByteRange>,
     ) -> HttpFuture<'a, Result<HttpResponse, HttpError>> {
+        Box::pin(async move { Ok(self.get_resource(url, range, None).await?.response) })
+    }
+
+    fn get_resource<'a>(
+        &'a self,
+        url: &'a Url,
+        range: Option<ByteRange>,
+        origin: Option<&'a HttpOrigin>,
+    ) -> HttpFuture<'a, Result<HttpResource, HttpError>> {
         Box::pin(async move {
-            let mut request = self.client.get(url.as_str());
-            if let Some(range) = range {
-                request = request.header(
-                    RANGE,
-                    format!("bytes={}-{}", range.start, range.end.saturating_sub(1)),
-                );
-            }
+            let request = self.resource_request(url, range, origin);
             let response = request.send().await.map_err(|error| {
                 HttpError::Transport(format!(
                     "GET {}: {}",
                     redact_url(url),
-                    format_error_chain(&error)
+                    format_error_chain(&error.without_url())
                 ))
             })?;
             let status = response.status();
             let headers = response.headers();
             validate_download_response(status, headers, url)?;
+            let final_url = response.url().clone();
+            let actual_range = headers
+                .get(CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(response_range);
             let total_size = headers
                 .get(CONTENT_RANGE)
                 .and_then(|value| value.to_str().ok())
@@ -118,13 +146,28 @@ impl HttpPort for ReqwestHttp {
             let body: Box<dyn ResponseBody> = Box::new(TimedBody {
                 inner: ReqwestBody { response },
             });
-            Ok(HttpResponse {
-                status: status.as_u16(),
-                total_size,
-                body,
+            Ok(HttpResource {
+                final_url,
+                range: actual_range,
+                response: HttpResponse {
+                    status: status.as_u16(),
+                    total_size,
+                    body,
+                },
             })
         })
     }
+}
+
+fn response_range(value: &str) -> Option<ByteRange> {
+    let (span, total) = value.strip_prefix("bytes ")?.split_once('/')?;
+    let (start, end) = span.split_once('-')?;
+    let start = start.parse().ok()?;
+    let end = end.parse::<u64>().ok()?.checked_add(1)?;
+    if total != "*" && end > total.parse::<u64>().ok()? {
+        return None;
+    }
+    (start < end).then_some(ByteRange::new(start, end))
 }
 
 fn validate_download_response(
@@ -203,7 +246,10 @@ impl ResponseBody for ReqwestBody {
         Box::pin(async move {
             let endpoint = redact_url(self.response.url());
             self.response.chunk().await.map_err(|error| {
-                HttpError::Interrupted(format!("{endpoint}: {}", format_error_chain(&error)))
+                HttpError::Interrupted(format!(
+                    "{endpoint}: {}",
+                    format_error_chain(&error.without_url())
+                ))
             })
         })
     }
@@ -240,10 +286,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn origin_header_is_optional_and_preserves_the_requested_range() {
+        let adapter = ReqwestHttp::new().unwrap();
+        let url = Url::parse("https://cdn.example/media").unwrap();
+        let origin = HttpOrigin::parse("https://player.example/").unwrap();
+        let range = Some(ByteRange::new(4, 12));
+
+        let file = adapter.resource_request(&url, range, None).build().unwrap();
+        let video = adapter
+            .resource_request(&url, range, Some(&origin))
+            .build()
+            .unwrap();
+
+        assert!(!file.headers().contains_key(ORIGIN));
+        assert_eq!(video.headers()[ORIGIN], "https://player.example");
+        assert_eq!(video.headers()[RANGE], file.headers()[RANGE]);
+    }
+
+    #[test]
     fn content_range_total_is_parsed() {
         assert_eq!(parse_content_range_total("bytes 0-9/100"), Some(100));
         assert_eq!(parse_content_range_total("bytes 0-9/*"), None);
         assert_eq!(parse_content_range_total("junk"), None);
+    }
+
+    #[test]
+    fn response_range_cannot_extend_past_the_resource() {
+        assert_eq!(response_range("bytes 4-11/12"), Some(ByteRange::new(4, 12)));
+        assert_eq!(response_range("bytes 4-11/10"), None);
     }
 
     #[test]

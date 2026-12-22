@@ -13,6 +13,7 @@ use crate::features::downloads::model::progress::Progress;
 use crate::features::downloads::model::queue::Queue;
 use crate::features::downloads::model::state::DownloadState;
 use crate::features::downloads::ports::DownloadStatePersistence;
+use crate::features::video_downloads::VideoSource;
 use crate::ids::DownloadId;
 use crate::ports::fs::FileSystem;
 
@@ -38,6 +39,8 @@ struct StateFile {
 struct DownloadRecord {
     id: DownloadId,
     source_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    video: Option<VideoSource>,
     destination: String,
     filename: String,
     bandwidth_limit: Option<u64>,
@@ -59,6 +62,7 @@ impl DownloadRecord {
         Self {
             id: download.id,
             source_url: download.source_url.to_string(),
+            video: download.video.clone(),
             destination: download.destination.to_string_lossy().into_owned(),
             filename: download.filename.clone(),
             bandwidth_limit: download.bandwidth_limit,
@@ -88,6 +92,7 @@ impl DownloadRecord {
             created_at,
         );
         download.bandwidth_limit = self.bandwidth_limit;
+        download.video = self.video;
         download.supports_ranges = self.supports_ranges;
         download.state = state;
         download.progress = Progress::new(self.total);
@@ -272,6 +277,33 @@ mod tests {
         assert!(item.supports_ranges);
         assert_eq!(item.last_error.as_deref(), Some("earlier failure"));
         assert!(restored.warning.is_none());
+    }
+
+    #[test]
+    fn restore_keeps_the_selected_video_resolution_and_origin() {
+        let (_directory, store) = store();
+        let mut queue = Queue::new();
+        let mut item = download(1, DownloadState::Paused, 10);
+        let source = VideoSource {
+            format: crate::features::video_downloads::VideoFormat::Dash,
+            resolution: Some(720),
+            origin: crate::ports::net::HttpOrigin::parse("https://player.example"),
+        };
+        item.video = Some(source.clone());
+        queue.add(item);
+
+        store.save(&queue).expect("save");
+        let restored = store.load().expect("load");
+
+        assert_eq!(restored.queue.ordered()[0].video, Some(source));
+    }
+
+    #[test]
+    fn video_record_without_an_origin_still_loads() {
+        let source: VideoSource =
+            serde_json::from_str(r#"{"format":"hls","resolution":720}"#).unwrap();
+
+        assert_eq!(source.origin, None);
     }
 
     #[test]

@@ -134,7 +134,7 @@ The global bandwidth budget is separate from concurrency. More segments or more 
 - Completion syncs the file, renames `.part` to the final name and only then marks the download `Completed`. A failed rename keeps the `.part` and marks the download `Failed`.
 - Removing a completed download deletes the final name. Removing any other state deletes its `.part` and segment state. Retry keeps the `.part` and segment state and resumes from the last checkpoint.
 
-### Segment implementation
+### Direct-file segment implementation
 
 - The destination is created at full size before transfer with preallocation (`set_len`/`fallocate`) on the `.part` path; it is sparse where the filesystem supports it.
 - Segment size is an equal split of the total across `segment_count`, with the last segment shorter. `segment_count` is a target, not a guarantee. Use fewer segments when `total / segment_count` is below the `1 MiB` (1,048,576-byte) minimum.
@@ -144,6 +144,14 @@ The global bandwidth budget is separate from concurrency. More segments or more 
 - Chunked or unknown-total responses use a single sequential stream on the `.part`. They are not segmented and do not preallocate the `.part`.
 - An interrupted response body is retried from the last checkpoint: the single stream resumes at the `.part` length and each segment resumes at its saved offset. A restarted stream truncates the `.part` only when the server ignores the range.
 - Cancel stops workers at checkpoints and keeps the partial `.part` and segment state for resume. Remove deletes the `.part`. Completion renames the `.part` to the final name.
+
+### Video downloads
+
+`video_downloads` handles on-demand HLS and single-period static DASH with unencrypted fragmented MP4 media. It supports separate audio, byte ranges and relative URLs resolved after redirects. DASH uses SegmentTemplate or SegmentList; live streams, encryption, MPEG-TS and unsupported codecs or layouts fail explicitly.
+
+On Windows, File Finder can attach the browser's HTTP(S) origin to an observed manifest. Video preview and transfer send it in `Origin` on manifest, initialization and media requests. Pasted URLs have no browser origin.
+
+One video takes one slot in the existing download scheduler. Its initialization, audio and video requests share the job's segment limit and use the same bandwidth governor as direct files. After transfer, an in-process muxer writes and syncs the MP4 at the destination's `.part` path before the queue publishes the final name.
 
 ## Feature boundaries
 
@@ -177,6 +185,7 @@ Apply the dependency rule; do not impose a fixed folder layout. Keep feature-fir
 | Logs | `%LOCALAPPDATA%\DAFA\logs\` | `$XDG_STATE_HOME/dafa/logs/` (default `~/.local/state/dafa/logs/`) |
 | Download state | `%LOCALAPPDATA%\DAFA\downloads.json` | `$XDG_STATE_HOME/dafa/downloads.json` (default `~/.local/state/dafa/downloads.json`) |
 | Segment state | `%LOCALAPPDATA%\DAFA\segments\` | `$XDG_STATE_HOME/dafa/segments/` |
+| Video staging per download | `%LOCALAPPDATA%\DAFA\video-segments\<download-id>\` | `$XDG_STATE_HOME/dafa/video-segments/<download-id>/` |
 | Browser history | `%LOCALAPPDATA%\DAFA\history.json` | `$XDG_STATE_HOME/dafa/history.json` |
 | Browser profile | `%LOCALAPPDATA%\DAFA\webview\` | `$XDG_STATE_HOME/dafa/webview/` |
 | Downloads | `%USERPROFILE%\Downloads` | `~/Downloads` |
@@ -205,7 +214,7 @@ Downloads survive restarts through JSON state files, written atomically (tempora
 
 ### Download state
 
-`downloads.json` stores the queue and every download: id, source URL, destination, resolved filename, optional per-download bandwidth limit, state, progress, elapsed time, segment count, range-support flag, error and timestamps. It is written on state changes and periodically, and flushed on shutdown. The app loads it before the scheduler starts.
+`downloads.json` stores the queue and every download: id, source URL, destination, resolved filename, optional per-download bandwidth limit, state, progress, elapsed time, segment count, range-support flag, error and timestamps. For videos, it also stores the manifest format, selected resolution, and browser origin, when known. It is written on state changes and periodically, and flushed on shutdown. The app loads it before the scheduler starts.
 
 - `Added` is saved before the add command succeeds and restores as `Added`. The download waits for the user to start it.
 - `Queued` restores as `Paused`; the scheduler does not start it.
@@ -215,11 +224,13 @@ Downloads survive restarts through JSON state files, written atomically (tempora
 - `Failed` stays failed for a user retry.
 - `Cancelled` stays cancelled.
 
-A resume requires the `.part` file and segment state to match the saved ranges. If they are missing or incompatible, the download restarts from the beginning. A missing or unreadable `downloads.json` starts an empty queue and logs a warning.
+A direct-file resume requires the `.part` file and segment state to match the saved ranges. If they are missing or incompatible, the download restarts from the beginning. A missing or unreadable `downloads.json` starts an empty queue and logs a warning.
 
 ### Segment state
 
 A segmented download writes one JSON state file per download. The file holds every segment: index, byte range, persisted offset and status. It is named by download ID and stored in the segment state directory. It is updated at most once per second while the parts advance, and immediately on failure, cancellation, shutdown or completion. One writer flushes dirty snapshots atomically, so concurrent segments never race on the temporary file. The state is read on startup, and the storage uses it to resume each part without re-downloading completed bytes. A missing or corrupt file restarts the download from the beginning; an incompatible entry restarts that segment from its byte range. Single-stream downloads resume from the download state offset and do not use segment files.
+
+A video saves its selected track layout with individually synced resources in its staging directory. Pause, cancellation and retry keep this staging. A retry reuses complete resources only when the selected layout still matches. Publishing the MP4 or removing the queue entry clears staging.
 
 ## Logging
 

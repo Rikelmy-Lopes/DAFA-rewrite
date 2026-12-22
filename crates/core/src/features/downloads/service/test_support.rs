@@ -433,6 +433,7 @@ pub(super) fn fixture_with_segment_count(
     let service = DownloadsService::new(DownloadsPorts {
         state: Arc::clone(&state) as Arc<dyn DownloadStatePersistence>,
         segments: Arc::clone(&segments) as Arc<dyn SegmentPersistence>,
+        video_segments_dir: PathBuf::from("video-segments"),
         http: http_port,
         storage: Arc::clone(&storage) as Arc<dyn StoragePort>,
         probe: Arc::clone(&probe) as Arc<dyn FileProbe>,

@@ -20,6 +20,12 @@ pub struct DownloadLabels {
     pub extension: String,
     /// Size field label.
     pub size: String,
+    /// Label for the video resolution field.
+    pub resolution: String,
+    /// Resolution display pattern.
+    pub resolution_value: String,
+    /// Manifest error to show in the dialog.
+    pub preview_error: Option<String>,
     /// Label for this download's segment count.
     pub segments: String,
     /// Destination field label.
@@ -65,6 +71,8 @@ pub fn show(
 ) -> DownloadDecision {
     let mut decision = DownloadDecision::None;
     let resolving = pending.is_resolving();
+    let is_retry = pending.video_retry().is_some();
+    let editable = !resolving && !is_retry;
     egui::Frame::new()
         .fill(theme.palette.surface)
         .inner_margin(theme.spacing.lg)
@@ -94,12 +102,12 @@ pub fn show(
                     // While the probe is in flight the name is not final yet:
                     // it may still gain collision numbering, so edits are off.
                     let name_response = ui.add_enabled(
-                        !resolving,
+                        editable,
                         egui::TextEdit::singleline(&mut name)
                             .desired_width(name_width)
                             .hint_text(labels.file_name.clone()),
                     );
-                    if focus && !resolving {
+                    if focus && editable {
                         name_response.request_focus();
                     }
                     if name_response.changed() {
@@ -109,9 +117,9 @@ pub fn show(
                 ui.add_space(theme.spacing.sm);
                 ui.vertical(|ui| {
                     field_label(ui, &labels.extension, theme);
-                    let mut extension = pending.extension.clone();
+                    let mut extension = pending.extension().to_owned();
                     let extension_response = ui.add_enabled(
-                        !resolving,
+                        editable && !pending.is_video(),
                         egui::TextEdit::singleline(&mut extension).desired_width(extension_width),
                     );
                     if extension_response.changed() {
@@ -126,13 +134,16 @@ pub fn show(
                 if resolving {
                     ui.spinner();
                     ui.label(RichText::new(&labels.loading).color(theme.palette.muted));
+                } else if let Some(error) = &labels.preview_error {
+                    ui.label(RichText::new(error).color(theme.palette.danger));
                 } else {
                     ui.label(RichText::new(size_text(
-                        pending.size_bytes,
+                        pending.size_bytes(),
                         &labels.size_unknown,
                     )));
                 }
             });
+            show_resolution(ui, pending, labels, theme);
             ui.add_space(theme.spacing.xs);
 
             field_label(ui, &labels.segments, theme);
@@ -151,14 +162,19 @@ pub fn show(
                     (ui.available_width() - value_width - ui.spacing().item_spacing.x).max(0.0);
                 // The default rail matches the dialog surface.
                 ui.visuals_mut().widgets.inactive.bg_fill = theme.palette.muted;
-                crate::ui::settings::segment_slider(ui, &mut pending.segment_count);
+                ui.add_enabled_ui(!is_retry, |ui| {
+                    crate::ui::settings::segment_slider(ui, &mut pending.segment_count);
+                });
             });
             ui.add_space(theme.spacing.xs);
 
             field_label(ui, &labels.location, theme);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(&labels.change_folder).clicked() {
+                    if ui
+                        .add_enabled(!is_retry, egui::Button::new(&labels.change_folder))
+                        .clicked()
+                    {
                         decision = DownloadDecision::ChangeFolder;
                     }
                     let mut location = pending.directory.display().to_string();
@@ -176,15 +192,16 @@ pub fn show(
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .add_enabled(!resolving, primary_button(&labels.start))
+                        .add_enabled(pending.can_confirm(), primary_button(&labels.start))
                         .clicked()
                     {
                         decision = DownloadDecision::Start;
                     }
                     ui.add_space(theme.spacing.xs);
-                    if ui
-                        .add_enabled(!resolving, egui::Button::new(&labels.add))
-                        .clicked()
+                    if !is_retry
+                        && ui
+                            .add_enabled(pending.can_confirm(), egui::Button::new(&labels.add))
+                            .clicked()
                     {
                         decision = DownloadDecision::Add;
                     }
@@ -193,6 +210,39 @@ pub fn show(
         });
 
     decision
+}
+
+fn show_resolution(
+    ui: &mut egui::Ui,
+    pending: &mut PendingDownload,
+    labels: &DownloadLabels,
+    theme: &Theme,
+) {
+    let Some((resolutions, selected)) = pending.video_resolution() else {
+        return;
+    };
+    let value = |height: u32| {
+        labels
+            .resolution_value
+            .replace("{height}", &height.to_string())
+    };
+    match resolutions {
+        [] => {}
+        [height] => {
+            field_label(ui, &labels.resolution, theme);
+            ui.label(value(*height));
+        }
+        heights => {
+            field_label(ui, &labels.resolution, theme);
+            egui::ComboBox::from_id_salt("video-resolution")
+                .selected_text(selected.map(value).unwrap_or_default())
+                .show_ui(ui, |ui| {
+                    for height in heights {
+                        ui.selectable_value(selected, Some(*height), value(*height));
+                    }
+                });
+        }
+    }
 }
 
 fn field_label(ui: &mut egui::Ui, text: &str, theme: &Theme) {

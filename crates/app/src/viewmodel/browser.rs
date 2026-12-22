@@ -187,7 +187,7 @@ impl ViewModel {
                         self.persist_history();
                     }
                 }
-                BrowserMessage::DownloadRequested(url) => self.push_pending(url),
+                BrowserMessage::DownloadRequested(url) => self.push_pending(url, None),
             }
         }
     }

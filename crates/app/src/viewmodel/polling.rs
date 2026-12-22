@@ -75,16 +75,19 @@ impl ViewModel {
             else {
                 continue;
             };
-            match outcome.result {
-                Ok(preview) => pending.apply_preview(&preview),
-                Err(error) => {
-                    tracing::warn!(
-                        error = %format_error_chain(&error),
-                        "download preview failed"
-                    );
-                    failures.push(command_error_key(&error).to_owned());
-                    pending.fail_preview();
+            if let Err(error) = outcome
+                .result
+                .and_then(|preview| pending.apply_preview(preview))
+            {
+                tracing::warn!(
+                    error = %format_error_chain(&error),
+                    "download preview failed"
+                );
+                let key = command_error_key(&error);
+                if !pending.is_video() {
+                    failures.push(key.to_owned());
                 }
+                pending.fail_preview(key);
             }
         }
         for key in failures {

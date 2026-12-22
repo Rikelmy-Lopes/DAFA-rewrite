@@ -87,10 +87,13 @@ fn show_download_dialog(
     let focus = view_model.take_download_focus();
     let mut decision = DownloadDecision::None;
     let mut close_requested = false;
+    let mut size = theme.metrics.dialogs.download;
+    if pending.is_video() {
+        size.y += theme.metrics.dialogs.download_video_extra_height;
+    }
     context.show_viewport_immediate(
         egui::ViewportId::from_hash_of("download-dialog"),
-        dialog_viewport(context, &labels.title, theme.metrics.dialogs.download)
-            .with_resizable(false),
+        dialog_viewport(context, &labels.title, size).with_resizable(false),
         |ui, _class| {
             close_requested = ui.input(|input| input.viewport().close_requested());
             egui::Frame::central_panel(ui.style()).show(ui, |ui| {

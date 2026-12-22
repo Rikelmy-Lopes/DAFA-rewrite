@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::features::downloads::url::parse_source;
+use crate::ports::net::HttpOrigin;
 
 use super::{ManifestCapture, ManifestKind};
 
@@ -33,13 +34,18 @@ pub struct ScanResults {
     pub urls: Vec<String>,
     /// How much of the requested sources could be scanned.
     pub coverage: ScanCoverage,
-    manifests: BTreeMap<String, ManifestKind>,
+    manifests: BTreeMap<String, (ManifestKind, Option<HttpOrigin>)>,
 }
 
 impl ScanResults {
     /// Returns the manifest format for a detected stream URL.
     pub fn manifest_kind(&self, url: &str) -> Option<ManifestKind> {
-        self.manifests.get(url).copied()
+        self.manifests.get(url).map(|(kind, _)| *kind)
+    }
+
+    /// Returns the browser origin attributed to a manifest response, if any.
+    pub fn manifest_origin(&self, url: &str) -> Option<&HttpOrigin> {
+        self.manifests.get(url)?.1.as_ref()
     }
 
     pub(super) fn with_manifests(dom: Option<&Self>, capture: &ManifestCapture) -> Option<Self> {
@@ -51,7 +57,7 @@ impl ScanResults {
             capture
                 .manifests
                 .iter()
-                .map(|(url, manifest)| (url.clone(), manifest.kind)),
+                .map(|(url, manifest)| (url.clone(), (manifest.kind, manifest.origin.clone()))),
         );
         if (merged.coverage == ScanCoverage::Failed && !capture.manifests.is_empty())
             || (merged.coverage == ScanCoverage::Complete && capture.gap().is_some())
@@ -72,7 +78,7 @@ impl ScanResults {
                 .as_ref()
                 .and_then(ManifestKind::from_url)
             {
-                merged.manifests.insert(base.to_owned(), kind);
+                merged.manifests.insert(base.to_owned(), (kind, None));
                 urls.insert(base.to_owned());
             } else {
                 urls.insert(url);
@@ -122,6 +128,23 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use tracing_subscriber::prelude::*;
+
+    #[test]
+    fn network_manifest_keeps_the_attributed_origin_after_merge() {
+        let mut capture = ManifestCapture::default();
+        capture.set_enabled(true);
+        capture.set_available(true);
+        capture.commit_document();
+        let document = capture.document().unwrap();
+        let url = "https://cdn.example/manifest";
+        let origin = HttpOrigin::parse("https://player.example").unwrap();
+        capture.observe_with_origin(document, url, "application/dash+xml", Some(origin.clone()));
+        capture.observe(document, url, "application/dash+xml");
+
+        let results = ScanResults::with_manifests(None, &capture).unwrap();
+
+        assert_eq!(results.manifest_origin(url), Some(&origin));
+    }
 
     #[test]
     fn frame_swap_stays_partial_without_logging_on_each_refresh() {

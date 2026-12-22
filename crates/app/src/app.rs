@@ -126,6 +126,15 @@ impl eframe::App for DafaApp {
             file_name: self.view_model.translate("download.dialog.file_name"),
             extension: self.view_model.translate("download.dialog.extension"),
             size: self.view_model.translate("download.dialog.size"),
+            resolution: self.view_model.translate("download.dialog.resolution"),
+            resolution_value: self
+                .view_model
+                .translate("download.dialog.resolution_value"),
+            preview_error: self
+                .view_model
+                .pending_download()
+                .and_then(crate::viewmodel::PendingDownload::preview_error)
+                .map(|key| self.view_model.translate(key)),
             segments: self.view_model.translate("settings.segment_count"),
             location: self.view_model.translate("download.dialog.location"),
             copy: self.view_model.translate("download.dialog.copy"),

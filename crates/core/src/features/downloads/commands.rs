@@ -4,6 +4,7 @@ use std::any::Any;
 use std::path::PathBuf;
 
 use crate::dispatch::{Command, CommandId};
+use crate::features::video_downloads::VideoSource;
 use crate::ids::DownloadId;
 
 /// What the queue does with a newly added download.
@@ -21,6 +22,8 @@ pub enum EnqueueMode {
 pub struct EnqueueDownload {
     /// Source URL.
     pub url: String,
+    /// Explicit manifest type and resolution, when selected in the dialog.
+    pub video: Option<VideoSource>,
     /// Destination directory; the service default applies when absent.
     pub directory: Option<PathBuf>,
     /// Final filename; resolved from the response when absent.
@@ -40,6 +43,7 @@ impl EnqueueDownload {
     pub fn new(url: impl Into<String>) -> Self {
         Self {
             url: url.into(),
+            video: None,
             directory: None,
             filename: None,
             segment_count: None,
@@ -146,6 +150,30 @@ impl Command for RetryDownload {
     }
 }
 
+/// Queues a failed video again with a newly selected resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryVideoDownload {
+    /// Download identifier.
+    pub id: DownloadId,
+    /// Selected height in pixels, if advertised.
+    pub resolution: Option<u32>,
+}
+
+impl RetryVideoDownload {
+    /// Stable command identifier.
+    pub const ID: CommandId = CommandId::new("downloads.retry_video");
+}
+
+impl Command for RetryVideoDownload {
+    fn id(&self) -> CommandId {
+        Self::ID
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
 /// Removes a download and deletes its partial data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RemoveDownload {
@@ -227,13 +255,14 @@ impl Command for SetDownloadBandwidthLimit {
 
 /// Returns every download command identifier.
 #[must_use]
-pub fn command_ids() -> [CommandId; 8] {
+pub fn command_ids() -> [CommandId; 9] {
     [
         EnqueueDownload::ID,
         PauseDownload::ID,
         ResumeDownload::ID,
         CancelDownload::ID,
         RetryDownload::ID,
+        RetryVideoDownload::ID,
         RemoveDownload::ID,
         RemoveDownloads::ID,
         SetDownloadBandwidthLimit::ID,

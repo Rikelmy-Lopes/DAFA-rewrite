@@ -475,6 +475,7 @@ impl From<TransferError> for DownloadError {
             TransferError::Storage(error) => Self::Storage(error.to_string()),
             TransferError::Cancelled => Self::Cancelled,
             TransferError::Http(error) => Self::Transfer(error.to_string()),
+            TransferError::Video { diagnostic, .. } => Self::Transfer(diagnostic),
         }
     }
 }

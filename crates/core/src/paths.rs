@@ -157,6 +157,12 @@ impl AppPaths {
         self.root.join("segments")
     }
 
+    /// Directory that holds staged audio and video segments.
+    #[must_use]
+    pub fn video_segments_dir(&self) -> PathBuf {
+        self.root.join("video-segments")
+    }
+
     /// Visited-page history file `history.json`.
     #[must_use]
     pub fn history_file(&self) -> PathBuf {

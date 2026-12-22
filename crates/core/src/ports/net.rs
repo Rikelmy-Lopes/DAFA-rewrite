@@ -1,17 +1,37 @@
 //! HTTP port used by the transfer engine.
 
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::pin::Pin;
 
 use bytes::Bytes;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
+
+use crate::dispatch::BoxFuture;
+use crate::ids::DownloadId;
+
+/// Applies backpressure to a running transfer.
+pub trait Pacing: Send + Sync {
+    /// Waits until `bytes` may be transferred for one download.
+    fn pace<'a>(&'a self, id: DownloadId, bytes: u64) -> BoxFuture<'a, ()>;
+
+    /// Waits for permission to transfer a nonzero portion of the requested bytes.
+    fn grant<'a>(&'a self, id: DownloadId, requested: NonZeroUsize) -> BoxFuture<'a, NonZeroUsize> {
+        Box::pin(async move {
+            self.pace(id, u64::try_from(requested.get()).unwrap_or(u64::MAX))
+                .await;
+            requested
+        })
+    }
+}
 
 /// Boxed future returned by asynchronous HTTP operations.
 pub type HttpFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Half-open byte range `[start, end)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ByteRange {
     /// First byte of the range.
     pub start: u64,
@@ -96,6 +116,56 @@ impl std::fmt::Debug for HttpResponse {
     }
 }
 
+/// A validated HTTP(S) origin for the browser's `Origin` header.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "String")]
+pub struct HttpOrigin(String);
+
+impl HttpOrigin {
+    /// Parses an HTTP(S) origin without credentials, path, query, or fragment.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        if value.len() > 4096 {
+            return None;
+        }
+        let url = Url::parse(value).ok()?;
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.path() != "/"
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return None;
+        }
+        Some(Self(url.origin().ascii_serialization()))
+    }
+
+    /// Returns the canonical header value, without a trailing slash.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for HttpOrigin {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value).ok_or("expected an HTTP(S) origin")
+    }
+}
+
+/// A streamed resource with its final location and returned byte range.
+pub struct HttpResource {
+    /// Location after following redirects.
+    pub final_url: Url,
+    /// Range reported by the server, when valid and present.
+    pub range: Option<ByteRange>,
+    /// Status, length and streaming body.
+    pub response: HttpResponse,
+}
+
 /// HTTP operations required by the download feature.
 pub trait HttpPort: Send + Sync {
     /// Sends a `HEAD` request.
@@ -107,6 +177,27 @@ pub trait HttpPort: Send + Sync {
         url: &'a Url,
         range: Option<ByteRange>,
     ) -> HttpFuture<'a, Result<HttpResponse, HttpError>>;
+
+    /// Sends a GET with an optional browser origin and reports the final URL and returned range.
+    fn get_resource<'a>(
+        &'a self,
+        url: &'a Url,
+        range: Option<ByteRange>,
+        origin: Option<&'a HttpOrigin>,
+    ) -> HttpFuture<'a, Result<HttpResource, HttpError>> {
+        Box::pin(async move {
+            if origin.is_some() {
+                return Err(HttpError::Transport(
+                    "HTTP adapter does not support an Origin header".to_owned(),
+                ));
+            }
+            Ok(HttpResource {
+                final_url: url.clone(),
+                range: None,
+                response: self.get(url, range).await?,
+            })
+        })
+    }
 }
 
 #[cfg(test)]
@@ -120,5 +211,29 @@ mod tests {
         assert_eq!(range.len(), 10);
         assert!(!range.is_empty());
         assert!(ByteRange::new(5, 5).is_empty());
+    }
+
+    #[test]
+    fn origin_uses_browser_serialization() {
+        let origin = HttpOrigin::parse("https://Player.Example:443/").unwrap();
+        assert_eq!(origin.as_str(), "https://player.example");
+        assert_eq!(
+            HttpOrigin::parse("http://[::1]:8080").unwrap().as_str(),
+            "http://[::1]:8080"
+        );
+    }
+
+    #[test]
+    fn origin_rejects_opaque_and_non_origin_urls() {
+        for value in [
+            "null",
+            "file:///video",
+            "https://user@player.example",
+            "https://player.example/watch",
+            "https://player.example?token=secret",
+            "https://player.example#fragment",
+        ] {
+            assert!(HttpOrigin::parse(value).is_none(), "{value}");
+        }
     }
 }
