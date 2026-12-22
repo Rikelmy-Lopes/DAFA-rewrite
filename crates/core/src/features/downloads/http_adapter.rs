@@ -6,7 +6,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use reqwest::header::{
     HeaderMap, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
-    ORIGIN, RANGE,
+    ORIGIN, RANGE, REFERER,
 };
 use reqwest::StatusCode;
 use url::Url;
@@ -62,7 +62,9 @@ impl ReqwestHttp {
             );
         }
         if let Some(origin) = origin {
-            request = request.header(ORIGIN, origin.as_str());
+            request = request
+                .header(ORIGIN, origin.as_str())
+                .header(REFERER, origin.as_str());
         }
         request
     }
@@ -301,6 +303,25 @@ mod tests {
         assert!(!file.headers().contains_key(ORIGIN));
         assert_eq!(video.headers()[ORIGIN], "https://player.example");
         assert_eq!(video.headers()[RANGE], file.headers()[RANGE]);
+    }
+
+    #[test]
+    fn referer_matches_the_browser_origin_when_present() {
+        let adapter = ReqwestHttp::new().unwrap();
+        let url = Url::parse("https://cdn.example/master.m3u8").unwrap();
+        let origin = HttpOrigin::parse("https://player.example/").unwrap();
+
+        let manifest = adapter
+            .resource_request(&url, None, Some(&origin))
+            .build()
+            .unwrap();
+        let direct = adapter.resource_request(&url, None, None).build().unwrap();
+
+        assert_eq!(
+            manifest.headers().get(REFERER),
+            manifest.headers().get(ORIGIN)
+        );
+        assert!(!direct.headers().contains_key(REFERER));
     }
 
     #[test]
