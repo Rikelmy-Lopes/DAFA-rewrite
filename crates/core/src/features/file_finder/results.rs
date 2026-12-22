@@ -53,12 +53,8 @@ impl ScanResults {
                 .iter()
                 .map(|(url, manifest)| (url.clone(), manifest.kind)),
         );
-        let gap = capture.gap();
-        if let Some(reason) = gap {
-            tracing::debug!(?reason, "file scan network coverage is incomplete");
-        }
         if (merged.coverage == ScanCoverage::Failed && !capture.manifests.is_empty())
-            || (merged.coverage == ScanCoverage::Complete && gap.is_some())
+            || (merged.coverage == ScanCoverage::Complete && capture.gap().is_some())
         {
             if merged.coverage == ScanCoverage::Failed {
                 tracing::debug!("file scan kept network results after the DOM scan failed");
@@ -122,6 +118,49 @@ pub(super) fn combine(replies: impl IntoIterator<Item = Option<DocumentFiles>>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::features::file_finder::ManifestCaptureGap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tracing_subscriber::prelude::*;
+
+    #[test]
+    fn frame_swap_stays_partial_without_logging_on_each_refresh() {
+        struct GapEvents(Arc<AtomicUsize>);
+
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for GapEvents {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if event.metadata().fields().field("reason").is_some() {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+
+        let events = Arc::new(AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::registry().with(GapEvents(Arc::clone(&events)));
+        tracing::subscriber::with_default(subscriber, || {
+            let mut capture = ManifestCapture::default();
+            capture.set_enabled(true);
+            capture.set_available(true);
+            capture.commit_document();
+            capture.mark_incomplete(ManifestCaptureGap::FrameSwap);
+            for _ in 0..3 {
+                let dom = combine([Some(DocumentFiles {
+                    urls: vec!["https://example.test/logo.png".into()],
+                    partial: false,
+                })]);
+                let merged = ScanResults::with_manifests(Some(&dom), &capture).unwrap();
+
+                assert_eq!(merged.coverage, ScanCoverage::Partial);
+                assert_eq!(merged.urls, dom.urls);
+            }
+        });
+
+        assert_eq!(events.load(Ordering::Relaxed), 1);
+    }
 
     #[test]
     fn combines_frames_and_validates_untrusted_urls() {

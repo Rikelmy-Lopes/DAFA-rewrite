@@ -1,8 +1,10 @@
 //! Headless scan scheduling and validation of candidates from browser documents.
 
+mod frame_targets;
 mod manifests;
 mod results;
 
+pub use frame_targets::FrameTargets;
 pub use manifests::{CaptureId, ManifestCapture, ManifestCaptureGap, ManifestKind};
 pub use results::{DocumentFiles, ScanCoverage, ScanResults};
 

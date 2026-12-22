@@ -184,6 +184,7 @@ impl ManifestCapture {
         if self.document().is_some() && self.gap.is_none() {
             self.gap = Some(reason);
             self.changed();
+            tracing::debug!(?reason, "file scan network coverage is incomplete");
         }
     }
 
@@ -254,6 +255,13 @@ mod tests {
                 .kind,
             ManifestKind::Dash
         );
+    }
+
+    #[test]
+    fn recognizes_hls_url_when_served_as_jpeg() {
+        let (_, manifest) = classify("https://example.test/master.m3u8", "image/jpeg").unwrap();
+
+        assert_eq!(manifest.kind, ManifestKind::Hls);
     }
 
     #[test]

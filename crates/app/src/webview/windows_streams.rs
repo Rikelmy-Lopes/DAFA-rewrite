@@ -5,23 +5,44 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use dafa_core::features::file_finder::{CaptureId, ManifestCapture, ManifestCaptureGap};
+use dafa_core::features::file_finder::{
+    CaptureId, FrameTargets, ManifestCapture, ManifestCaptureGap,
+};
 use serde::de::IgnoredAny;
 use serde::Deserialize;
 use serde_json::from_str;
-use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    ICoreWebView2, ICoreWebView2DevToolsProtocolEventReceivedEventArgs2, ICoreWebView2_11,
+};
 use webview2_com::{
     take_pwstr, CallDevToolsProtocolMethodCompletedHandler,
     DevToolsProtocolEventReceivedEventHandler,
 };
-use windows_core::{Result, HSTRING, PWSTR};
+use windows_core::{Interface, Result, HSTRING, PWSTR};
 use wry::{WebView, WebViewExtWindows};
 
 const MAX_FRAMES: usize = 128;
 const MAX_REQUESTS: usize = 1024;
 const MAX_EVENT_BYTES: usize = 128 * 1024;
+const NETWORK: &str = r#"{"maxTotalBufferSize":0,"maxResourceBufferSize":0,"maxPostDataSize":0}"#;
+// shortcut: Early iframe requests can precede Network.enable; coordinate a
+// pause/resume handshake if startup requests need guaranteed coverage.
+const AUTO_ATTACH: &str = r#"{"autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true,"filter":[{"type":"iframe"}]}"#;
 
 type Capture = Rc<RefCell<ManifestCapture>>;
+type Targets = Rc<RefCell<Attributions>>;
+
+#[derive(Default)]
+struct Attributions {
+    main: Attribution,
+    children: FrameTargets<ChildTarget>,
+    follows_frames: bool,
+}
+
+struct ChildTarget {
+    root: String,
+    attribution: Attribution,
+}
 
 #[derive(Default)]
 struct Attribution {
@@ -48,6 +69,41 @@ struct FrameNavigated {
 struct FrameDetached<'a> {
     frame_id: &'a str,
     reason: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AttachedTarget {
+    session_id: String,
+    target_info: TargetInfo,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TargetInfo {
+    target_id: String,
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DetachedTarget<'a> {
+    session_id: &'a str,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FrameTreeReply {
+    frame_tree: FrameTree,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FrameTree {
+    frame: Frame,
+    #[serde(default)]
+    child_frames: Vec<FrameTree>,
 }
 
 #[derive(Deserialize)]
@@ -88,45 +144,209 @@ pub(super) fn subscribe(view: &WebView, capture: &Capture) -> Result<Rc<Cell<u8>
     // The WebView2 response event has no loader ID. Chromium events identify
     // late responses without guessing which page owns a URL.
     let view = view.webview();
-    let attribution = Rc::new(RefCell::new(Attribution::default()));
-    subscribe_navigation(&view, &attribution, capture)?;
-    subscribe_requests(&view, &attribution, capture)?;
-    subscribe_responses(&view, &attribution, capture)?;
+    let targets = Rc::new(RefCell::new(Attributions::default()));
+    subscribe_navigation(&view, &targets, capture)?;
+    subscribe_requests(&view, &targets, capture)?;
+    subscribe_responses(&view, &targets, capture)?;
+    if let Err(error) = subscribe_targets(&view, &targets, capture) {
+        tracing::debug!(%error, "webview iframe observation is unavailable");
+    }
     enable_events(&view, capture)
 }
 
-fn subscribe_navigation(
-    view: &ICoreWebView2,
-    attribution: &Rc<RefCell<Attribution>>,
-    capture: &Capture,
-) -> Result<()> {
-    let navigated = Rc::clone(attribution);
+fn subscribe_navigation(view: &ICoreWebView2, targets: &Targets, capture: &Capture) -> Result<()> {
+    let navigated = Rc::clone(targets);
     on_event(
         view,
         "Page.frameNavigated",
         capture,
         false,
-        move |json, capture| {
+        move |_, session, json, capture| {
             if let Ok(event) = from_str::<FrameNavigated>(json) {
-                navigated.borrow_mut().navigate(event.frame, capture);
+                navigated
+                    .borrow_mut()
+                    .navigate(session, event.frame, capture);
             }
         },
     )?;
-    let detached = Rc::clone(attribution);
+    let detached = Rc::clone(targets);
     on_event(
         view,
         "Page.frameDetached",
         capture,
         false,
-        move |json, capture| {
+        move |_, session, json, capture| {
             if let Ok(event) = from_str::<FrameDetached<'_>>(json) {
-                detached.borrow_mut().remove_frame(event.frame_id);
-                if event.reason == Some("swap") {
+                let mut targets = detached.borrow_mut();
+                if let Some(attribution) = targets.get_mut(session) {
+                    attribution.remove_frame(event.frame_id);
+                }
+                if event.reason == Some("swap") && !targets.follows_frames {
                     capture.mark_incomplete(ManifestCaptureGap::FrameSwap);
                 }
             }
         },
     )
+}
+
+fn subscribe_targets(view: &ICoreWebView2, targets: &Targets, capture: &Capture) -> Result<()> {
+    view.cast::<ICoreWebView2_11>()?;
+    let attached = Rc::clone(targets);
+    let child_capture = Rc::clone(capture);
+    on_event(
+        view,
+        "Target.attachedToTarget",
+        capture,
+        false,
+        move |view, parent, json, capture| {
+            let Ok(event) = from_str::<AttachedTarget>(json) else {
+                return;
+            };
+            if event.target_info.kind != "iframe" {
+                return;
+            }
+            let session = event.session_id;
+            let registered = attached.borrow_mut().children.attach(
+                &session,
+                parent,
+                ChildTarget {
+                    root: event.target_info.target_id,
+                    attribution: Attribution::default(),
+                },
+                capture,
+            );
+            if !registered {
+                return;
+            }
+            if let Err(error) = enable_child(view, &session, &attached, &child_capture) {
+                tracing::debug!(%error, "webview iframe observation could not start");
+                capture.mark_incomplete(ManifestCaptureGap::FrameSwap);
+            }
+        },
+    )?;
+    let detached = Rc::clone(targets);
+    on_event(
+        view,
+        "Target.detachedFromTarget",
+        capture,
+        false,
+        move |_, _, json, _| {
+            if let Ok(event) = from_str::<DetachedTarget<'_>>(json) {
+                detached.borrow_mut().children.detach(event.session_id);
+            }
+        },
+    )?;
+    let targets = Rc::clone(targets);
+    let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |status, _| {
+        match status {
+            Ok(()) => targets.borrow_mut().follows_frames = true,
+            Err(error) => tracing::debug!(%error, "webview iframe auto-attach is unavailable"),
+        }
+        Ok(())
+    }));
+    // SAFETY: The UI-thread webview retains its completion handler.
+    unsafe {
+        view.CallDevToolsProtocolMethod(
+            &HSTRING::from("Target.setAutoAttach"),
+            &HSTRING::from(AUTO_ATTACH),
+            &handler,
+        )
+    }
+}
+
+fn enable_child(
+    view: &ICoreWebView2,
+    session: &str,
+    targets: &Targets,
+    capture: &Capture,
+) -> Result<()> {
+    let view = view.cast::<ICoreWebView2_11>()?;
+    for (method, params) in [
+        ("Page.enable", "{}"),
+        ("Network.enable", NETWORK),
+        ("Target.setAutoAttach", AUTO_ATTACH),
+    ] {
+        let capture = Rc::clone(capture);
+        let targets = Rc::clone(targets);
+        let child = session.to_owned();
+        call_child(&view, session, method, params, move |status, _| {
+            if let Err(error) = status {
+                tracing::debug!(%error, method, "webview iframe observation is incomplete");
+                if targets.borrow_mut().children.get_mut(&child).is_some() {
+                    capture
+                        .borrow_mut()
+                        .mark_incomplete(ManifestCaptureGap::FrameSwap);
+                }
+            }
+            Ok(())
+        })?;
+    }
+    let targets = Rc::clone(targets);
+    let child = session.to_owned();
+    call_child(
+        &view,
+        session,
+        "Page.getFrameTree",
+        "{}",
+        move |status, json| {
+            if status.is_ok() && json.len() <= MAX_EVENT_BYTES {
+                if let Ok(reply) = from_str::<FrameTreeReply>(&json) {
+                    if let Some(child) = targets.borrow_mut().children.get_mut(&child) {
+                        if reply.frame_tree.frame.id == child.root {
+                            child.attribution.seed(reply.frame_tree);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        },
+    )
+}
+
+fn call_child(
+    view: &ICoreWebView2_11,
+    session: &str,
+    method: &str,
+    params: &str,
+    completed: impl Fn(windows_core::Result<()>, String) -> Result<()> + 'static,
+) -> Result<()> {
+    let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(completed));
+    // SAFETY: The UI-thread webview retains its completion handler.
+    unsafe {
+        view.CallDevToolsProtocolMethodForSession(
+            &HSTRING::from(session),
+            &HSTRING::from(method),
+            &HSTRING::from(params),
+            &handler,
+        )
+    }
+}
+
+impl Attributions {
+    fn get_mut(&mut self, session: &str) -> Option<&mut Attribution> {
+        if session.is_empty() {
+            return Some(&mut self.main);
+        }
+        self.children
+            .get_mut(session)
+            .map(|child| &mut child.attribution)
+    }
+
+    fn navigate(&mut self, session: &str, mut frame: Frame, capture: &mut ManifestCapture) {
+        if session.is_empty() && frame.parent_id.is_none() {
+            self.children.clear();
+            capture.commit_document();
+        } else if let Some(child) = self.children.get_mut(session) {
+            if frame.id == child.root {
+                frame.parent_id = None;
+            } else if frame.parent_id.is_none() {
+                return;
+            }
+        }
+        if let Some(attribution) = self.get_mut(session) {
+            attribution.navigate(frame, capture);
+        }
+    }
 }
 
 impl Attribution {
@@ -138,13 +358,26 @@ impl Attribution {
             self.remove_frame(&frame.id);
         } else {
             self.frames.clear();
-            capture.commit_document();
         }
         if self.frames.len() >= MAX_FRAMES {
             capture.mark_incomplete(ManifestCaptureGap::FrameLimit);
             return;
         }
         self.frames.insert(frame.id.clone(), frame);
+    }
+
+    fn seed(&mut self, tree: FrameTree) {
+        if self.frames.len() >= MAX_FRAMES {
+            return;
+        }
+        let id = tree.frame.id.clone();
+        let loader = tree.frame.loader_id.clone();
+        let frame = self.frames.entry(id).or_insert(tree.frame);
+        if frame.loader_id == loader {
+            for child in tree.child_frames {
+                self.seed(child);
+            }
+        }
     }
 
     fn remove_frame(&mut self, id: &str) {
@@ -195,20 +428,19 @@ impl Attribution {
     }
 }
 
-fn subscribe_requests(
-    view: &ICoreWebView2,
-    attribution: &Rc<RefCell<Attribution>>,
-    capture: &Capture,
-) -> Result<()> {
-    let starting = Rc::clone(attribution);
+fn subscribe_requests(view: &ICoreWebView2, targets: &Targets, capture: &Capture) -> Result<()> {
+    let starting = Rc::clone(targets);
     on_event(
         view,
         "Network.requestWillBeSent",
         capture,
         true,
-        move |json, capture| {
+        move |_, session, json, capture| {
             if let Ok(event) = from_str::<RequestStarted<'_>>(json) {
-                let mut starting = starting.borrow_mut();
+                let mut targets = starting.borrow_mut();
+                let Some(starting) = targets.get_mut(session) else {
+                    return;
+                };
                 starting.update_document(capture);
                 if event.redirect_response.is_some() {
                     return;
@@ -222,30 +454,30 @@ fn subscribe_requests(
         },
     )?;
     for event in ["Network.loadingFinished", "Network.loadingFailed"] {
-        let finished = Rc::clone(attribution);
-        on_event(view, event, capture, true, move |json, _| {
+        let finished = Rc::clone(targets);
+        on_event(view, event, capture, true, move |_, session, json, _| {
             if let Ok(event) = from_str::<RequestEvent<'_>>(json) {
-                finished.borrow_mut().requests.remove(event.request_id);
+                if let Some(target) = finished.borrow_mut().get_mut(session) {
+                    target.requests.remove(event.request_id);
+                }
             }
         })?;
     }
     Ok(())
 }
 
-fn subscribe_responses(
-    view: &ICoreWebView2,
-    attribution: &Rc<RefCell<Attribution>>,
-    capture: &Capture,
-) -> Result<()> {
-    let attribution = Rc::clone(attribution);
+fn subscribe_responses(view: &ICoreWebView2, targets: &Targets, capture: &Capture) -> Result<()> {
+    let targets = Rc::clone(targets);
     on_event(
         view,
         "Network.responseReceived",
         capture,
         true,
-        move |json, capture| {
+        move |_, session, json, capture| {
             if let Ok(event) = from_str::<ResponseReceived<'_>>(json) {
-                attribution.borrow_mut().response(event, capture);
+                if let Some(target) = targets.borrow_mut().get_mut(session) {
+                    target.response(event, capture);
+                }
             }
         },
     )
@@ -256,28 +488,35 @@ fn on_event(
     event: &str,
     capture: &Capture,
     recording_only: bool,
-    read: impl Fn(&str, &mut ManifestCapture) + 'static,
+    read: impl Fn(&ICoreWebView2, &str, &str, &mut ManifestCapture) + 'static,
 ) -> Result<()> {
     let capture = Rc::clone(capture);
-    let handler = DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
-        let Some(args) = args else {
-            return Ok(());
-        };
-        if recording_only && capture.borrow().document().is_none() {
-            return Ok(());
-        }
-        let mut json = PWSTR::null();
-        // SAFETY: The callback args are live on the UI thread and return an owned string.
-        unsafe { args.ParameterObjectAsJson(&mut json) }?;
-        let json = take_pwstr(json);
-        let mut capture = capture.borrow_mut();
-        if json.len() > MAX_EVENT_BYTES {
-            capture.mark_incomplete(ManifestCaptureGap::EventSizeLimit);
-        } else {
-            read(&json, &mut capture);
-        }
-        Ok(())
-    }));
+    let handler =
+        DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |sender, args| {
+            let (Some(view), Some(args)) = (sender, args) else {
+                return Ok(());
+            };
+            if recording_only && capture.borrow().document().is_none() {
+                return Ok(());
+            }
+            let mut json = PWSTR::null();
+            let mut session = PWSTR::null();
+            if let Ok(args) = args.cast::<ICoreWebView2DevToolsProtocolEventReceivedEventArgs2>() {
+                // SAFETY: The callback args are live and return an owned session ID.
+                unsafe { args.SessionId(&mut session) }?;
+            }
+            let session = take_pwstr(session);
+            // SAFETY: The callback args are live on the UI thread and return an owned string.
+            unsafe { args.ParameterObjectAsJson(&mut json) }?;
+            let json = take_pwstr(json);
+            let mut capture = capture.borrow_mut();
+            if json.len() > MAX_EVENT_BYTES {
+                capture.mark_incomplete(ManifestCaptureGap::EventSizeLimit);
+            } else {
+                read(&view, &session, &json, &mut capture);
+            }
+            Ok(())
+        }));
     // SAFETY: The receiver belongs to this UI-thread webview and retains the handler.
     unsafe {
         view.GetDevToolsProtocolEventReceiver(&HSTRING::from(event))?
@@ -286,13 +525,7 @@ fn on_event(
 }
 
 fn enable_events(view: &ICoreWebView2, capture: &Capture) -> Result<Rc<Cell<u8>>> {
-    let commands = [
-        ("Page.enable", "{}"),
-        (
-            "Network.enable",
-            r#"{"maxTotalBufferSize":0,"maxResourceBufferSize":0,"maxPostDataSize":0}"#,
-        ),
-    ];
+    let commands = [("Page.enable", "{}"), ("Network.enable", NETWORK)];
     let pending = Rc::new(Cell::new(2u8));
     for (method, params) in commands {
         let pending = Rc::clone(&pending);
