@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::features::downloads::transfer::{
-    cancellable, granted_length, Pacing, TransferError, TransferRequest,
+    cancellable, granted_length, Pacing, ProgressListener, TransferError, TransferRequest,
 };
 use crate::ports::fs::{StorageError, StoragePort};
 use crate::ports::net::{ByteRange, HttpPort};
@@ -13,8 +13,8 @@ use crate::ports::net::{ByteRange, HttpPort};
 /// Downloads a response body sequentially.
 ///
 /// The destination is not preallocated. A resumed download appends at
-/// `resume_from` when the server honors the range, and restarts from zero when
-/// it ignores the range. Each chunk is paced before it is written.
+/// `resume_from` when the server returns the requested range. A strong ETag,
+/// when known, also binds the response to the previous representation.
 ///
 /// # Errors
 ///
@@ -25,6 +25,7 @@ pub async fn run(
     request: &TransferRequest,
     cancel: &AtomicBool,
     pacing: Option<&dyn Pacing>,
+    listener: Option<&dyn ProgressListener>,
     on_chunk: &mut (dyn FnMut(u64) + Send),
 ) -> Result<u64, TransferError> {
     if cancel.load(Ordering::Relaxed) {
@@ -34,29 +35,27 @@ pub async fn run(
     let destination = &request.destination;
     let total = request.total;
     let resume_from = request.resume_from;
-    if resume_from > 0 && total == Some(resume_from) {
-        storage.sync(destination)?;
-        return Ok(resume_from);
-    }
     let range = (resume_from > 0)
         .then(|| total.map(|total| ByteRange::new(resume_from, total)))
         .flatten();
-    let mut response = cancellable(http.get(url, range), cancel).await??;
+    let (mut response, representation) = match &request.representation {
+        Some(expected) => (
+            cancellable(http.get_matching(url, range, expected), cancel).await??,
+            None,
+        ),
+        None if range.is_some() => (cancellable(http.get(url, range), cancel).await??, None),
+        None => cancellable(http.get_full(url), cancel).await??,
+    };
     let mut offset = resume_from;
     match response.status {
         200 => {
             clear_destination(storage, destination)?;
+            if let Some(listener) = listener.filter(|_| request.representation.is_none()) {
+                listener.on_full_response(request.id, representation, response.total_size)?;
+            }
             offset = 0;
         }
-        206 => {}
-        416 => {
-            if total == Some(resume_from) {
-                return Ok(resume_from);
-            }
-            return Err(TransferError::Http(crate::ports::net::HttpError::Status(
-                416,
-            )));
-        }
+        206 if range.is_some() => {}
         status => {
             return Err(TransferError::Http(crate::ports::net::HttpError::Status(
                 status,
@@ -100,7 +99,8 @@ pub async fn run(
 /// The adapter opens without creating, and the first append creates the file.
 fn clear_destination(storage: &dyn StoragePort, destination: &Path) -> Result<(), TransferError> {
     match storage.truncate(destination, 0) {
-        Ok(()) | Err(StorageError::NotFound(_)) => Ok(()),
+        Ok(()) => Ok(storage.sync(destination)?),
+        Err(StorageError::NotFound(_)) => Ok(()),
         Err(error) => Err(error.into()),
     }
 }
@@ -125,6 +125,10 @@ mod tests {
             resume_from,
             segment_count: 4,
             supports_ranges: false,
+            representation: crate::ports::net::Representation::new(
+                Url::parse("https://example.test/file.bin").expect("url"),
+                "\"test\"",
+            ),
             saved_segments: Vec::new(),
             elapsed_base: time::Duration::ZERO,
             concurrency: Arc::new(crate::features::downloads::transfer::SharedConcurrency::new(4)),
@@ -285,6 +289,14 @@ mod tests {
     }
 
     impl HttpPort for FakeHttp {
+        fn get_matching<'a>(
+            &'a self,
+            url: &'a Url,
+            range: Option<ByteRange>,
+            _expected: &'a crate::ports::net::Representation,
+        ) -> HttpFuture<'a, Result<HttpResponse, crate::ports::net::HttpError>> {
+            self.get(url, range)
+        }
         fn head(
             &self,
             _url: &Url,
@@ -335,6 +347,7 @@ mod tests {
             &request,
             &cancel,
             Some(&pacing),
+            None,
             &mut on_chunk,
         );
         tokio::pin!(run);
@@ -382,6 +395,7 @@ mod tests {
             &request,
             &cancel,
             Some(&pacing),
+            None,
             &mut on_chunk,
         );
         tokio::pin!(run);
@@ -418,6 +432,7 @@ mod tests {
             &request(Some(5), 0),
             &cancel,
             None,
+            None,
             &mut |len| chunks.push(len),
         )
         .await
@@ -452,6 +467,7 @@ mod tests {
             &request(Some(3), 2),
             &cancel,
             None,
+            None,
             &mut |_| {},
         )
         .await
@@ -484,6 +500,7 @@ mod tests {
             &request(Some(3), 0),
             &cancel,
             None,
+            None,
             &mut |_| {},
         )
         .await
@@ -511,6 +528,7 @@ mod tests {
             &request(Some(5), 0),
             &cancel,
             None,
+            None,
             &mut |_| {},
         )
         .await;
@@ -532,7 +550,7 @@ mod tests {
         let mut request = request(Some(5), 0);
         request.destination = destination.clone();
 
-        let written = run(&http, &storage, &request, &cancel, None, &mut |_| {})
+        let written = run(&http, &storage, &request, &cancel, None, None, &mut |_| {})
             .await
             .expect("transfer");
 

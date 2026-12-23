@@ -59,6 +59,20 @@ pub struct ProgressUpdate {
 pub trait ProgressListener: Send + Sync {
     /// Records one coalesced progress snapshot.
     fn on_progress(&self, update: ProgressUpdate);
+
+    /// Records the identity of a fresh full response before any of its bytes are written.
+    ///
+    /// # Errors
+    ///
+    /// Returns a transfer error when the identity cannot be persisted.
+    fn on_full_response(
+        &self,
+        _id: DownloadId,
+        _representation: Option<crate::ports::net::Representation>,
+        _total: Option<u64>,
+    ) -> Result<(), TransferError> {
+        Ok(())
+    }
 }
 
 /// Receives segment snapshots so the owner can persist resume state.

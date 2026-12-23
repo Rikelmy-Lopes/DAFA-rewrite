@@ -314,7 +314,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn restored_stale_progress_resumes_from_partial_file_length() {
+    async fn restored_single_stream_with_ranges_resumes_without_a_validator() {
         let fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 1);
         let id = DownloadId::from_uuid(uuid::Uuid::from_u128(9));
         let mut download = Download::new(
@@ -326,6 +326,8 @@ mod tests {
             OffsetDateTime::from_unix_timestamp(900).expect("time"),
         );
         download.state = DownloadState::Running;
+        download.supports_ranges = true;
+        *fixture.http.etag.lock().expect("lock") = None;
         download
             .progress
             .record(0, Some(5), time::Duration::ZERO, 0)
@@ -371,6 +373,8 @@ mod tests {
             OffsetDateTime::from_unix_timestamp(900).expect("time"),
         );
         download.state = DownloadState::Running;
+        download.representation =
+            crate::ports::net::Representation::new(download.source_url.clone(), "\"original\"");
         download
             .progress
             .record(4, Some(5), time::Duration::ZERO, 0)
@@ -421,6 +425,8 @@ mod tests {
         );
         download.state = DownloadState::Running;
         download.supports_ranges = supports_ranges;
+        download.representation =
+            crate::ports::net::Representation::new(download.source_url.clone(), "\"original\"");
         let mut segments = Vec::new();
         let mut part = vec![0_u8; data.len()];
         for (index, offset) in [2_u64, 4, 0, 3].into_iter().enumerate() {
@@ -501,9 +507,96 @@ mod tests {
         assert!(fixture.storage.contents(&destination()).is_none());
     }
 
-    async fn assert_restarted_segmented_download_resumes(supports_ranges: bool) {
+    #[tokio::test]
+    async fn same_size_replacement_discards_all_saved_segments() {
+        let fixture = restored_segmented_fixture(true);
+        let id = fixture.service.downloads()[0].id;
+        *fixture.http.etag.lock().expect("lock") = Some("\"replacement\"");
+        fixture
+            .storage
+            .files
+            .lock()
+            .expect("lock")
+            .insert(part_destination(), vec![b'X'; RESTART_DATA.len()]);
+
+        fixture
+            .service
+            .apply(&ResumeDownload { id })
+            .await
+            .expect("resume");
+        fixture.service.wait_for_idle().await;
+
+        let requests = fixture.http.requests.lock().expect("lock");
+        assert!(requests[0].is_some());
+        assert_eq!(requests.last(), Some(&None));
+        assert_eq!(
+            fixture.storage.contents(&destination()),
+            Some(RESTART_DATA.to_vec())
+        );
+        let saved = fixture.state.queue.lock().expect("lock");
+        let replacement = saved.as_ref().expect("queue").get(id).expect("download");
+        assert_eq!(
+            replacement
+                .representation
+                .as_ref()
+                .map(crate::ports::net::Representation::etag),
+            Some("\"replacement\"")
+        );
+    }
+
+    #[tokio::test]
+    async fn checkpoint_without_ranges_or_validator_restarts_with_a_full_request() {
+        let fixture = restored_segmented_fixture(false);
+        let id = fixture.service.downloads()[0].id;
+        fixture
+            .service
+            .shared
+            .queue
+            .lock()
+            .expect("lock")
+            .get_mut(id)
+            .expect("download")
+            .representation = None;
+        *fixture.http.etag.lock().expect("lock") = None;
+        fixture
+            .storage
+            .files
+            .lock()
+            .expect("lock")
+            .insert(part_destination(), vec![b'X'; RESTART_DATA.len()]);
+
+        fixture
+            .service
+            .apply(&ResumeDownload { id })
+            .await
+            .expect("resume");
+        fixture.service.wait_for_idle().await;
+
+        assert_eq!(*fixture.http.requests.lock().expect("lock"), vec![None]);
+        assert_eq!(
+            fixture.storage.contents(&destination()),
+            Some(RESTART_DATA.to_vec())
+        );
+    }
+
+    async fn assert_restarted_segmented_download_resumes(
+        supports_ranges: bool,
+        has_validator: bool,
+    ) {
         let fixture = restored_segmented_fixture(supports_ranges);
         let id = fixture.service.downloads()[0].id;
+        if !has_validator {
+            fixture
+                .service
+                .shared
+                .queue
+                .lock()
+                .expect("lock")
+                .get_mut(id)
+                .expect("download")
+                .representation = None;
+            *fixture.http.etag.lock().expect("lock") = None;
+        }
 
         fixture
             .service
@@ -541,12 +634,17 @@ mod tests {
 
     #[tokio::test]
     async fn restart_resumes_segmented_download_with_range_support() {
-        assert_restarted_segmented_download_resumes(true).await;
+        assert_restarted_segmented_download_resumes(true, true).await;
     }
 
     #[tokio::test]
-    async fn restart_resumes_legacy_segmented_download_without_range_support() {
-        assert_restarted_segmented_download_resumes(false).await;
+    async fn restart_resumes_validated_segments_without_advertised_range_support() {
+        assert_restarted_segmented_download_resumes(false, true).await;
+    }
+
+    #[tokio::test]
+    async fn restart_resumes_segments_without_a_validator_when_ranges_are_supported() {
+        assert_restarted_segmented_download_resumes(true, false).await;
     }
 
     #[tokio::test]

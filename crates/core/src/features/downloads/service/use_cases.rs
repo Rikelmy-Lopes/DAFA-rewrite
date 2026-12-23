@@ -189,6 +189,7 @@ impl DownloadsService {
                 filename: video_filename(&url, video_extension),
                 total_size: None,
                 supports_ranges: false,
+                representation: None,
             }
         } else {
             resolve_target_with_metadata(
@@ -250,6 +251,7 @@ impl DownloadsService {
         };
         download.video = video;
         download.supports_ranges = target.supports_ranges;
+        download.representation = target.representation;
         if command.mode == EnqueueMode::Start {
             if let Err(error) =
                 download.transition_to(DownloadState::Queued, self.shared.clock.now())

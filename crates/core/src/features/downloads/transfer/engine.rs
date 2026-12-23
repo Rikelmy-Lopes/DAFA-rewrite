@@ -22,7 +22,7 @@ use crate::features::downloads::transfer::{
 use crate::ids::DownloadId;
 use crate::logging::{format_error_chain, redact_url};
 use crate::ports::fs::StoragePort;
-use crate::ports::net::HttpPort;
+use crate::ports::net::{HttpPort, Representation};
 
 /// Bounded retry policy with exponential backoff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +74,8 @@ pub struct TransferRequest {
     pub segment_count: u32,
     /// Whether the server advertises range support.
     pub supports_ranges: bool,
+    /// Strong validator for all requests that can reuse existing bytes.
+    pub representation: Option<Representation>,
     /// Saved segments for a segmented resume.
     pub saved_segments: Vec<Segment>,
     /// Active elapsed time accumulated before this transfer run.
@@ -222,6 +224,18 @@ impl TransferEngine {
         listener: Option<&dyn ProgressListener>,
     ) -> Result<TransferOutcome, TransferError> {
         let mut current = request.clone();
+        if current.representation.is_none() && !current.supports_ranges {
+            current.resume_from = 0;
+            current.saved_segments.clear();
+            current.supports_ranges = false;
+            current.total = None;
+        }
+        if !current
+            .total
+            .is_some_and(|total| current.resume_from < total)
+        {
+            current.resume_from = 0;
+        }
         let mut attempt = 1;
         loop {
             match self.attempt(&current, &cancel, listener).await {
@@ -261,6 +275,9 @@ impl TransferEngine {
     }
 
     fn refresh_resume(&self, request: &mut TransferRequest) {
+        if request.representation.is_none() && !request.supports_ranges {
+            return;
+        }
         let Some(source) = &self.resume else {
             return;
         };
@@ -273,7 +290,11 @@ impl TransferEngine {
             segments = state.segments.len(),
             "resume point refreshed before the next attempt"
         );
-        request.resume_from = state.resume_from;
+        request.resume_from = if request.total.is_some_and(|total| state.resume_from < total) {
+            state.resume_from
+        } else {
+            0
+        };
         request.saved_segments = state.segments;
     }
 
@@ -283,7 +304,11 @@ impl TransferEngine {
         cancel: &Arc<AtomicBool>,
         listener: Option<&dyn ProgressListener>,
     ) -> Result<TransferOutcome, TransferError> {
-        let segments = if request.saved_segments.is_empty() {
+        let segments = if request
+            .saved_segments
+            .iter()
+            .all(|segment| segment.remaining() == 0)
+        {
             split(request.total, request.segment_count)
         } else {
             request.saved_segments.clone()
@@ -329,6 +354,7 @@ impl TransferEngine {
             request,
             cancel,
             self.pacing.as_deref(),
+            listener,
             &mut on_chunk,
         );
         tokio::pin!(run);
@@ -381,6 +407,7 @@ impl TransferEngine {
                 url: request.url.clone(),
                 destination: request.destination.clone(),
                 segments,
+                representation: request.representation.clone(),
             },
             Arc::clone(&cancel),
             sender,
@@ -646,7 +673,21 @@ mod tests {
         }
     }
 
+    macro_rules! matching_test_get {
+        () => {
+            fn get_matching<'a>(
+                &'a self,
+                url: &'a Url,
+                range: Option<ByteRange>,
+                _expected: &'a Representation,
+            ) -> HttpFuture<'a, Result<HttpResponse, HttpError>> {
+                self.get(url, range)
+            }
+        };
+    }
+
     impl HttpPort for RangeHttp {
+        matching_test_get!();
         fn head(&self, _url: &Url) -> HttpFuture<'_, Result<HeadResponse, HttpError>> {
             Box::pin(async move {
                 Ok(HeadResponse {
@@ -654,6 +695,7 @@ mod tests {
                     content_type: None,
                     filename: None,
                     supports_ranges: self.supports_ranges,
+                    representation: None,
                 })
             })
         }
@@ -693,6 +735,7 @@ mod tests {
     }
 
     impl HttpPort for FailingHttp {
+        matching_test_get!();
         fn head(&self, _url: &Url) -> HttpFuture<'_, Result<HeadResponse, HttpError>> {
             Box::pin(async { Err(HttpError::Transport("unused".to_owned())) })
         }
@@ -735,6 +778,10 @@ mod tests {
             resume_from: 0,
             segment_count: 4,
             supports_ranges,
+            representation: Representation::new(
+                Url::parse("https://example.test/file.bin").expect("url"),
+                "\"test\"",
+            ),
             saved_segments: Vec::new(),
             elapsed_base: time::Duration::ZERO,
             concurrency: Arc::new(SharedConcurrency::new(4)),
@@ -1028,6 +1075,7 @@ mod tests {
     }
 
     impl HttpPort for CutOnceHttp {
+        matching_test_get!();
         fn head(&self, _url: &Url) -> HttpFuture<'_, Result<HeadResponse, HttpError>> {
             let total = Some(u64::try_from(self.data.len()).unwrap_or(0));
             Box::pin(async move {
@@ -1036,6 +1084,7 @@ mod tests {
                     content_type: None,
                     filename: None,
                     supports_ranges: false,
+                    representation: None,
                 })
             })
         }
@@ -1160,6 +1209,7 @@ mod tests {
     }
 
     impl HttpPort for InterruptedSegmentHttp {
+        matching_test_get!();
         fn head(&self, _url: &Url) -> HttpFuture<'_, Result<HeadResponse, HttpError>> {
             let total = Some(u64::try_from(self.data.len()).unwrap_or(0));
             Box::pin(async move {
@@ -1168,6 +1218,7 @@ mod tests {
                     content_type: None,
                     filename: None,
                     supports_ranges: true,
+                    representation: None,
                 })
             })
         }
@@ -1392,6 +1443,7 @@ mod tests {
     }
 
     impl HttpPort for AlwaysRateLimited {
+        matching_test_get!();
         fn head(&self, _url: &Url) -> HttpFuture<'_, Result<HeadResponse, HttpError>> {
             Box::pin(async { Err(HttpError::Status(404)) })
         }

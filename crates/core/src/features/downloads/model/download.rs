@@ -34,6 +34,8 @@ pub struct Download {
     pub segment_count: u32,
     /// Whether the server advertised byte-range support when resolved.
     pub supports_ranges: bool,
+    /// Strong validator associated with the partial file.
+    pub representation: Option<crate::ports::net::Representation>,
     /// Last failure message, when failed.
     pub last_error: Option<String>,
     /// Creation time; queue order is oldest first.
@@ -64,6 +66,7 @@ impl Download {
             progress: Progress::new(None),
             segment_count: segment_count.max(1),
             supports_ranges: false,
+            representation: None,
             last_error: None,
             created_at: now,
             updated_at: now,

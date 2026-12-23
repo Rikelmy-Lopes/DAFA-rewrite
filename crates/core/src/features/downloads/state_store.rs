@@ -58,6 +58,8 @@ struct DownloadRecord {
     segment_count: u32,
     #[serde(default)]
     supports_ranges: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    representation: Option<crate::ports::net::Representation>,
     last_error: Option<String>,
     created_at: i64,
     updated_at: i64,
@@ -81,6 +83,7 @@ impl DownloadRecord {
             elapsed_seconds: download.progress.elapsed().whole_seconds().max(0),
             segment_count: download.segment_count,
             supports_ranges: download.supports_ranges,
+            representation: download.representation.clone(),
             last_error: download.last_error.clone(),
             created_at: download.created_at.unix_timestamp(),
             updated_at: download.updated_at.unix_timestamp(),
@@ -103,6 +106,7 @@ impl DownloadRecord {
         download.bandwidth_limit = self.bandwidth_limit;
         download.video = self.video;
         download.supports_ranges = self.supports_ranges;
+        download.representation = self.representation;
         download.state = state;
         download.progress = if self.total_estimated {
             Progress::estimated(self.total)
@@ -276,7 +280,10 @@ mod tests {
     fn round_trip_preserves_every_documented_field() {
         let (_directory, store) = store();
         let mut queue = Queue::new();
-        queue.add(download(1, DownloadState::Completed, 10));
+        let mut item = download(1, DownloadState::Completed, 10);
+        item.representation =
+            crate::ports::net::Representation::new(item.source_url.clone(), "\"v1\"");
+        queue.add(item);
 
         store.save(&queue).expect("save");
         let restored = store.load().expect("load");
@@ -291,6 +298,7 @@ mod tests {
         assert_eq!(item.progress.total(), Some(100));
         assert_eq!(item.progress.elapsed(), time::Duration::seconds(2));
         assert!(item.supports_ranges);
+        assert_eq!(item.representation, queue.ordered()[0].representation);
         assert_eq!(item.last_error.as_deref(), Some("earlier failure"));
         assert!(restored.warning.is_none());
     }

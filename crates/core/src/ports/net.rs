@@ -85,6 +85,42 @@ pub trait ResponseBody: Send {
     fn next_chunk(&mut self) -> HttpFuture<'_, Result<Option<Bytes>, HttpError>>;
 }
 
+/// A strong ETag scoped to the URL that supplied it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Representation {
+    url: Url,
+    etag: String,
+}
+
+impl std::fmt::Debug for Representation {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Representation")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Representation {
+    /// Accepts only quoted, strong ASCII entity tags.
+    #[must_use]
+    pub fn new(url: Url, etag: &str) -> Option<Self> {
+        let opaque = etag.strip_prefix('"')?.strip_suffix('"')?;
+        opaque
+            .bytes()
+            .all(|byte| byte == 0x21 || (0x23..=0x7e).contains(&byte))
+            .then(|| Self {
+                url,
+                etag: etag.to_owned(),
+            })
+    }
+
+    /// Returns the value for the `If-Match` header.
+    #[must_use]
+    pub fn etag(&self) -> &str {
+        &self.etag
+    }
+}
+
 /// Metadata returned by a `HEAD` request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeadResponse {
@@ -96,6 +132,8 @@ pub struct HeadResponse {
     pub filename: Option<String>,
     /// Whether the server advertises byte-range support.
     pub supports_ranges: bool,
+    /// Strong validator for this response, when available.
+    pub representation: Option<Representation>,
 }
 
 /// Response to a ranged or plain `GET` request.
@@ -179,6 +217,26 @@ pub trait HttpPort: Send + Sync {
         url: &'a Url,
         range: Option<ByteRange>,
     ) -> HttpFuture<'a, Result<HttpResponse, HttpError>>;
+
+    /// Requests bytes only from the specified representation.
+    ///
+    /// Returns status 412 if the response cannot be verified.
+    fn get_matching<'a>(
+        &'a self,
+        _url: &'a Url,
+        _range: Option<ByteRange>,
+        _expected: &'a Representation,
+    ) -> HttpFuture<'a, Result<HttpResponse, HttpError>> {
+        Box::pin(async { Err(HttpError::Status(412)) })
+    }
+
+    /// Requests a whole file and reports its strong validator when available.
+    fn get_full<'a>(
+        &'a self,
+        url: &'a Url,
+    ) -> HttpFuture<'a, Result<(HttpResponse, Option<Representation>), HttpError>> {
+        Box::pin(async move { Ok((self.get(url, None).await?, None)) })
+    }
 
     /// Sends a GET with an optional browser origin and reports the final URL and returned range.
     fn get_resource<'a>(

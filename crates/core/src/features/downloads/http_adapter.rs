@@ -6,7 +6,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use reqwest::header::{
     HeaderMap, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
-    ORIGIN, RANGE, REFERER,
+    ETAG, IF_MATCH, ORIGIN, RANGE, REFERER,
 };
 use reqwest::StatusCode;
 use url::Url;
@@ -15,7 +15,7 @@ use crate::features::downloads::model::filename::filename_from_url;
 use crate::logging::{format_error_chain, redact_url};
 use crate::ports::net::{
     ByteRange, HeadResponse, HttpError, HttpFuture, HttpOrigin, HttpPort, HttpResource,
-    HttpResponse, ResponseBody,
+    HttpResponse, Representation, ResponseBody,
 };
 
 /// Upper bound for establishing a connection.
@@ -110,6 +110,7 @@ impl HttpPort for ReqwestHttp {
                 content_type,
                 filename,
                 supports_ranges,
+                representation: representation(response.url(), headers),
             })
         })
     }
@@ -119,7 +120,13 @@ impl HttpPort for ReqwestHttp {
         url: &'a Url,
         range: Option<ByteRange>,
     ) -> HttpFuture<'a, Result<HttpResponse, HttpError>> {
-        Box::pin(async move { Ok(self.get_resource(url, range, None).await?.response) })
+        Box::pin(async move {
+            let resource = self.get_resource(url, range, None).await?;
+            if range.is_some() && resource.response.status == 206 && resource.range != range {
+                return Err(HttpError::Status(412));
+            }
+            Ok(resource.response)
+        })
     }
 
     fn get_resource<'a>(
@@ -128,8 +135,48 @@ impl HttpPort for ReqwestHttp {
         range: Option<ByteRange>,
         origin: Option<&'a HttpOrigin>,
     ) -> HttpFuture<'a, Result<HttpResource, HttpError>> {
+        Box::pin(async move { Ok(self.fetch_resource(url, range, origin, None).await?.0) })
+    }
+
+    fn get_matching<'a>(
+        &'a self,
+        url: &'a Url,
+        range: Option<ByteRange>,
+        expected: &'a Representation,
+    ) -> HttpFuture<'a, Result<HttpResponse, HttpError>> {
         Box::pin(async move {
-            let request = self.resource_request(url, range, origin);
+            Ok(self
+                .fetch_resource(url, range, None, Some(expected))
+                .await?
+                .0
+                .response)
+        })
+    }
+
+    fn get_full<'a>(
+        &'a self,
+        url: &'a Url,
+    ) -> HttpFuture<'a, Result<(HttpResponse, Option<Representation>), HttpError>> {
+        Box::pin(async move {
+            let (resource, representation) = self.fetch_resource(url, None, None, None).await?;
+            Ok((resource.response, representation))
+        })
+    }
+}
+
+impl ReqwestHttp {
+    fn fetch_resource<'a>(
+        &'a self,
+        url: &'a Url,
+        range: Option<ByteRange>,
+        origin: Option<&'a HttpOrigin>,
+        expected: Option<&'a Representation>,
+    ) -> HttpFuture<'a, Result<(HttpResource, Option<Representation>), HttpError>> {
+        Box::pin(async move {
+            let mut request = self.resource_request(url, range, origin);
+            if let Some(expected) = expected {
+                request = request.header(IF_MATCH, expected.etag());
+            }
             let response = request.send().await.map_err(|error| {
                 HttpError::Transport(format!(
                     "GET {}: {}",
@@ -139,12 +186,20 @@ impl HttpPort for ReqwestHttp {
             })?;
             let status = response.status();
             let headers = response.headers();
-            validate_download_response(status, headers, url)?;
             let final_url = response.url().clone();
+            let representation = representation(&final_url, headers);
             let actual_range = headers
                 .get(CONTENT_RANGE)
                 .and_then(|value| value.to_str().ok())
                 .and_then(response_range);
+            if let Some(expected) = expected {
+                verify_representation(
+                    status,
+                    (expected, range),
+                    (representation.as_ref(), actual_range),
+                )?;
+            }
+            validate_download_response(status, headers, url)?;
             let total_size = headers
                 .get(CONTENT_RANGE)
                 .and_then(|value| value.to_str().ok())
@@ -153,17 +208,50 @@ impl HttpPort for ReqwestHttp {
             let body: Box<dyn ResponseBody> = Box::new(TimedBody {
                 inner: ReqwestBody { response },
             });
-            Ok(HttpResource {
-                final_url,
-                range: actual_range,
-                response: HttpResponse {
-                    status: status.as_u16(),
-                    total_size,
-                    body,
+            Ok((
+                HttpResource {
+                    final_url,
+                    range: actual_range,
+                    response: HttpResponse {
+                        status: status.as_u16(),
+                        total_size,
+                        body,
+                    },
                 },
-            })
+                representation,
+            ))
         })
     }
+}
+
+fn representation(url: &Url, headers: &HeaderMap) -> Option<Representation> {
+    let mut tags = headers.get_all(ETAG).iter();
+    let tag = tags.next()?.to_str().ok()?;
+    if tags.next().is_some() {
+        return None;
+    }
+    Representation::new(url.clone(), tag)
+}
+
+fn verify_representation(
+    status: StatusCode,
+    (expected, requested_range): (&Representation, Option<ByteRange>),
+    (actual, actual_range): (Option<&Representation>, Option<ByteRange>),
+) -> Result<(), HttpError> {
+    let expected_status = if requested_range.is_some() {
+        StatusCode::PARTIAL_CONTENT
+    } else {
+        StatusCode::OK
+    };
+    if status == StatusCode::RANGE_NOT_SATISFIABLE
+        || (status.is_success()
+            && (status != expected_status
+                || actual != Some(expected)
+                || actual_range != requested_range))
+    {
+        return Err(HttpError::Status(412));
+    }
+    Ok(())
 }
 
 fn response_range(value: &str) -> Option<ByteRange> {
@@ -291,6 +379,35 @@ pub fn is_transfer_status(status: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn correct_range_cannot_verify_a_different_etag() {
+        let url = Url::parse("https://cdn.example/file").unwrap();
+        let range = Some(ByteRange::new(4, 12));
+        let expected = Representation::new(url.clone(), "\"old\"").unwrap();
+        let replacement = Representation::new(url, "\"new\"").unwrap();
+
+        assert_eq!(
+            verify_representation(
+                StatusCode::PARTIAL_CONTENT,
+                (&expected, range),
+                (Some(&replacement), range)
+            ),
+            Err(HttpError::Status(412))
+        );
+    }
+
+    #[test]
+    fn weak_or_ambiguous_etags_are_not_validators() {
+        let url = Url::parse("https://cdn.example/file").unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(ETAG, reqwest::header::HeaderValue::from_static("W/\"old\""));
+        assert!(representation(&url, &headers).is_none());
+
+        headers.insert(ETAG, reqwest::header::HeaderValue::from_static("\"old\""));
+        headers.append(ETAG, reqwest::header::HeaderValue::from_static("\"new\""));
+        assert!(representation(&url, &headers).is_none());
+    }
 
     #[test]
     fn origin_header_is_optional_and_preserves_the_requested_range() {

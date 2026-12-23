@@ -104,6 +104,32 @@ impl ProgressListener for QueueProgress {
     fn on_progress(&self, update: ProgressUpdate) {
         self.shared.record_progress(self.run, update);
     }
+
+    fn on_full_response(
+        &self,
+        id: DownloadId,
+        representation: Option<crate::ports::net::Representation>,
+        total: Option<u64>,
+    ) -> Result<(), TransferError> {
+        let persistence_error = |error: DownloadError| StorageError::Io(error.to_string());
+        let mut queue = self
+            .shared
+            .queue
+            .lock()
+            .map_err(|_| StorageError::Io("queue lock poisoned".to_owned()))?;
+        if !self.shared.is_current_run(id, self.run) {
+            return Err(TransferError::Cancelled);
+        }
+        let download = queue.get_mut(id).ok_or(TransferError::Cancelled)?;
+        self.shared.segments.delete(id).map_err(persistence_error)?;
+        let elapsed = download.progress.elapsed();
+        download.representation = representation;
+        download.progress = Progress::new(total);
+        let _ = download.progress.reset(0, total, elapsed, 0);
+        // A new validator must never be written beside old partial data.
+        self.shared.save_queue(&queue).map_err(persistence_error)?;
+        Ok(())
+    }
 }
 
 impl Shared {
@@ -345,7 +371,8 @@ impl Shared {
             }
         };
         let plan = resume_plan(&saved, file_len);
-        let saved_segments = if plan.restart_all {
+        let can_resume = download.supports_ranges || download.representation.is_some();
+        let saved_segments = if plan.restart_all || !can_resume {
             Vec::new()
         } else {
             plan.segments
@@ -368,7 +395,7 @@ impl Shared {
             saved_segments.iter().map(|segment| segment.offset).sum()
         } else {
             match total {
-                Some(total) if file_len <= total => file_len,
+                Some(total) if can_resume && file_len < total => file_len,
                 _ => 0,
             }
         };
@@ -391,6 +418,7 @@ impl Shared {
             resume_from,
             segment_count: download.segment_count,
             supports_ranges: download.supports_ranges,
+            representation: download.representation.clone(),
             saved_segments,
             elapsed_base: elapsed,
             concurrency,
@@ -702,13 +730,7 @@ async fn run_transfer(shared: Arc<Shared>, id: DownloadId) {
         run,
     };
     let (result, video) = match request {
-        RunRequest::File(request) => (
-            shared
-                .engine
-                .transfer_with_progress(&request, cancel, Some(&progress))
-                .await,
-            false,
-        ),
+        RunRequest::File(request) => (run_file(&progress, request, cancel).await, false),
         RunRequest::Video(request, elapsed) => {
             (run_video(&progress, &request, elapsed, &cancel).await, true)
         }
@@ -726,6 +748,34 @@ async fn run_transfer(shared: Arc<Shared>, id: DownloadId) {
     }
     // Removal can delete the checkpoint once the transfer has stopped writing it.
     let _ = completion.send(());
+}
+
+async fn run_file(
+    progress: &QueueProgress,
+    mut request: TransferRequest,
+    cancel: Arc<AtomicBool>,
+) -> Result<TransferOutcome, TransferError> {
+    let shared = &progress.shared;
+    let result = shared
+        .engine
+        .transfer_with_progress(&request, Arc::clone(&cancel), Some(progress))
+        .await;
+    if !matches!(
+        result,
+        Err(TransferError::Http(HttpError::Status(412 | 416)))
+    ) || (request.representation.is_none() && !request.supports_ranges)
+    {
+        return result;
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(TransferError::Cancelled);
+    }
+    request.representation = None;
+    request.supports_ranges = false;
+    shared
+        .engine
+        .transfer_with_progress(&request, cancel, Some(progress))
+        .await
 }
 
 async fn run_video(

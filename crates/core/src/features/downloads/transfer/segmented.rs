@@ -16,7 +16,7 @@ use crate::features::downloads::transfer::{
 };
 use crate::ids::DownloadId;
 use crate::ports::fs::StoragePort;
-use crate::ports::net::{ByteRange, HttpError, HttpPort};
+use crate::ports::net::{ByteRange, HttpError, HttpPort, Representation};
 
 /// Default pause after a rate-limited segment before retrying queued work.
 pub const DEFAULT_RATE_LIMIT_BACKOFF: Duration = Duration::from_millis(250);
@@ -29,6 +29,7 @@ struct Endpoint<'a> {
     http: &'a dyn HttpPort,
     storage: &'a dyn StoragePort,
     url: &'a Url,
+    representation: Option<&'a Representation>,
     destination: &'a Path,
 }
 
@@ -88,6 +89,8 @@ pub struct SegmentRequest {
     pub destination: PathBuf,
     /// Planned segments.
     pub segments: Vec<Segment>,
+    /// Strong validator shared by every segment.
+    pub representation: Option<Representation>,
 }
 
 /// Runtime options for one segmented transfer.
@@ -118,6 +121,7 @@ struct Context {
     http: Arc<dyn HttpPort>,
     storage: Arc<dyn StoragePort>,
     url: Url,
+    representation: Option<Representation>,
     destination: PathBuf,
     cancel: Arc<AtomicBool>,
     progress: UnboundedSender<u64>,
@@ -151,6 +155,7 @@ pub async fn run(
         url,
         destination,
         segments,
+        representation,
     } = request;
     let SegmentOptions {
         checkpoint,
@@ -183,6 +188,7 @@ pub async fn run(
         http,
         storage: Arc::clone(&storage),
         url,
+        representation,
         destination: destination.clone(),
         cancel: Arc::clone(&cancel),
         progress,
@@ -223,6 +229,7 @@ pub async fn run(
                         http: task.http.as_ref(),
                         storage: task.storage.as_ref(),
                         url: &task.url,
+                        representation: task.representation.as_ref(),
                         destination: &task.destination,
                     };
                     match download_segment(
@@ -353,15 +360,21 @@ async fn download_segment(
             return Ok(SegmentOutcome::Done(segment));
         }
         let range = ByteRange::new(segment.file_offset(), segment.range.end);
-        let mut response =
-            match cancellable(endpoint.http.get(endpoint.url, Some(range)), cancel).await {
-                Ok(Ok(response)) => response,
-                Ok(Err(HttpError::Status(429))) => return Ok(rate_limited(segment, checkpoint)),
-                Ok(Err(error)) => return Err(TransferError::Http(error)),
-                Err(error) => return Err(error),
-            };
+        let fetch = match endpoint.representation {
+            Some(expected) => endpoint
+                .http
+                .get_matching(endpoint.url, Some(range), expected),
+            None => endpoint.http.get(endpoint.url, Some(range)),
+        };
+        let mut response = match cancellable(fetch, cancel).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(HttpError::Status(429))) => return Ok(rate_limited(segment, checkpoint)),
+            Ok(Err(error)) => return Err(TransferError::Http(error)),
+            Err(error) => return Err(error),
+        };
         match response.status {
             206 => {}
+            200 => return Err(HttpError::Status(412).into()),
             416 => {
                 if segment.offset == segment.range.len() {
                     segment.status = SegmentStatus::Complete;
@@ -632,6 +645,7 @@ mod tests {
             http: &http,
             storage: &storage,
             url: &url,
+            representation: None,
             destination: &destination,
         };
         let checkpoint = Checkpoint {
@@ -704,6 +718,7 @@ mod tests {
             http: &OversizedHttp,
             storage: &storage,
             url: &url,
+            representation: None,
             destination: &destination,
         };
         let checkpoint = Checkpoint {
@@ -743,6 +758,7 @@ mod tests {
         let request = SegmentRequest {
             id: DownloadId::from_uuid(uuid::Uuid::from_u128(1)),
             url: Url::parse("https://example.test/file.bin").expect("url"),
+            representation: None,
             destination: PathBuf::from("file.bin"),
             segments: vec![
                 Segment::new(0, ByteRange::new(0, 4)),
@@ -833,6 +849,7 @@ mod tests {
         let request = SegmentRequest {
             id: DownloadId::from_uuid(uuid::Uuid::from_u128(1)),
             url: Url::parse("https://example.test/file.bin").expect("url"),
+            representation: None,
             destination: PathBuf::from("file.bin"),
             segments: vec![
                 Segment::new(0, ByteRange::new(0, 4)),
@@ -904,6 +921,7 @@ mod tests {
         let request = SegmentRequest {
             id: DownloadId::from_uuid(uuid::Uuid::from_u128(1)),
             url: Url::parse("https://example.test/file.bin").expect("url"),
+            representation: None,
             destination: PathBuf::from("file.bin"),
             segments: vec![
                 Segment::new(0, ByteRange::new(0, 2)),
@@ -947,6 +965,7 @@ mod tests {
         let request = SegmentRequest {
             id: DownloadId::from_uuid(uuid::Uuid::from_u128(1)),
             url: Url::parse("https://example.test/file.bin").expect("url"),
+            representation: None,
             destination: PathBuf::from("file.bin"),
             segments: vec![Segment::new(0, ByteRange::new(0, 2))],
         };

@@ -24,6 +24,8 @@ pub struct ResolvedTarget {
     pub total_size: Option<u64>,
     /// Whether the server advertises byte-range support.
     pub supports_ranges: bool,
+    /// Strong validator supplied by the server.
+    pub representation: Option<crate::ports::net::Representation>,
 }
 
 /// Resolves the destination filename from response headers, the URL and the
@@ -67,6 +69,7 @@ pub(crate) async fn resolve_target_with_metadata(
         filename,
         total_size: head.total_size,
         supports_ranges: head.supports_ranges,
+        representation: head.representation,
     })
 }
 
@@ -183,6 +186,7 @@ mod tests {
                 content_type: None,
                 filename: Some("report.pdf".to_owned()),
                 supports_ranges: true,
+                representation: None,
             }),
             seen: Mutex::new(Vec::new()),
         };
@@ -208,6 +212,7 @@ mod tests {
                 content_type: None,
                 filename: Some("report.pdf".to_owned()),
                 supports_ranges: true,
+                representation: None,
             }),
             seen: Mutex::new(Vec::new()),
         };
@@ -230,6 +235,7 @@ mod tests {
                 content_type: None,
                 filename: None,
                 supports_ranges: false,
+                representation: None,
             }),
             seen: Mutex::new(Vec::new()),
         };
@@ -266,6 +272,7 @@ mod tests {
                 content_type: None,
                 filename: Some("report.pdf".to_owned()),
                 supports_ranges: false,
+                representation: None,
             }),
             seen: Mutex::new(Vec::new()),
         };
@@ -319,6 +326,7 @@ mod tests {
                 content_type: None,
                 filename: Some("report.pdf".to_owned()),
                 supports_ranges: true,
+                representation: None,
             }),
             seen: Mutex::new(Vec::new()),
         };

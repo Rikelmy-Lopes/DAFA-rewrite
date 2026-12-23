@@ -253,6 +253,7 @@ impl ResponseBody for GatedBody {
 }
 
 pub(super) struct MemoryHttp {
+    pub(super) etag: Mutex<Option<&'static str>>,
     pub(super) total: Option<u64>,
     pub(super) content_type: Option<String>,
     pub(super) filename: Option<String>,
@@ -272,10 +273,15 @@ pub(super) struct MemoryHttp {
 }
 
 impl MemoryHttp {
+    fn representation(&self, url: &Url) -> Option<crate::ports::net::Representation> {
+        crate::ports::net::Representation::new(url.clone(), (*self.etag.lock().expect("lock"))?)
+    }
+
     pub(super) fn new(chunks: Vec<Vec<u8>>) -> Self {
         let data = chunks.concat();
         let total = data.len();
         Self {
+            etag: Mutex::new(Some("\"original\"")),
             total: Some(u64::try_from(total).expect("fits")),
             content_type: None,
             filename: None,
@@ -346,6 +352,7 @@ impl HttpPort for MemoryHttp {
                     .unwrap_or_else(|| FALLBACK_FILENAME.to_owned()),
             ),
             supports_ranges: self.supports_ranges,
+            representation: self.representation(url),
         };
         let blocked = self.blocked_heads.contains(url.as_str());
         let started = self.head_started.clone();
@@ -359,6 +366,27 @@ impl HttpPort for MemoryHttp {
             }
             Ok(response)
         })
+    }
+
+    fn get_matching<'a>(
+        &'a self,
+        url: &'a Url,
+        range: Option<ByteRange>,
+        expected: &'a crate::ports::net::Representation,
+    ) -> HttpFuture<'a, Result<HttpResponse, HttpError>> {
+        if self.representation(url).as_ref() != Some(expected) {
+            self.requests.lock().expect("lock").push(range);
+            return Box::pin(async { Err(HttpError::Status(412)) });
+        }
+        self.get(url, range)
+    }
+
+    fn get_full<'a>(
+        &'a self,
+        url: &'a Url,
+    ) -> HttpFuture<'a, Result<(HttpResponse, Option<crate::ports::net::Representation>), HttpError>>
+    {
+        Box::pin(async move { Ok((self.get(url, None).await?, self.representation(url))) })
     }
 
     fn get(
