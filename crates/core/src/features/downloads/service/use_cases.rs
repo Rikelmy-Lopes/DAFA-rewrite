@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use crate::dispatch::CommandError;
 use crate::features::downloads::commands::{
-    EnqueueDownload, EnqueueMode, RemoveDownloads, RemoveFiles,
+    EnqueueDownload, EnqueueMode, RemoveDownloads, RemoveFiles, RetryVideoDownload,
 };
 use crate::features::downloads::error::DownloadError;
 use crate::features::downloads::events::{
@@ -92,14 +92,28 @@ impl DownloadsService {
     ) -> Result<DownloadPreview, CommandError> {
         let url = parse_source(url)?;
         let occupied = self.occupied_paths().map_err(command_error)?;
-        if let Some(format) = source
+        let format = match source
             .map(|source| source.format)
             .or_else(|| VideoFormat::from_url(&url))
         {
-            let resolutions = self
+            Some(format) => Some(format),
+            None => {
+                let head = self.shared.http.head(&url).await.map_err(|error| {
+                    CommandError::rejected(
+                        "errors.download.transfer",
+                        format!("HEAD {}: {}", redact_url(&url), format_error_chain(&error)),
+                    )
+                })?;
+                head.content_type
+                    .as_deref()
+                    .and_then(VideoFormat::from_content_type)
+            }
+        };
+        if let Some(format) = format {
+            let options = self
                 .shared
                 .video
-                .resolutions(
+                .options(
                     &url,
                     format,
                     source.and_then(|source| source.origin.as_ref()),
@@ -114,9 +128,15 @@ impl DownloadsService {
                 &occupied,
             )
             .map_err(command_error)?;
+            let source = source.cloned().unwrap_or(VideoSource {
+                format,
+                resolution: None,
+                origin: None,
+                hls_variant: None,
+            });
             return Ok(DownloadPreview {
                 filename,
-                kind: DownloadPreviewKind::Video { resolutions },
+                kind: DownloadPreviewKind::Video { source, options },
             });
         }
         let target = resolve_target(
@@ -153,7 +173,13 @@ impl DownloadsService {
         let occupied = self.occupied_paths().map_err(command_error)?;
         // The HEAD runs outside the gate so one unresponsive server cannot stall
         // every later enqueue. The gate is taken only for the queue mutation.
-        let video = self.video_source(&url, command.video.as_ref()).await?;
+        let (video, estimated_bytes) = match &command.video {
+            Some(source) => (Some(source.clone()), command.video_estimated_bytes),
+            None => self
+                .discover_video(&url)
+                .await?
+                .map_or((None, None), |(source, bytes)| (Some(source), bytes)),
+        };
         let target = if video.is_some() {
             ResolvedTarget {
                 filename: video_filename(&url),
@@ -212,7 +238,11 @@ impl DownloadsService {
                 .max(1),
             self.shared.clock.now(),
         );
-        download.progress = Progress::new(target.total_size);
+        download.progress = if video.is_some() {
+            Progress::estimated(estimated_bytes)
+        } else {
+            Progress::new(target.total_size)
+        };
         download.video = video;
         download.supports_ranges = target.supports_ranges;
         if command.mode == EnqueueMode::Start {
@@ -248,28 +278,43 @@ impl DownloadsService {
         Ok(())
     }
 
-    async fn video_source(
+    async fn discover_video(
         &self,
         url: &Url,
-        selected: Option<&VideoSource>,
-    ) -> Result<Option<VideoSource>, CommandError> {
-        if let Some(source) = selected {
-            return Ok(Some(source.clone()));
-        }
-        let Some(format) = VideoFormat::from_url(url) else {
-            return Ok(None);
+    ) -> Result<Option<(VideoSource, Option<u64>)>, CommandError> {
+        let format = match VideoFormat::from_url(url) {
+            Some(format) => format,
+            None => {
+                let head = self.shared.http.head(url).await.map_err(|error| {
+                    CommandError::rejected(
+                        "errors.download.transfer",
+                        format!("HEAD {}: {}", redact_url(url), format_error_chain(&error)),
+                    )
+                })?;
+                let Some(format) = head
+                    .content_type
+                    .as_deref()
+                    .and_then(VideoFormat::from_content_type)
+                else {
+                    return Ok(None);
+                };
+                format
+            }
         };
-        let resolutions = self
+        let options = self
             .shared
             .video
-            .resolutions(url, format, None, None)
+            .options(url, format, None, None)
             .await
             .map_err(video_error)?;
-        Ok(Some(VideoSource {
-            format,
-            resolution: resolutions.last().copied(),
-            origin: None,
-            hls_variant: None,
+        Ok(options.last().map(|option| {
+            let source = VideoSource {
+                format,
+                resolution: option.resolution,
+                origin: None,
+                hls_variant: None,
+            };
+            (source, option.estimated_bytes)
         }))
     }
 
@@ -350,11 +395,8 @@ impl DownloadsService {
         Ok(())
     }
 
-    pub(super) fn retry_video(
-        &self,
-        id: DownloadId,
-        resolution: Option<u32>,
-    ) -> Result<(), DownloadError> {
+    pub(super) fn retry_video(&self, command: &RetryVideoDownload) -> Result<(), DownloadError> {
+        let id = command.id;
         {
             let mut queue = self
                 .shared
@@ -375,9 +417,9 @@ impl DownloadsService {
             download
                 .transition_to(DownloadState::Queued, self.shared.clock.now())
                 .map_err(DownloadError::InvalidTransition)?;
-            video.resolution = resolution;
+            video.resolution = command.resolution;
             download.video = Some(video);
-            download.progress = Progress::new(None);
+            download.progress = Progress::estimated(command.estimated_bytes);
             download.last_error = None;
             if let Err(error) = self.shared.save_queue(&queue) {
                 if let Some(download) = queue.get_mut(id) {
@@ -615,6 +657,7 @@ mod tests {
     use crate::features::downloads::ports::SegmentPersistence;
     use crate::features::downloads::segment_store::SegmentLoad;
     use crate::features::downloads::service::test_support::*;
+    use crate::features::video_downloads::VideoOption;
     use crate::ports::fs::StoragePort;
 
     #[tokio::test]
@@ -672,11 +715,14 @@ mod tests {
             origin: None,
             hls_variant: None,
         });
+        video.video_estimated_bytes = Some(720_000);
 
         fixture.service.apply(&video).await.expect("enqueue video");
         let waiting = fixture.service.downloads()[1].clone();
         assert_eq!(waiting.state, DownloadState::Queued);
         assert_eq!(waiting.filename, "watch.mp4");
+        assert_eq!(waiting.total, Some(720_000));
+        assert!(waiting.total_estimated);
         assert_eq!(fixture.http.requests.lock().unwrap().len(), 1);
 
         gate.add_permits(2);
@@ -767,10 +813,95 @@ mod tests {
             DownloadPreview {
                 filename: "stream.mp4".to_owned(),
                 kind: DownloadPreviewKind::Video {
-                    resolutions: Vec::new(),
+                    source: VideoSource {
+                        format: VideoFormat::Hls,
+                        resolution: None,
+                        origin: None,
+                        hls_variant: None,
+                    },
+                    options: vec![VideoOption {
+                        resolution: None,
+                        estimated_bytes: None,
+                    }],
                 },
             }
         );
+    }
+
+    #[tokio::test]
+    async fn extensionless_playlist_preview_includes_the_estimate() {
+        let manifest = b"#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:1\n\
+            #EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1,\n#EXT-X-BYTERANGE:8192@0\npart.m4s\n#EXT-X-ENDLIST\n";
+        let mut http = MemoryHttp::new(vec![manifest.to_vec()]);
+        http.content_type = Some("application/vnd.apple.mpegurl".to_owned());
+        let fixture = fixture(http, 1);
+
+        let preview = fixture
+            .service
+            .preview(
+                "https://example.test/playlist/794326?token=secret",
+                Path::new("chosen"),
+            )
+            .await
+            .expect("video preview");
+
+        assert_eq!(
+            preview.kind,
+            DownloadPreviewKind::Video {
+                source: VideoSource {
+                    format: VideoFormat::Hls,
+                    resolution: None,
+                    origin: None,
+                    hls_variant: None,
+                },
+                options: vec![VideoOption {
+                    resolution: None,
+                    estimated_bytes: Some(8192),
+                }],
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn extensionless_playlist_enqueues_as_a_video_without_a_source_hint() {
+        let manifest = b"#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:1\n\
+            #EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1,\npart.m4s\n#EXT-X-ENDLIST\n";
+        let mut http = MemoryHttp::new(vec![manifest.to_vec()]);
+        http.content_type = Some("application/vnd.apple.mpegurl".to_owned());
+        let fixture = fixture(http, 1);
+        let mut command = enqueue("https://example.test/playlist/794326?token=secret");
+        command.mode = EnqueueMode::Hold;
+
+        fixture
+            .service
+            .apply(&command)
+            .await
+            .expect("enqueue video");
+
+        let downloads = fixture.service.downloads();
+        assert_eq!(
+            downloads[0].video.as_ref().map(|source| source.format),
+            Some(VideoFormat::Hls)
+        );
+    }
+
+    #[tokio::test]
+    async fn held_video_has_a_size_estimate_before_transfer() {
+        let manifest = b"#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-TARGETDURATION:4\n\
+            #EXTINF:4,\n#EXT-X-BYTERANGE:8192@0\nmedia.ts\n#EXT-X-ENDLIST\n";
+        let fixture = fixture(MemoryHttp::new(vec![manifest.to_vec()]), 1);
+        let mut command = enqueue("https://example.test/stream.m3u8");
+        command.mode = EnqueueMode::Hold;
+
+        fixture
+            .service
+            .apply(&command)
+            .await
+            .expect("enqueue video");
+
+        let downloads = fixture.service.downloads();
+        assert_eq!(downloads[0].total, Some(8192));
+        assert!(downloads[0].total_estimated);
     }
 
     #[tokio::test]

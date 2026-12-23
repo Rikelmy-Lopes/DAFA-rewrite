@@ -7,8 +7,8 @@ use url::Url;
 
 use super::manifest::Manifests;
 use super::{
-    join, supported_codecs, Discovery, MediaSegment, Plan, Resource, SegmentKey, Track, VideoError,
-    MAX_SEGMENTS,
+    estimated_bytes, join, ranged_bytes, supported_codecs, track_duration, Discovery, MediaSegment,
+    Plan, Resource, SegmentKey, Track, VideoError, VideoOption, MAX_SEGMENTS,
 };
 use crate::ports::net::ByteRange;
 
@@ -25,13 +25,18 @@ pub(super) async fn plans(
                 return Err(VideoError::ResolutionUnavailable);
             }
             let video = track(&base, playlist, &body)?;
+            let estimated_bytes = direct_estimate(&video, &body);
+            let selected = selection.map(|_| Plan {
+                resolution: None,
+                video,
+                audio: None,
+            });
             Ok(Discovery {
-                resolutions: vec![None],
-                selected: selection.map(|_| Plan {
+                options: vec![VideoOption {
                     resolution: None,
-                    video,
-                    audio: None,
-                }),
+                    estimated_bytes,
+                }],
+                selected,
             })
         }
         Playlist::MasterPlaylist(master) => {
@@ -69,7 +74,7 @@ async fn master_plans(
             continue;
         }
         offered = true;
-        if discovery.resolutions.contains(&resolution) || !supported_variant(&variant) {
+        if discovery.has_resolution(resolution) || !supported_variant(&variant) {
             continue;
         }
         let audio = match default_audio(&master.alternatives, &variant) {
@@ -82,9 +87,16 @@ async fn master_plans(
         if required_variant.is_some() && audio.is_none() {
             continue;
         }
+        let bandwidth = variant
+            .average_bandwidth
+            .filter(|value| *value > 0)
+            .unwrap_or(variant.bandwidth);
         match variant_plan(manifests, base, &variant.uri, audio, resolution).await {
             Ok(plan) => {
-                discovery.resolutions.push(resolution);
+                discovery.options.push(VideoOption {
+                    resolution,
+                    estimated_bytes: estimate_plan(&plan, bandwidth),
+                });
                 if selection.is_some() {
                     discovery.selected = Some(plan);
                     break;
@@ -94,7 +106,7 @@ async fn master_plans(
             Err(error) => failure = Some(error),
         }
     }
-    if discovery.resolutions.is_empty() {
+    if discovery.options.is_empty() {
         return Err(failure.unwrap_or(
             if offered || (selection.is_none() && required_variant.is_none()) {
                 VideoError::Unsupported
@@ -156,6 +168,56 @@ async fn read_track(manifests: &Manifests<'_>, url: &Url) -> Result<Track, Video
         return Err(VideoError::Unsupported);
     };
     track(&base, playlist, &body)
+}
+
+fn estimate_plan(plan: &Plan, bandwidth: u64) -> Option<u64> {
+    let audio_ranges = plan.audio.as_ref().map_or(Some(0), ranged_bytes);
+    if let (Some(video), Some(audio)) = (ranged_bytes(&plan.video), audio_ranges) {
+        return video.checked_add(audio);
+    }
+    let duration = track_duration(&plan.video).max(plan.audio.as_ref().map_or(0.0, track_duration));
+    estimated_bytes(bandwidth, duration)
+}
+
+fn direct_estimate(video: &Track, body: &[u8]) -> Option<u64> {
+    if let Some(exact) = ranged_bytes(video) {
+        return Some(exact);
+    }
+    let rates = media_bitrates(body)?;
+    if rates.len() != video.segments.len() {
+        return None;
+    }
+    video
+        .segments
+        .iter()
+        .zip(rates)
+        .try_fold(0_u64, |total, (segment, rate)| {
+            total.checked_add(estimated_bytes(rate, segment.duration)?)
+        })
+}
+
+fn media_bitrates(body: &[u8]) -> Option<Vec<u64>> {
+    let text = std::str::from_utf8(body).ok()?;
+    let mut current = None;
+    let mut segment = false;
+    let mut rates = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(value) = line.strip_prefix("#EXT-X-BITRATE:") {
+            current = value
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .filter(|rate| *rate > 0)
+                .and_then(|kbps| kbps.checked_mul(1_000));
+        } else if line.starts_with("#EXTINF:") {
+            segment = true;
+        } else if segment && !line.is_empty() && !line.starts_with('#') {
+            rates.push(current?);
+            segment = false;
+        }
+    }
+    Some(rates)
 }
 
 pub(super) fn parse(body: &[u8]) -> Result<Playlist, VideoError> {
@@ -362,6 +424,47 @@ mod tests {
             plan.segments[1].resource.range,
             Some(ByteRange::new(30, 40))
         );
+    }
+
+    #[test]
+    fn master_bandwidth_estimates_total_duration() {
+        let input = b"#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\none.ts\n#EXTINF:4,\ntwo.ts\n#EXT-X-ENDLIST\n";
+        let base = Url::parse("https://example.test/playlist.m3u8").unwrap();
+        let Playlist::MediaPlaylist(playlist) = parse(input).unwrap() else {
+            panic!("media playlist expected")
+        };
+        let track = track(&base, playlist, input).unwrap();
+        let plan = Plan {
+            resolution: Some(720),
+            video: track,
+            audio: None,
+        };
+
+        assert_eq!(estimate_plan(&plan, 8_000), Some(8_000));
+    }
+
+    #[test]
+    fn byte_ranges_replace_the_bitrate_estimate() {
+        let input = b"#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MAP:URI=\"init.mp4\",BYTERANGE=\"2@0\"\n#EXTINF:4,\n#EXT-X-BYTERANGE:10@20\nmedia.mp4\n#EXTINF:4,\n#EXT-X-BYTERANGE:20\nmedia.mp4\n#EXT-X-ENDLIST\n";
+        let base = Url::parse("https://example.test/playlist.m3u8").unwrap();
+        let Playlist::MediaPlaylist(playlist) = parse(input).unwrap() else {
+            panic!("media playlist expected")
+        };
+        let track = track(&base, playlist, input).unwrap();
+
+        assert_eq!(direct_estimate(&track, input), Some(32));
+    }
+
+    #[test]
+    fn media_bitrate_tag_estimates_direct_playlists() {
+        let input = b"#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\n#EXT-X-BITRATE:8\none.ts\n#EXTINF:2,\ntwo.ts\n#EXT-X-ENDLIST\n";
+        let base = Url::parse("https://example.test/playlist.m3u8").unwrap();
+        let Playlist::MediaPlaylist(playlist) = parse(input).unwrap() else {
+            panic!("media playlist expected")
+        };
+        let track = track(&base, playlist, input).unwrap();
+
+        assert_eq!(direct_estimate(&track, input), Some(6_000));
     }
 
     #[test]

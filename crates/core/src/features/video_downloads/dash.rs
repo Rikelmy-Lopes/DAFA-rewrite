@@ -4,8 +4,8 @@ use roxmltree::{Document, Node};
 use url::Url;
 
 use super::{
-    join, supported_codecs, Discovery, MediaSegment, Plan, Resource, Track, VideoError,
-    MAX_MEDIA_URL_BYTES, MAX_SEGMENTS,
+    estimated_bytes, join, supported_codecs, Discovery, MediaSegment, Plan, Resource, Track,
+    VideoError, VideoOption, MAX_MEDIA_URL_BYTES, MAX_SEGMENTS,
 };
 use crate::ports::net::ByteRange;
 
@@ -56,7 +56,9 @@ pub(super) fn plans(
         }
     }
     audio.sort_by_key(|rep| std::cmp::Reverse(rep.bandwidth()));
-    let audio_track = audio.iter().find_map(|rep| rep.track().ok());
+    let audio_track = audio
+        .iter()
+        .find_map(|rep| rep.track().ok().map(|track| (track, rep.bandwidth())));
     if !audio.is_empty() && audio_track.is_none() {
         return Err(VideoError::Unsupported);
     }
@@ -65,7 +67,7 @@ pub(super) fn plans(
 
 fn video_plans(
     mut videos: Vec<Representation<'_, '_>>,
-    audio: Option<Track>,
+    audio: Option<(Track, u64)>,
     selection: Option<Option<u32>>,
 ) -> Result<Discovery, VideoError> {
     videos.sort_by_key(|rep| std::cmp::Reverse(rep.bandwidth()));
@@ -76,21 +78,29 @@ fn video_plans(
     }
     let mut discovery = Discovery::default();
     let mut failure = VideoError::Unsupported;
+    let audio_estimate = match &audio {
+        Some((track, bandwidth)) => estimate_track(track, *bandwidth),
+        None => Some(0),
+    };
     for rep in videos {
         let resolution = rep.resolution();
         if selection.is_some_and(|selected| selected != resolution)
-            || discovery.resolutions.contains(&resolution)
+            || discovery.has_resolution(resolution)
         {
             continue;
         }
         match rep.track() {
             Ok(video) => {
-                discovery.resolutions.push(resolution);
+                discovery.options.push(VideoOption {
+                    resolution,
+                    estimated_bytes: estimate_track(&video, rep.bandwidth())
+                        .and_then(|bytes| bytes.checked_add(audio_estimate?)),
+                });
                 if selection.is_some() {
                     discovery.selected = Some(Plan {
                         resolution,
                         video,
-                        audio,
+                        audio: audio.as_ref().map(|(track, _)| track.clone()),
                     });
                     break;
                 }
@@ -98,11 +108,26 @@ fn video_plans(
             Err(error) => failure = error,
         }
     }
-    if discovery.resolutions.is_empty() {
+    if discovery.options.is_empty() {
         Err(failure)
     } else {
         Ok(discovery)
     }
+}
+
+fn estimate_track(track: &Track, bandwidth: u64) -> Option<u64> {
+    let mut total: u64 = match &track.init {
+        Some(init) => init.range.map_or(0, |range| range.len()),
+        None => 0,
+    };
+    for segment in &track.segments {
+        let bytes = match segment.resource.range {
+            Some(range) => range.len(),
+            None => estimated_bytes(bandwidth, segment.duration)?,
+        };
+        total = total.checked_add(bytes)?;
+    }
+    Some(total)
 }
 
 struct Representation<'a, 'input> {
@@ -512,5 +537,28 @@ mod tests {
             result.video.segments[2].resource.url.as_str(),
             "https://example.test/redir/low/003-40.m4s"
         );
+    }
+
+    #[test]
+    fn estimates_video_and_audio_from_representation_bandwidth() {
+        let xml = br#"<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" mediaPresentationDuration="PT6S">
+          <Period>
+            <AdaptationSet mimeType="video/mp4">
+              <SegmentTemplate timescale="1" duration="3" initialization="v/init.mp4"
+                media="v/$Number$.m4s"/>
+              <Representation id="v" height="720" bandwidth="2000"/>
+            </AdaptationSet>
+            <AdaptationSet mimeType="audio/mp4">
+              <SegmentTemplate timescale="1" duration="3" initialization="a/init.mp4"
+                media="a/$Number$.m4s"/>
+              <Representation id="a" bandwidth="1000"/>
+            </AdaptationSet>
+          </Period>
+        </MPD>"#;
+        let base = Url::parse("https://example.test/manifest.mpd").unwrap();
+
+        let discovery = plans(&base, xml, None).unwrap();
+
+        assert_eq!(discovery.options[0].estimated_bytes, Some(2_250));
     }
 }

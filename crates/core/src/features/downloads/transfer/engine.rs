@@ -651,6 +651,7 @@ mod tests {
             Box::pin(async move {
                 Ok(HeadResponse {
                     total_size: self.total,
+                    content_type: None,
                     filename: None,
                     supports_ranges: self.supports_ranges,
                 })
@@ -1032,6 +1033,7 @@ mod tests {
             Box::pin(async move {
                 Ok(HeadResponse {
                     total_size: total,
+                    content_type: None,
                     filename: None,
                     supports_ranges: false,
                 })
@@ -1163,6 +1165,7 @@ mod tests {
             Box::pin(async move {
                 Ok(HeadResponse {
                     total_size: total,
+                    content_type: None,
                     filename: None,
                     supports_ranges: true,
                 })

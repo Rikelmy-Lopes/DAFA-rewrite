@@ -201,7 +201,7 @@ impl ViewModel {
             })
         });
         self.close_file_finder();
-        self.push_pending(url, source);
+        self.push_pending_with_title(url, source, self.browser.current_title.clone());
     }
 
     /// Gives the composition root access to the headless scan session.

@@ -2,7 +2,7 @@
 
 use eframe::egui::{self, RichText};
 
-use crate::format::format_size;
+use crate::format::format_total_size;
 use crate::theme::Theme;
 use crate::ui::common::primary_button;
 use crate::viewmodel::PendingDownload;
@@ -129,6 +129,7 @@ pub fn show(
             });
             ui.add_space(theme.spacing.xs);
 
+            show_resolution(ui, pending, labels, theme);
             field_label(ui, &labels.size, theme);
             ui.horizontal(|ui| {
                 if resolving {
@@ -139,11 +140,11 @@ pub fn show(
                 } else {
                     ui.label(RichText::new(size_text(
                         pending.size_bytes(),
+                        pending.is_video(),
                         &labels.size_unknown,
                     )));
                 }
             });
-            show_resolution(ui, pending, labels, theme);
             ui.add_space(theme.spacing.xs);
 
             field_label(ui, &labels.segments, theme);
@@ -218,7 +219,11 @@ fn show_resolution(
     labels: &DownloadLabels,
     theme: &Theme,
 ) {
-    let Some((resolutions, selected)) = pending.video_resolution() else {
+    let Some((options, selected)) = pending.video_resolution() else {
+        return;
+    };
+    let mut heights = options.iter().filter_map(|option| option.resolution);
+    let Some(first) = heights.next() else {
         return;
     };
     let value = |height: u32| {
@@ -226,23 +231,18 @@ fn show_resolution(
             .resolution_value
             .replace("{height}", &height.to_string())
     };
-    match resolutions {
-        [] => {}
-        [height] => {
-            field_label(ui, &labels.resolution, theme);
-            ui.label(value(*height));
-        }
-        heights => {
-            field_label(ui, &labels.resolution, theme);
-            egui::ComboBox::from_id_salt("video-resolution")
-                .selected_text(selected.map(value).unwrap_or_default())
-                .show_ui(ui, |ui| {
-                    for height in heights {
-                        ui.selectable_value(selected, Some(*height), value(*height));
-                    }
-                });
-        }
+    field_label(ui, &labels.resolution, theme);
+    if heights.clone().next().is_none() {
+        ui.label(value(first));
+        return;
     }
+    egui::ComboBox::from_id_salt("video-resolution")
+        .selected_text(selected.map(value).unwrap_or_default())
+        .show_ui(ui, |ui| {
+            for height in std::iter::once(first).chain(heights) {
+                ui.selectable_value(selected, Some(height), value(height));
+            }
+        });
 }
 
 fn field_label(ui: &mut egui::Ui, text: &str, theme: &Theme) {
@@ -250,9 +250,9 @@ fn field_label(ui: &mut egui::Ui, text: &str, theme: &Theme) {
 }
 
 /// Renders a byte count, or the fallback when the size is unknown.
-fn size_text(size_bytes: Option<u64>, unknown: &str) -> String {
+fn size_text(size_bytes: Option<u64>, estimated: bool, unknown: &str) -> String {
     size_bytes
-        .map(format_size)
+        .map(|bytes| format_total_size(bytes, estimated))
         .unwrap_or_else(|| unknown.to_owned())
 }
 
@@ -262,11 +262,11 @@ mod tests {
 
     #[test]
     fn size_text_formats_known_sizes() {
-        assert_eq!(size_text(Some(1_500), "Unknown"), "1.46 KB");
+        assert_eq!(size_text(Some(1_500), false, "Unknown"), "1.46 KB");
     }
 
     #[test]
     fn size_text_falls_back_when_the_size_is_unknown() {
-        assert_eq!(size_text(None, "Unknown"), "Unknown");
+        assert_eq!(size_text(None, false, "Unknown"), "Unknown");
     }
 }

@@ -12,6 +12,7 @@ use std::sync::{mpsc, Arc};
 pub(super) struct BrowserState {
     pub(super) input: String,
     pub(super) current_url: String,
+    pub(super) current_title: Option<String>,
     pub(super) commands: Vec<BrowserCommand>,
     pub(super) failed: bool,
     pub(super) loading: bool,
@@ -34,6 +35,7 @@ impl BrowserState {
         Self {
             input: String::new(),
             current_url: String::new(),
+            current_title: None,
             commands: Vec::new(),
             failed: false,
             loading: false,
@@ -170,12 +172,14 @@ impl ViewModel {
             match message {
                 BrowserMessage::LoadStarted => {
                     self.browser.loading = true;
+                    self.browser.current_title = None;
                     self.browser.finder.reset();
                 }
                 BrowserMessage::Loaded(url) => {
                     self.browser.loading = false;
                     self.browser.input.clone_from(&url);
                     self.browser.current_url = url;
+                    self.browser.current_title = None;
                     self.record_visit();
                     let url = self.browser.current_url.clone();
                     self.browser.commands.push(BrowserCommand::FetchTitle(url));
@@ -186,8 +190,16 @@ impl ViewModel {
                         self.browser.history = self.browser.history_service.entries();
                         self.persist_history();
                     }
+                    if url == self.browser.current_url {
+                        for pending in &mut self.pending {
+                            pending.apply_page_title(&title);
+                        }
+                        self.browser.current_title = Some(title);
+                    }
                 }
-                BrowserMessage::DownloadRequested(url) => self.push_pending(url, None),
+                BrowserMessage::DownloadRequested(url) => {
+                    self.push_pending_with_title(url, None, self.browser.current_title.clone());
+                }
             }
         }
     }

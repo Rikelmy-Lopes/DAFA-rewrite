@@ -463,8 +463,11 @@ impl ViewModel {
             return;
         }
         if let Some((id, resolution)) = pending.video_retry() {
-            let command =
-                dafa_core::features::downloads::commands::RetryVideoDownload { id, resolution };
+            let command = dafa_core::features::downloads::commands::RetryVideoDownload {
+                id,
+                resolution,
+                estimated_bytes: pending.size_bytes(),
+            };
             self.pending.pop_front();
             self.dispatch(Box::new(command), None);
             return;
@@ -476,6 +479,7 @@ impl ViewModel {
         let command = EnqueueDownload {
             url: pending.url.clone(),
             video: pending.video().cloned(),
+            video_estimated_bytes: pending.video().and_then(|_| pending.size_bytes()),
             directory: Some(pending.directory.clone()),
             filename: Some(filename),
             segment_count: Some(pending.segment_count),

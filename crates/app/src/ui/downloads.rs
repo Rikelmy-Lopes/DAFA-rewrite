@@ -6,7 +6,9 @@ use dafa_core::features::downloads::service::DownloadView;
 use dafa_core::ids::DownloadId;
 use eframe::egui::{self, Id, RichText};
 
-use crate::format::{format_elapsed, format_speed, fraction, progress_label};
+use crate::format::{
+    format_elapsed, format_speed, fraction, progress_label, video_fraction, video_progress_label,
+};
 use crate::theme::{Columns, Theme};
 use crate::ui::common::{icon_button, icon_button_size, primary_button, state_color, RowIcon};
 use crate::viewmodel::{DownloadAction, ViewModel};
@@ -457,13 +459,30 @@ fn column(ui: &mut egui::Ui, width: f32, add_contents: impl FnOnce(&mut egui::Ui
 }
 
 fn show_progress(ui: &mut egui::Ui, view_model: &ViewModel, download: &DownloadView, width: f32) {
-    let progress_text = progress_label(
-        download.downloaded,
-        download.total,
-        &view_model.translate("downloads.progress.unknown"),
-    );
+    let unknown = view_model.translate("downloads.progress.unknown");
+    let (fraction, progress_text) = if download.video.is_some() {
+        (
+            video_fraction(download.completed_parts, download.total_parts),
+            video_progress_label(
+                download.completed_parts,
+                download.total_parts,
+                download.downloaded,
+                &unknown,
+            ),
+        )
+    } else {
+        (
+            fraction(download.downloaded, download.total),
+            progress_label(
+                download.downloaded,
+                download.total,
+                download.total_estimated,
+                &unknown,
+            ),
+        )
+    };
     ui.add(
-        egui::ProgressBar::new(fraction(download.downloaded, download.total))
+        egui::ProgressBar::new(fraction)
             .desired_width(width)
             .text(progress_text),
     );

@@ -3,9 +3,11 @@
 use std::sync::Arc;
 
 use dafa_core::dispatch::CommandError;
+use dafa_core::features::downloads::model::filename::{filename_from_title, url_has_filename};
 use dafa_core::features::downloads::service::{DownloadPreviewKind, DownloadView};
-use dafa_core::features::video_downloads::{VideoFormat, VideoSource};
+use dafa_core::features::video_downloads::{VideoFormat, VideoOption, VideoSource};
 use dafa_core::ids::DownloadId;
+use url::Url;
 
 use super::{preview_name, split_extension, DownloadPreview, PathBuf, PreviewOutcome, ViewModel};
 
@@ -26,7 +28,7 @@ struct PendingFile {
 #[derive(Debug, Clone)]
 struct PendingVideo {
     source: VideoSource,
-    resolutions: Vec<u32>,
+    options: Vec<VideoOption>,
     preview_error: Option<String>,
     retry: Option<DownloadId>,
 }
@@ -43,6 +45,9 @@ pub struct PendingDownload {
     /// Segment count selected for this download.
     pub segment_count: u32,
     kind: PendingKind,
+    title_name: Option<String>,
+    allow_title: bool,
+    name_edited: bool,
     resolving: bool,
     pub(super) focus: bool,
     /// Identifies the preview request that owns the current state.
@@ -50,6 +55,7 @@ pub struct PendingDownload {
 }
 
 impl PendingDownload {
+    #[cfg(test)]
     pub(super) fn from_url(
         url: String,
         directory: PathBuf,
@@ -57,7 +63,32 @@ impl PendingDownload {
         segment_count: u32,
         video_source: Option<VideoSource>,
     ) -> Self {
-        let (file_name, extension) = split_extension(&preview_name(&url));
+        Self::from_url_with_title(url, directory, token, segment_count, video_source, None)
+    }
+
+    pub(super) fn from_url_with_title(
+        url: String,
+        directory: PathBuf,
+        token: u64,
+        segment_count: u32,
+        video_source: Option<VideoSource>,
+        page_title: Option<String>,
+    ) -> Self {
+        let has_filename = Url::parse(&url)
+            .ok()
+            .is_some_and(|parsed| url_has_filename(&parsed));
+        let title_name = if has_filename {
+            None
+        } else {
+            page_title.and_then(|title| filename_from_title(&title))
+        };
+        let (url_file_name, extension) = split_extension(&preview_name(&url));
+        let is_video = video_source.is_some();
+        let file_name = match &title_name {
+            Some(title) if is_video => video_title_stem(title).to_owned(),
+            Some(title) => title.clone(),
+            None => url_file_name,
+        };
         let kind = match video_source {
             Some(source) => PendingKind::Video(PendingVideo::new(source, None)),
             None => PendingKind::File(PendingFile {
@@ -65,7 +96,10 @@ impl PendingDownload {
                 size_bytes: None,
             }),
         };
-        Self::new(url, directory, file_name, segment_count, token, kind)
+        let mut pending = Self::new(url, directory, file_name, segment_count, token, kind);
+        pending.title_name = title_name;
+        pending.allow_title = !has_filename;
+        pending
     }
 
     fn new(
@@ -82,9 +116,34 @@ impl PendingDownload {
             file_name,
             segment_count,
             kind,
+            title_name: None,
+            allow_title: false,
+            name_edited: false,
             resolving: true,
             focus: true,
             token,
+        }
+    }
+
+    pub(super) fn apply_page_title(&mut self, title: &str) {
+        if !self.allow_title || self.title_name.is_some() {
+            return;
+        }
+        let Some(title_name) = filename_from_title(title) else {
+            return;
+        };
+        let file_name = match &self.kind {
+            PendingKind::Video(_) => video_title_stem(&title_name).to_owned(),
+            PendingKind::File(_) => title_name.clone(),
+        };
+        let update_name = !self.name_edited
+            && match &self.kind {
+                PendingKind::Video(_) => true,
+                PendingKind::File(file) => file.extension.is_empty(),
+            };
+        self.title_name = Some(title_name);
+        if update_name {
+            self.file_name = file_name;
         }
     }
 
@@ -121,11 +180,15 @@ impl PendingDownload {
         }
     }
 
-    /// Returns the size reported by a direct-file preview.
+    /// Returns the reported file size or the selected video's estimate.
     pub(crate) fn size_bytes(&self) -> Option<u64> {
         match &self.kind {
             PendingKind::File(file) => file.size_bytes,
-            PendingKind::Video(_) => None,
+            PendingKind::Video(video) => video
+                .options
+                .iter()
+                .find(|option| option.resolution == video.source.resolution)
+                .and_then(|option| option.estimated_bytes),
         }
     }
 
@@ -146,16 +209,17 @@ impl PendingDownload {
     }
 
     /// Returns the offered video resolutions and the editable selection.
-    pub(crate) fn video_resolution(&mut self) -> Option<(&[u32], &mut Option<u32>)> {
+    pub(crate) fn video_resolution(&mut self) -> Option<(&[VideoOption], &mut Option<u32>)> {
         match &mut self.kind {
             PendingKind::File(_) => None,
-            PendingKind::Video(video) => Some((&video.resolutions, &mut video.source.resolution)),
+            PendingKind::Video(video) => Some((&video.options, &mut video.source.resolution)),
         }
     }
 
     /// Replaces the editable file name.
     pub fn set_file_name(&mut self, name: &str) {
         self.file_name = name.to_owned();
+        self.name_edited = true;
     }
 
     /// Replaces the editable extension, dropping any leading dot.
@@ -178,24 +242,36 @@ impl PendingDownload {
 
     pub(super) fn apply_preview(&mut self, preview: DownloadPreview) -> Result<(), CommandError> {
         let (file_name, extension) = split_extension(&preview.filename);
-        match (&mut self.kind, preview.kind) {
-            (PendingKind::File(file), DownloadPreviewKind::File { total_size }) => {
-                self.file_name = file_name;
-                file.extension = extension;
+        match preview.kind {
+            DownloadPreviewKind::File { total_size } => {
+                let PendingKind::File(file) = &mut self.kind else {
+                    return Err(CommandError::handler(
+                        "errors.dispatch.handler",
+                        "download preview kind does not match the pending download",
+                    ));
+                };
+                if self.title_name.is_none() || !extension.is_empty() {
+                    self.file_name = file_name;
+                    file.extension = extension;
+                }
                 file.size_bytes = total_size;
             }
-            (PendingKind::Video(video), DownloadPreviewKind::Video { resolutions }) => {
-                if video.retry.is_none() {
-                    self.file_name = file_name;
+            DownloadPreviewKind::Video {
+                mut source,
+                options,
+            } => {
+                let retry = self.video_retry().map(|(id, _)| id);
+                if retry.is_none() {
+                    if let Some(title) = &self.title_name {
+                        self.file_name = video_title_stem(title).to_owned();
+                    } else {
+                        self.file_name = file_name;
+                    }
                 }
-                video.source.resolution = resolutions.last().copied();
-                video.resolutions = resolutions;
-            }
-            _ => {
-                return Err(CommandError::handler(
-                    "errors.dispatch.handler",
-                    "download preview kind does not match the pending download",
-                ));
+                source.resolution = options.last().and_then(|option| option.resolution);
+                let mut video = PendingVideo::new(source, retry);
+                video.options = options;
+                self.kind = PendingKind::Video(video);
             }
         }
         self.resolving = false;
@@ -220,15 +296,41 @@ impl PendingVideo {
     fn new(source: VideoSource, retry: Option<DownloadId>) -> Self {
         Self {
             source,
-            resolutions: Vec::new(),
+            options: Vec::new(),
             preview_error: None,
             retry,
         }
     }
 }
 
+fn video_title_stem(title: &str) -> &str {
+    const EXTENSION: &str = ".mp4";
+    if title.len() < EXTENSION.len() || !title.is_char_boundary(title.len() - EXTENSION.len()) {
+        return title;
+    }
+    let suffix = &title[title.len() - EXTENSION.len()..];
+    if !suffix.eq_ignore_ascii_case(EXTENSION) {
+        return title;
+    }
+    let stem = title[..title.len() - EXTENSION.len()].trim_end();
+    if stem.is_empty() {
+        title
+    } else {
+        stem
+    }
+}
+
 impl ViewModel {
     pub(super) fn push_pending(&mut self, url: String, video_source: Option<VideoSource>) {
+        self.push_pending_with_title(url, video_source, None);
+    }
+
+    pub(super) fn push_pending_with_title(
+        &mut self,
+        url: String,
+        video_source: Option<VideoSource>,
+        page_title: Option<String>,
+    ) {
         if self.pending.iter().any(|pending| pending.url == url) {
             return;
         }
@@ -245,12 +347,13 @@ impl ViewModel {
                     hls_variant: None,
                 })
         });
-        self.pending.push_back(PendingDownload::from_url(
+        self.pending.push_back(PendingDownload::from_url_with_title(
             url,
             self.downloads_dir.clone(),
             token,
             self.current_config().segment_count,
             video_source,
+            page_title,
         ));
         self.request_preview(token);
     }
@@ -304,5 +407,198 @@ impl ViewModel {
                 .await;
             let _ = sender.send(PreviewOutcome { token, result });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dafa_core::features::downloads::service::{DownloadPreview, DownloadPreviewKind};
+
+    use super::*;
+
+    #[test]
+    fn video_preview_upgrades_an_extensionless_file_pending() {
+        let mut pending = PendingDownload::from_url(
+            "https://example.test/playlist/1".to_owned(),
+            PathBuf::from("downloads"),
+            1,
+            4,
+            None,
+        );
+        let source = VideoSource {
+            format: VideoFormat::Hls,
+            resolution: None,
+            origin: None,
+            hls_variant: None,
+        };
+        let preview = DownloadPreview {
+            filename: "1.mp4".to_owned(),
+            kind: DownloadPreviewKind::Video {
+                source,
+                options: [480, 720]
+                    .map(|height| VideoOption {
+                        resolution: Some(height),
+                        estimated_bytes: None,
+                    })
+                    .to_vec(),
+            },
+        };
+
+        pending.apply_preview(preview).expect("video preview");
+
+        assert!(pending.is_video());
+        assert_eq!(pending.filename(), "1.mp4");
+        assert_eq!(
+            pending.video().and_then(|source| source.resolution),
+            Some(720)
+        );
+    }
+
+    fn hls_source() -> VideoSource {
+        VideoSource {
+            format: VideoFormat::Hls,
+            resolution: None,
+            origin: None,
+            hls_variant: None,
+        }
+    }
+
+    fn video_preview(filename: &str, source: VideoSource) -> DownloadPreview {
+        DownloadPreview {
+            filename: filename.to_owned(),
+            kind: DownloadPreviewKind::Video {
+                source,
+                options: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn page_title_names_a_video_when_the_url_has_no_filename() {
+        let source = hls_source();
+        let mut pending = PendingDownload::from_url_with_title(
+            "https://example.test/playlist/1".to_owned(),
+            PathBuf::from("downloads"),
+            1,
+            4,
+            Some(source.clone()),
+            Some("My / Video".to_owned()),
+        );
+
+        assert_eq!(pending.filename(), "My _ Video.mp4");
+
+        pending
+            .apply_preview(video_preview("1.mp4", source))
+            .expect("video preview");
+
+        assert_eq!(pending.filename(), "My _ Video.mp4");
+    }
+
+    #[test]
+    fn url_filename_wins_over_the_page_title() {
+        let pending = PendingDownload::from_url_with_title(
+            "https://example.test/stream.m3u8".to_owned(),
+            PathBuf::from("downloads"),
+            1,
+            4,
+            Some(hls_source()),
+            Some("Page Title".to_owned()),
+        );
+
+        assert_eq!(pending.filename(), "stream.mp4");
+    }
+
+    #[test]
+    fn page_title_strips_an_existing_mp4_suffix() {
+        let pending = PendingDownload::from_url_with_title(
+            "https://example.test/playlist/1".to_owned(),
+            PathBuf::from("downloads"),
+            1,
+            4,
+            Some(hls_source()),
+            Some("Movie.MP4".to_owned()),
+        );
+
+        assert_eq!(pending.filename(), "Movie.mp4");
+    }
+
+    #[test]
+    fn late_page_title_updates_a_video_pending() {
+        let source = hls_source();
+        let mut pending = PendingDownload::from_url(
+            "https://example.test/playlist/1".to_owned(),
+            PathBuf::from("downloads"),
+            1,
+            4,
+            None,
+        );
+        pending
+            .apply_preview(video_preview("1.mp4", source))
+            .expect("video preview");
+
+        pending.apply_page_title("My Video");
+
+        assert_eq!(pending.filename(), "My Video.mp4");
+    }
+
+    #[test]
+    fn late_page_title_does_not_overwrite_an_edited_name() {
+        let mut pending = PendingDownload::from_url(
+            "https://example.test/playlist/1".to_owned(),
+            PathBuf::from("downloads"),
+            1,
+            4,
+            Some(hls_source()),
+        );
+        pending.set_file_name("Custom");
+
+        pending.apply_page_title("My Video");
+
+        assert_eq!(pending.filename(), "Custom.mp4");
+    }
+
+    #[test]
+    fn file_preview_extension_wins_over_the_page_title() {
+        let mut pending = PendingDownload::from_url_with_title(
+            "https://example.test/download/123".to_owned(),
+            PathBuf::from("downloads"),
+            1,
+            4,
+            None,
+            Some("Page Title".to_owned()),
+        );
+        assert_eq!(pending.filename(), "Page Title");
+
+        pending
+            .apply_preview(DownloadPreview {
+                filename: "report.pdf".to_owned(),
+                kind: DownloadPreviewKind::File {
+                    total_size: Some(10),
+                },
+            })
+            .expect("file preview");
+
+        assert_eq!(pending.filename(), "report.pdf");
+    }
+
+    #[test]
+    fn file_preview_without_an_extension_keeps_the_page_title() {
+        let mut pending = PendingDownload::from_url_with_title(
+            "https://example.test/download/123".to_owned(),
+            PathBuf::from("downloads"),
+            1,
+            4,
+            None,
+            Some("Page Title".to_owned()),
+        );
+
+        pending
+            .apply_preview(DownloadPreview {
+                filename: "123".to_owned(),
+                kind: DownloadPreviewKind::File { total_size: None },
+            })
+            .expect("file preview");
+
+        assert_eq!(pending.filename(), "Page Title");
     }
 }

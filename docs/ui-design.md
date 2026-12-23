@@ -23,7 +23,8 @@ Each screen owns one purpose. Tabs are top-level navigation; no screen embeds an
 
 Every download in the Downloads screen shows a progress bar with a percentage.
 
-- The percentage is completed bytes divided by total size, shown as a whole number beside the bar. A completed download shows `100%`; its total size is the destination file size on disk.
+- For direct-file downloads, the percentage is completed bytes divided by total size, shown as a whole number beside the bar. A completed download shows `100%`; its total size is the destination file size on disk.
+- For video downloads, the percentage is completed parts divided by total parts, where parts are the manifest's init and media segments across tracks. The list omits the estimated total size and shows the downloaded byte amount. The confirmation dialog shows the estimated file size.
 - A newly queued download shows `0%` until it starts. A resumed download keeps its last progress and percentage while queued. An added download shows `0%` and stays in the `Added` state until started. Pausing, paused, failed and cancelled downloads keep their last progress and percentage. A `Pausing` download shows the `Pausing` label while the active transfer stops. Remove deletes the download and its partial data. Remove is an action, not a displayed state.
 - While running, when the server does not report a total size, the bar is indeterminate and the percentage shows `?`.
 - The bar updates from coalesced progress events, not every transport chunk.
@@ -69,7 +70,7 @@ The Settings screen holds user preferences. Its only primary action is save.
 - **HLS playlist labels.** Find files checks playlists in the background. A master shows its default audio name when known. A media playlist warns that it may omit separate audio. Results labeled **Audio only** or **Subtitles only** identify separate renditions.
 - **One link at a time.** Selecting a URL in Find files or starting a download on the page opens the download confirmation dialog.
 - **Segments per download.** The confirmation slider starts at the configured segment count. Add and Start apply its value (1–32) only to the current download.
-- **Confirmation shows resolved details.** The dialog shows the captured URL with a copy action, the resolved filename split from its extension, the file size when known, and the destination folder. Core uses a `HEAD` request for direct files. The folder is read-only and changes only through the folder picker. Add keeps the entry in the `Added` state; Start queues it and lets the scheduler start it when a concurrency slot is free.
+- **Confirmation shows resolved details.** The dialog shows the captured URL with a copy action, the resolved filename split from its extension, the file size when known, and the destination folder. Core uses a `HEAD` request for direct files. Estimated video sizes are prefixed with `~`. When the URL has no filename, the dialog uses the main page's title as the filename stem. Find files results still show URL-derived labels. The folder is read-only and changes only through the folder picker. Add keeps the entry in the `Added` state; Start queues it and lets the scheduler start it when a concurrency slot is free.
 - **Video confirmation.** The MP4 extension is fixed. Add and Start wait for a background manifest check. Resolution lists each available height once and defaults to the highest. A single height is read-only; the control is hidden when none is declared. Retry reopens the dialog if the selected resolution is gone. The Downloads tab shows Finalizing while it writes the MP4.
 
 ## Visual language

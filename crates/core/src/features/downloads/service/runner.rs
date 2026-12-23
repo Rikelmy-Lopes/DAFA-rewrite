@@ -490,11 +490,13 @@ impl Shared {
                         {
                             if download.video.is_some() {
                                 let elapsed = download.progress.elapsed();
+                                let total_parts = download.progress.total_parts();
                                 download.progress = Progress::new(total);
                                 let _ =
                                     download
                                         .progress
                                         .record(outcome.downloaded, total, elapsed, 0);
+                                download.progress.set_parts(total_parts, total_parts);
                             }
                             delete_segments = true;
                             tracing::info!(
@@ -781,14 +783,18 @@ impl QueueProgress {
         let recorded = if value.restored {
             download
                 .progress
-                .reset(value.downloaded, None, elapsed, value.speed)
+                .reset_estimated(value.downloaded, value.total, elapsed, value.speed)
         } else {
             download
                 .progress
-                .record(value.downloaded, None, elapsed, value.speed)
+                .record_estimated(value.downloaded, value.total, elapsed, value.speed)
         };
         if let Err(error) = recorded {
             tracing::warn!(%id, %error, "video progress could not be recorded");
+        } else {
+            download
+                .progress
+                .set_parts(value.completed_parts, value.total_parts);
         }
         download.updated_at = self.shared.clock.now();
     }

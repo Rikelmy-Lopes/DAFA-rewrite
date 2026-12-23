@@ -165,6 +165,7 @@ mod tests {
         let http = HeadOnly {
             response: Ok(HeadResponse {
                 total_size: Some(10),
+                content_type: None,
                 filename: Some("report.pdf".to_owned()),
                 supports_ranges: true,
             }),
@@ -189,6 +190,7 @@ mod tests {
         let http = HeadOnly {
             response: Ok(HeadResponse {
                 total_size: Some(10),
+                content_type: None,
                 filename: Some("report.pdf".to_owned()),
                 supports_ranges: true,
             }),
@@ -210,6 +212,7 @@ mod tests {
         let http = HeadOnly {
             response: Ok(HeadResponse {
                 total_size: None,
+                content_type: None,
                 filename: None,
                 supports_ranges: false,
             }),
@@ -245,6 +248,7 @@ mod tests {
         let http = HeadOnly {
             response: Ok(HeadResponse {
                 total_size: Some(10),
+                content_type: None,
                 filename: Some("report.pdf".to_owned()),
                 supports_ranges: false,
             }),
@@ -297,6 +301,7 @@ mod tests {
         let http = HeadOnly {
             response: Ok(HeadResponse {
                 total_size: Some(10),
+                content_type: None,
                 filename: Some("report.pdf".to_owned()),
                 supports_ranges: true,
             }),

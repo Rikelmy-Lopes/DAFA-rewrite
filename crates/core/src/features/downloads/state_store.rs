@@ -48,6 +48,12 @@ struct DownloadRecord {
     downloaded: u64,
     total: Option<u64>,
     #[serde(default)]
+    total_estimated: bool,
+    #[serde(default)]
+    completed_parts: u32,
+    #[serde(default)]
+    total_parts: u32,
+    #[serde(default)]
     elapsed_seconds: i64,
     segment_count: u32,
     #[serde(default)]
@@ -69,6 +75,9 @@ impl DownloadRecord {
             state: download.state,
             downloaded: download.progress.downloaded(),
             total: download.progress.total(),
+            total_estimated: download.progress.total_estimated(),
+            completed_parts: download.progress.completed_parts(),
+            total_parts: download.progress.total_parts(),
             elapsed_seconds: download.progress.elapsed().whole_seconds().max(0),
             segment_count: download.segment_count,
             supports_ranges: download.supports_ranges,
@@ -95,11 +104,18 @@ impl DownloadRecord {
         download.video = self.video;
         download.supports_ranges = self.supports_ranges;
         download.state = state;
-        download.progress = Progress::new(self.total);
+        download.progress = if self.total_estimated {
+            Progress::estimated(self.total)
+        } else {
+            Progress::new(self.total)
+        };
         let elapsed = time::Duration::seconds(self.elapsed_seconds.max(0));
         let _ = download
             .progress
             .record(self.downloaded, self.total, elapsed, 0);
+        download
+            .progress
+            .set_parts(self.completed_parts, self.total_parts);
         download.last_error = self.last_error;
         download.updated_at = updated_at;
         Some(download)
@@ -277,6 +293,28 @@ mod tests {
         assert!(item.supports_ranges);
         assert_eq!(item.last_error.as_deref(), Some("earlier failure"));
         assert!(restored.warning.is_none());
+    }
+
+    #[test]
+    fn round_trip_preserves_an_estimated_total() {
+        let (_directory, store) = store();
+        let mut queue = Queue::new();
+        let mut item = download(1, DownloadState::Paused, 10);
+        item.progress = Progress::estimated(Some(200));
+        item.progress
+            .record_estimated(10, Some(200), time::Duration::seconds(2), 5)
+            .expect("progress");
+        item.progress.set_parts(3, 8);
+        queue.add(item);
+
+        store.save(&queue).expect("save");
+        let restored = store.load().expect("load");
+
+        let item = &restored.queue.ordered()[0];
+        assert_eq!(item.progress.total(), Some(200));
+        assert!(item.progress.total_estimated());
+        assert_eq!(item.progress.completed_parts(), 3);
+        assert_eq!(item.progress.total_parts(), 8);
     }
 
     #[test]

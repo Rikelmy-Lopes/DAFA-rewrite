@@ -24,6 +24,8 @@ pub struct EnqueueDownload {
     pub url: String,
     /// Explicit manifest type and resolution, when selected in the dialog.
     pub video: Option<VideoSource>,
+    /// Manifest-derived size for the selected video, when known from preview.
+    pub video_estimated_bytes: Option<u64>,
     /// Destination directory; the service default applies when absent.
     pub directory: Option<PathBuf>,
     /// Final filename; resolved from the response when absent.
@@ -44,6 +46,7 @@ impl EnqueueDownload {
         Self {
             url: url.into(),
             video: None,
+            video_estimated_bytes: None,
             directory: None,
             filename: None,
             segment_count: None,
@@ -157,6 +160,8 @@ pub struct RetryVideoDownload {
     pub id: DownloadId,
     /// Selected height in pixels, if advertised.
     pub resolution: Option<u32>,
+    /// Manifest-derived size for the selected resolution, when known.
+    pub estimated_bytes: Option<u64>,
 }
 
 impl RetryVideoDownload {

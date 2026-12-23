@@ -45,7 +45,7 @@ mod use_cases;
 #[cfg(test)]
 mod test_support;
 
-use crate::features::video_downloads::{VideoEngine, VideoSource};
+use crate::features::video_downloads::{VideoEngine, VideoOption, VideoSource};
 pub use handlers::{command_ids, register_handlers};
 
 /// Ports and settings that the downloads service needs.
@@ -99,6 +99,12 @@ pub struct DownloadView {
     pub downloaded: u64,
     /// Total size, when known.
     pub total: Option<u64>,
+    /// Whether the total is a manifest-derived estimate.
+    pub total_estimated: bool,
+    /// Completed video part count.
+    pub completed_parts: u32,
+    /// Total video part count.
+    pub total_parts: u32,
     /// Current speed in bytes per second.
     pub speed: u64,
     /// Active elapsed time.
@@ -142,6 +148,9 @@ impl From<&Download> for DownloadView {
             state: download.state,
             downloaded: download.progress.downloaded(),
             total: download.progress.total(),
+            total_estimated: download.progress.total_estimated(),
+            completed_parts: download.progress.completed_parts(),
+            total_parts: download.progress.total_parts(),
             speed: download.progress.speed(),
             elapsed: download.progress.elapsed(),
             bandwidth_limit: download.bandwidth_limit,
@@ -173,8 +182,10 @@ pub enum DownloadPreviewKind {
     },
     /// An HLS or DASH video download.
     Video {
-        /// Available resolutions in ascending order, if declared.
-        resolutions: Vec<u32>,
+        /// Detected or browser-observed video source.
+        source: VideoSource,
+        /// Available resolutions and their manifest-derived size estimates.
+        options: Vec<VideoOption>,
     },
 }
 
@@ -382,7 +393,7 @@ impl DownloadsService {
         } else if let Some(retry) =
             any.downcast_ref::<crate::features::downloads::commands::RetryVideoDownload>()
         {
-            self.retry_video(retry.id, retry.resolution)?;
+            self.retry_video(retry)?;
             Ok(())
         } else if let Some(remove) = any.downcast_ref::<RemoveDownload>() {
             self.remove(remove.id).await?;
@@ -474,6 +485,27 @@ mod tests {
 
         assert_eq!(view.segments_running, 0);
         assert_eq!(view.segments_max, 32);
+        assert_eq!(view.completed_parts, 0);
+        assert_eq!(view.total_parts, 0);
+    }
+
+    #[test]
+    fn download_view_carries_video_part_progress() {
+        let now = OffsetDateTime::from_unix_timestamp(1000).expect("time");
+        let mut download = Download::new(
+            DownloadId::from_uuid(uuid::Uuid::from_u128(2)),
+            Url::parse("https://example.test/video.m3u8").expect("url"),
+            PathBuf::from("video.mp4"),
+            "video.mp4".to_owned(),
+            4,
+            now,
+        );
+        download.progress.set_parts(2, 5);
+
+        let view = DownloadView::from(&download);
+
+        assert_eq!(view.completed_parts, 2);
+        assert_eq!(view.total_parts, 5);
     }
 
     #[tokio::test]

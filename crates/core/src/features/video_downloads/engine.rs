@@ -16,7 +16,7 @@ use url::Url;
 use super::keys::Keys;
 use super::manifest::{cancelled, check_cancel, Manifests};
 use super::staging::{publish, Staging, MAX_RESOURCE_BYTES};
-use super::{mux, HlsPlaylist, Plan, Resource, VideoError, VideoFormat, VideoSource};
+use super::{mux, HlsPlaylist, Plan, Resource, VideoError, VideoFormat, VideoOption, VideoSource};
 use crate::ids::DownloadId;
 use crate::ports::net::{HttpError, HttpOrigin, HttpPort, Pacing};
 
@@ -39,6 +39,12 @@ pub struct VideoRequest {
 pub struct VideoProgress {
     /// Bytes in complete staged segments.
     pub downloaded: u64,
+    /// Estimated total bytes from the manifest, when known.
+    pub total: Option<u64>,
+    /// Completed media resources, including restored staged resources.
+    pub completed_parts: u32,
+    /// Total media resources in the selected plan.
+    pub total_parts: u32,
     /// Active request count.
     pub active: u32,
     /// Time since this run started.
@@ -104,22 +110,35 @@ impl VideoEngine {
         origin: Option<&HttpOrigin>,
         variant: Option<&Url>,
     ) -> Result<Vec<u32>, VideoError> {
+        Ok(self
+            .options(url, format, origin, variant)
+            .await?
+            .into_iter()
+            .filter_map(|option| option.resolution)
+            .collect())
+    }
+
+    /// Returns choices sorted by height with estimates from manifest metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for inaccessible, malformed, or unsupported manifests.
+    pub async fn options(
+        &self,
+        url: &Url,
+        format: VideoFormat,
+        origin: Option<&HttpOrigin>,
+        variant: Option<&Url>,
+    ) -> Result<Vec<VideoOption>, VideoError> {
         let cancel = AtomicBool::new(false);
         let manifests = Manifests {
             http: &*self.http,
             cancel: &cancel,
             origin,
         };
-        let mut resolutions: Vec<_> = manifests
-            .plans(url, format, None, variant)
-            .await?
-            .resolutions
-            .into_iter()
-            .flatten()
-            .collect();
-        resolutions.sort_unstable();
-        resolutions.dedup();
-        Ok(resolutions)
+        let mut options = manifests.plans(url, format, None, variant).await?.options;
+        options.sort_unstable_by_key(|option| option.resolution);
+        Ok(options)
     }
 
     /// Downloads missing segments, then writes and syncs the incomplete MP4.
@@ -139,14 +158,19 @@ impl VideoEngine {
             cancel,
             origin: request.source.origin.as_ref(),
         };
-        let plan = manifests
+        let discovery = manifests
             .plans(
                 &request.url,
                 request.source.format,
                 Some(request.source.resolution),
                 request.source.hls_variant.as_ref(),
             )
-            .await?
+            .await?;
+        let estimated = discovery
+            .options
+            .first()
+            .and_then(|option| option.estimated_bytes);
+        let plan = discovery
             .selected
             .ok_or(VideoError::ResolutionUnavailable)?;
         let staging = Staging::new(&self.root, request.id);
@@ -160,6 +184,7 @@ impl VideoEngine {
             stopped: AtomicBool::new(false),
             progress,
             started,
+            estimated,
         };
         work.download(&plan).await?;
         mux::write_mp4(&plan, &staging, &request.output, cancel, keys).await
@@ -183,22 +208,34 @@ struct Work<'a> {
     stopped: AtomicBool,
     progress: &'a (dyn Fn(VideoProgress) + Send + Sync),
     started: Instant,
+    estimated: Option<u64>,
 }
 
 impl Work<'_> {
     async fn download(&self, plan: &Plan) -> Result<(), VideoError> {
         let mut downloaded = 0_u64;
+        let total_parts = resource_count(plan);
+        let mut completed_parts = 0_u32;
         let mut missing = Vec::new();
         for (index, resource) in resources(plan).enumerate() {
             check_cancel(self.cancel)?;
             if let Some(bytes) = self.staging.completed(index, resource).await? {
                 downloaded = downloaded.saturating_add(bytes);
+                completed_parts = completed_parts.saturating_add(1);
             } else {
                 missing.push((index, resource));
             }
         }
         let restored = downloaded;
-        self.report(downloaded, restored, 0, false, true);
+        self.report(
+            downloaded,
+            restored,
+            completed_parts,
+            total_parts,
+            0,
+            false,
+            true,
+        );
         let mut missing = missing.into_iter();
         let mut active = FuturesUnordered::new();
         let parallelism = self.request.parallelism.max(1) as usize;
@@ -209,6 +246,8 @@ impl Work<'_> {
             self.report(
                 downloaded,
                 restored,
+                completed_parts,
+                total_parts,
                 active.len() as u32,
                 active.is_empty(),
                 false,
@@ -217,23 +256,45 @@ impl Work<'_> {
                 return Ok(());
             };
             match result {
-                Ok(bytes) => downloaded = downloaded.saturating_add(bytes),
+                Ok(bytes) => {
+                    downloaded = downloaded.saturating_add(bytes);
+                    completed_parts = completed_parts.saturating_add(1);
+                }
                 Err(error) => {
                     self.stopped.store(true, Ordering::Relaxed);
                     // Let in-flight writes and renames finish before cleanup or retry.
                     while let Some(result) = active.next().await {
                         if let Ok(bytes) = result {
                             downloaded = downloaded.saturating_add(bytes);
+                            completed_parts = completed_parts.saturating_add(1);
                         }
                     }
-                    self.report(downloaded, restored, 0, false, false);
+                    self.report(
+                        downloaded,
+                        restored,
+                        completed_parts,
+                        total_parts,
+                        0,
+                        false,
+                        false,
+                    );
                     return Err(error);
                 }
             }
         }
     }
 
-    fn report(&self, downloaded: u64, resumed: u64, active: u32, finalizing: bool, restored: bool) {
+    #[allow(clippy::too_many_arguments)]
+    fn report(
+        &self,
+        downloaded: u64,
+        resumed: u64,
+        completed_parts: u32,
+        total_parts: u32,
+        active: u32,
+        finalizing: bool,
+        restored: bool,
+    ) {
         let elapsed = self.started.elapsed();
         let speed = if finalizing || elapsed.is_zero() {
             0
@@ -242,6 +303,9 @@ impl Work<'_> {
         };
         (self.progress)(VideoProgress {
             downloaded,
+            total: self.estimated,
+            completed_parts,
+            total_parts,
             active,
             elapsed,
             speed,
@@ -363,6 +427,10 @@ fn resources(plan: &Plan) -> impl Iterator<Item = &Resource> {
         .flat_map(super::Track::resources)
 }
 
+fn resource_count(plan: &Plan) -> u32 {
+    u32::try_from(resources(plan).count()).unwrap_or(u32::MAX)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicUsize;
@@ -387,6 +455,10 @@ mod tests {
         #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"tracks\",NAME=\"English\",DEFAULT=YES,URI=\"audio.m3u8\"\n\
         #EXT-X-STREAM-INF:BANDWIDTH=100,RESOLUTION=640x360,AUDIO=\"tracks\"\nclear.m3u8\n\
         #EXT-X-STREAM-INF:BANDWIDTH=300,RESOLUTION=640x360,AUDIO=\"tracks\"\nother.m3u8\n";
+    const MASTER_WITH_RATES: &str = "#EXTM3U\n\
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"tracks\",NAME=\"English\",DEFAULT=YES,URI=\"/preview-audio\"\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=1080000,RESOLUTION=854x480,AUDIO=\"tracks\"\n/preview-video\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=1800000,AVERAGE-BANDWIDTH=1600000,RESOLUTION=1280x720,AUDIO=\"tracks\"\n/preview-video\n";
     const KEYED_MASTER_WITH_AUDIO: &str = "#EXTM3U\n\
         #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"tracks\",NAME=\"English\",DEFAULT=YES,URI=\"audio.m3u8\"\n\
         #EXT-X-STREAM-INF:BANDWIDTH=100,AUDIO=\"tracks\"\nencrypted.m3u8\n";
@@ -433,6 +505,13 @@ mod tests {
                 let (status, actual, body): (_, _, &'static [u8]) = match url.path() {
                     "/master" => (200, None, MASTER.as_bytes()),
                     "/master-with-audio" => (200, None, MASTER_WITH_AUDIO.as_bytes()),
+                    "/playlist/1" => (200, None, MASTER_WITH_RATES.as_bytes()),
+                    "/preview-audio" => (200, None, AUDIO_TS.as_bytes()),
+                    "/preview-video" => (
+                        200,
+                        None,
+                        b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\npreview.ts\n#EXT-X-ENDLIST\n",
+                    ),
                     "/keyed-master-with-audio" => (200, None, KEYED_MASTER_WITH_AUDIO.as_bytes()),
                     "/audio.m3u8" => (200, None, AUDIO_TS.as_bytes()),
                     "/audio.ts" => (200, None, include_bytes!("fixtures/audio.ts")),
@@ -592,6 +671,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn progress_counts_completed_and_total_parts() {
+        let directory = tempfile::tempdir().unwrap();
+        let engine = VideoEngine::new(
+            Arc::new(MediaServer::default()),
+            Arc::new(Meter::default()),
+            directory.path().join("stage"),
+        );
+        let url = Url::parse("https://example.test/master-with-audio").unwrap();
+        let variant = url.join("clear.m3u8").unwrap();
+        let request = VideoRequest {
+            id: DownloadId::from_uuid(uuid::Uuid::nil()),
+            url,
+            source: VideoSource {
+                format: VideoFormat::Hls,
+                resolution: Some(360),
+                origin: None,
+                hls_variant: Some(variant),
+            },
+            output: directory.path().join("video.mp4.part"),
+            parallelism: 2,
+        };
+        let updates = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&updates);
+
+        engine
+            .transfer(&request, &Arc::new(AtomicBool::new(false)), &move |value| {
+                sink.lock().unwrap().push(value);
+            })
+            .await
+            .unwrap();
+
+        let updates = updates.lock().unwrap();
+        assert!(updates
+            .iter()
+            .any(|value| value.completed_parts == 0 && value.total_parts == 2));
+        assert!(updates
+            .iter()
+            .any(|value| value.completed_parts == 1 && value.total_parts == 2));
+        let last = updates.last().unwrap();
+        assert_eq!(last.completed_parts, 2);
+        assert_eq!(last.total_parts, 2);
+        assert!(last.finalizing);
+    }
+
+    #[tokio::test]
     async fn paired_variant_cannot_fall_back_to_a_different_child() {
         let root = tempfile::tempdir().unwrap();
         let engine = VideoEngine::new(
@@ -711,6 +835,36 @@ mod tests {
             .unwrap();
 
         assert_eq!(offered, [360, 720]);
+    }
+
+    #[tokio::test]
+    async fn preview_estimates_each_variant_without_fetching_media() {
+        let directory = tempfile::tempdir().unwrap();
+        let engine = VideoEngine::new(
+            Arc::new(MediaServer::default()),
+            Arc::new(Meter::default()),
+            directory.path().to_path_buf(),
+        );
+        let url = Url::parse("https://example.test/playlist/1").unwrap();
+
+        let options = engine
+            .options(&url, VideoFormat::Hls, None, None)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            options,
+            [
+                VideoOption {
+                    resolution: Some(480),
+                    estimated_bytes: Some(270_000),
+                },
+                VideoOption {
+                    resolution: Some(720),
+                    estimated_bytes: Some(400_000),
+                },
+            ]
+        );
     }
 
     #[tokio::test]

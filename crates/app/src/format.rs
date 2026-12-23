@@ -90,19 +90,56 @@ pub fn fraction(downloaded: u64, total: Option<u64>) -> f32 {
     }
 }
 
+/// Returns the completed video-part fraction, clamped to the unit interval.
+#[must_use]
+pub fn video_fraction(completed_parts: u32, total_parts: u32) -> f32 {
+    if total_parts == 0 {
+        return 0.0;
+    }
+    (completed_parts as f32 / total_parts as f32).clamp(0.0, 1.0)
+}
+
+/// Formats the video progress-bar label from parts and downloaded bytes.
+#[must_use]
+pub fn video_progress_label(
+    completed_parts: u32,
+    total_parts: u32,
+    downloaded: u64,
+    unknown: &str,
+) -> String {
+    if total_parts == 0 {
+        return format!("{unknown} \u{00B7} {}", format_size(downloaded));
+    }
+    let completed = completed_parts.min(total_parts);
+    let percent = u64::from(completed).saturating_mul(100) / u64::from(total_parts);
+    format!("{percent}% \u{00B7} {}", format_size(downloaded))
+}
+
 /// Formats the progress-bar label with percentage and byte counts.
 #[must_use]
-pub fn progress_label(downloaded: u64, total: Option<u64>, unknown: &str) -> String {
+pub fn progress_label(
+    downloaded: u64,
+    total: Option<u64>,
+    estimated: bool,
+    unknown: &str,
+) -> String {
     match total {
         Some(total) if total > 0 => {
             let percent = downloaded.saturating_mul(100) / total;
-            format!(
-                "{percent}% \u{00B7} {} / {}",
-                format_size(downloaded),
-                format_size(total)
-            )
+            let total = format_total_size(total, estimated);
+            format!("{percent}% \u{00B7} {} / {total}", format_size(downloaded),)
         }
         _ => format!("{unknown} \u{00B7} {}", format_size(downloaded)),
+    }
+}
+
+/// Formats a total byte count, marking manifest-derived estimates.
+pub fn format_total_size(bytes: u64, estimated: bool) -> String {
+    let size = format_size(bytes);
+    if estimated {
+        format!("~{size}")
+    } else {
+        size
     }
 }
 
@@ -178,9 +215,23 @@ mod tests {
     #[test]
     fn progress_label_reports_percentage_or_an_unknown_total() {
         assert_eq!(
-            progress_label(500, Some(1_000), "?"),
+            progress_label(500, Some(1_000), false, "?"),
             "50% \u{00B7} 500 B / 1000 B"
         );
-        assert_eq!(progress_label(500, None, "?"), "? \u{00B7} 500 B");
+        assert_eq!(
+            progress_label(500, Some(1_000), true, "?"),
+            "50% \u{00B7} 500 B / ~1000 B"
+        );
+        assert_eq!(progress_label(500, None, false, "?"), "? \u{00B7} 500 B");
+    }
+
+    #[test]
+    fn video_progress_uses_completed_parts_and_omits_the_total_size() {
+        assert_eq!(video_fraction(1, 4), 0.25);
+        assert_eq!(video_fraction(5, 4), 1.0);
+        assert_eq!(video_fraction(1, 0), 0.0);
+        assert_eq!(video_progress_label(1, 4, 500, "?"), "25% \u{00B7} 500 B");
+        assert_eq!(video_progress_label(5, 4, 500, "?"), "100% \u{00B7} 500 B");
+        assert_eq!(video_progress_label(0, 0, 500, "?"), "? \u{00B7} 500 B");
     }
 }

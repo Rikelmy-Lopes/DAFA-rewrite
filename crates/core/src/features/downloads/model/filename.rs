@@ -59,6 +59,22 @@ pub fn filename_from_url(url: &Url) -> Option<String> {
     sanitize_filename(&decoded)
 }
 
+/// Sanitizes a page title for use as a filename stem.
+#[must_use]
+pub fn filename_from_title(title: &str) -> Option<String> {
+    sanitize_filename(title)
+}
+
+/// Returns whether the URL path ends in a filename with an extension.
+#[must_use]
+pub fn url_has_filename(url: &Url) -> bool {
+    filename_from_url(url).is_some_and(|name| {
+        Path::new(&name)
+            .extension()
+            .is_some_and(|extension| !extension.is_empty())
+    })
+}
+
 /// Returns a filename that does not collide with an existing name.
 #[must_use]
 pub fn unique_filename(base: &str, exists: &dyn Fn(&str) -> bool) -> String {
@@ -116,7 +132,7 @@ fn sanitize_filename(value: &str) -> Option<String> {
     let replaced: String = value
         .chars()
         .map(|character| match character {
-            '/' | '\\' | ':' | '\0' => '_',
+            '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*' | '\0' => '_',
             character if character.is_control() => '_',
             character => character,
         })
@@ -169,6 +185,31 @@ mod tests {
         let url = Url::parse("https://example.test/").expect("url");
 
         assert_eq!(filename_from_url(&url), None);
+    }
+
+    #[test]
+    fn title_is_sanitized_for_use_as_a_filename() {
+        assert_eq!(
+            filename_from_title("  My / Video: Part 1  ").as_deref(),
+            Some("My _ Video_ Part 1")
+        );
+        assert_eq!(
+            filename_from_title("Movie | Site? <HD> \"x\" *").as_deref(),
+            Some("Movie _ Site_ _HD_ _x_ _")
+        );
+        assert_eq!(filename_from_title("   "), None);
+        assert_eq!(filename_from_title(".."), None);
+    }
+
+    #[test]
+    fn url_filename_requires_an_extension() {
+        let stream = Url::parse("https://example.test/video/stream.m3u8").expect("url");
+        let extensionless = Url::parse("https://example.test/playlist/794326").expect("url");
+        let root = Url::parse("https://example.test/").expect("url");
+
+        assert!(url_has_filename(&stream));
+        assert!(!url_has_filename(&extensionless));
+        assert!(!url_has_filename(&root));
     }
 
     #[test]

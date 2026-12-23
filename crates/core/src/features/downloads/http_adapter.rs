@@ -95,6 +95,10 @@ impl HttpPort for ReqwestHttp {
                 .get(ACCEPT_RANGES)
                 .and_then(|value| value.to_str().ok())
                 .is_some_and(|value| value.eq_ignore_ascii_case("bytes"));
+            let content_type = headers
+                .get(CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
             let filename = headers
                 .get(CONTENT_DISPOSITION)
                 .and_then(|value| value.to_str().ok())
@@ -103,6 +107,7 @@ impl HttpPort for ReqwestHttp {
                 );
             Ok(HeadResponse {
                 total_size,
+                content_type,
                 filename,
                 supports_ranges,
             })

@@ -90,6 +90,8 @@ pub trait ResponseBody: Send {
 pub struct HeadResponse {
     /// Total size reported by the server, when known.
     pub total_size: Option<u64>,
+    /// Media type reported by the server, when known.
+    pub content_type: Option<String>,
     /// Filename supplied by response headers.
     pub filename: Option<String>,
     /// Whether the server advertises byte-range support.

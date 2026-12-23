@@ -41,6 +41,24 @@ impl VideoFormat {
             None
         }
     }
+
+    /// Identifies a manifest by its HTTP media type.
+    #[must_use]
+    pub fn from_content_type(content_type: &str) -> Option<Self> {
+        let media_type = content_type.split(';').next()?.trim();
+        if media_type.eq_ignore_ascii_case("application/dash+xml") {
+            return Some(Self::Dash);
+        }
+        [
+            "application/vnd.apple.mpegurl",
+            "application/x-mpegurl",
+            "audio/mpegurl",
+            "audio/x-mpegurl",
+        ]
+        .iter()
+        .any(|hls| media_type.eq_ignore_ascii_case(hls))
+        .then_some(Self::Hls)
+    }
 }
 
 /// Video source and the resolution selected in the dialog.
@@ -56,6 +74,15 @@ pub struct VideoSource {
     /// Exact child playlist required when downloading a matched HLS variant with audio.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hls_variant: Option<Url>,
+}
+
+/// A selectable video variant and its manifest-derived size estimate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoOption {
+    /// Vertical resolution, if declared by the manifest.
+    pub resolution: Option<u32>,
+    /// Estimated output size in bytes, when the manifest provides enough data.
+    pub estimated_bytes: Option<u64>,
 }
 
 /// Why the video could not be prepared or transferred.
@@ -193,8 +220,45 @@ struct Plan {
 
 #[derive(Default)]
 struct Discovery {
-    resolutions: Vec<Option<u32>>,
+    options: Vec<VideoOption>,
     selected: Option<Plan>,
+}
+
+impl Discovery {
+    fn has_resolution(&self, resolution: Option<u32>) -> bool {
+        self.options
+            .iter()
+            .any(|option| option.resolution == resolution)
+    }
+}
+
+/// Converts a declared bitrate and media duration to an estimated byte count.
+fn estimated_bytes(bits_per_second: u64, duration: f64) -> Option<u64> {
+    if bits_per_second == 0 || !duration.is_finite() || duration <= 0.0 {
+        return None;
+    }
+    let bits = bits_per_second as f64 * duration;
+    if !bits.is_finite() || bits <= 0.0 || bits > u64::MAX as f64 * 8.0 {
+        return None;
+    }
+    Some((bits / 8.0).ceil() as u64)
+}
+
+/// Sums segment durations for one track.
+fn track_duration(track: &Track) -> f64 {
+    track.segments.iter().map(|segment| segment.duration).sum()
+}
+
+/// Sums exact byte ranges when every resource in the track declares one.
+fn ranged_bytes(track: &Track) -> Option<u64> {
+    let init = track
+        .init
+        .as_ref()
+        .and_then(|resource| resource.range)
+        .map_or(0, |range| range.len());
+    track.segments.iter().try_fold(init, |total, segment| {
+        total.checked_add(segment.resource.range?.len())
+    })
 }
 
 fn join(base: &Url, path: &str) -> Result<Url, VideoError> {
@@ -219,4 +283,22 @@ fn supported_codecs(codecs: &str) -> bool {
         let codec = codec.trim().split('.').next().unwrap_or_default();
         matches!(codec, "avc1" | "avc3" | "hvc1" | "hev1" | "mp4a")
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_type_identifies_extensionless_manifests() {
+        assert_eq!(
+            VideoFormat::from_content_type("application/vnd.apple.mpegurl; charset=utf-8"),
+            Some(VideoFormat::Hls)
+        );
+        assert_eq!(
+            VideoFormat::from_content_type("application/dash+xml"),
+            Some(VideoFormat::Dash)
+        );
+        assert_eq!(VideoFormat::from_content_type("video/mp4"), None);
+    }
 }

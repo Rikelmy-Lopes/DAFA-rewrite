@@ -29,6 +29,9 @@ pub enum ProgressError {
 pub struct Progress {
     downloaded: u64,
     total: Option<u64>,
+    estimated: bool,
+    completed_parts: u32,
+    total_parts: u32,
     elapsed: Duration,
     speed: u64,
 }
@@ -40,6 +43,23 @@ impl Progress {
         Self {
             downloaded: 0,
             total,
+            estimated: false,
+            completed_parts: 0,
+            total_parts: 0,
+            elapsed: Duration::ZERO,
+            speed: 0,
+        }
+    }
+
+    /// Creates an empty snapshot with a manifest-derived size estimate.
+    #[must_use]
+    pub const fn estimated(total: Option<u64>) -> Self {
+        Self {
+            downloaded: 0,
+            total,
+            estimated: total.is_some(),
+            completed_parts: 0,
+            total_parts: 0,
             elapsed: Duration::ZERO,
             speed: 0,
         }
@@ -57,6 +77,12 @@ impl Progress {
         self.total
     }
 
+    /// Returns whether the total is a manifest-derived estimate.
+    #[must_use]
+    pub const fn total_estimated(&self) -> bool {
+        self.estimated
+    }
+
     /// Returns active elapsed time.
     #[must_use]
     pub const fn elapsed(&self) -> Duration {
@@ -67,6 +93,24 @@ impl Progress {
     #[must_use]
     pub const fn speed(&self) -> u64 {
         self.speed
+    }
+
+    /// Returns the completed video part count.
+    #[must_use]
+    pub const fn completed_parts(&self) -> u32 {
+        self.completed_parts
+    }
+
+    /// Returns the total video part count.
+    #[must_use]
+    pub const fn total_parts(&self) -> u32 {
+        self.total_parts
+    }
+
+    /// Records video part progress, clamping completed parts to the total.
+    pub fn set_parts(&mut self, completed: u32, total: u32) {
+        self.total_parts = total;
+        self.completed_parts = completed.min(total);
     }
 
     /// Records a new snapshot.
@@ -115,6 +159,51 @@ impl Progress {
         }
         self.downloaded = downloaded;
         self.total = total;
+        self.elapsed = elapsed;
+        self.speed = speed;
+        Ok(())
+    }
+
+    /// Records a snapshot whose total may be a growing manifest estimate.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProgressError::Decrease`] when progress moves backwards.
+    pub fn record_estimated(
+        &mut self,
+        downloaded: u64,
+        total: Option<u64>,
+        elapsed: Duration,
+        speed: u64,
+    ) -> Result<(), ProgressError> {
+        if downloaded < self.downloaded {
+            return Err(ProgressError::Decrease {
+                current: self.downloaded,
+                requested: downloaded,
+            });
+        }
+        self.reset_estimated(downloaded, total, elapsed, speed)
+    }
+
+    /// Resets an estimated snapshot to a saved checkpoint.
+    ///
+    /// The estimate grows when downloaded bytes exceed it.
+    pub fn reset_estimated(
+        &mut self,
+        downloaded: u64,
+        total: Option<u64>,
+        elapsed: Duration,
+        speed: u64,
+    ) -> Result<(), ProgressError> {
+        let mut chosen = total.or(self.total);
+        if let Some(value) = chosen {
+            if downloaded > value {
+                chosen = Some(downloaded);
+            }
+        }
+        self.downloaded = downloaded;
+        self.total = chosen;
+        self.estimated = chosen.is_some();
         self.elapsed = elapsed;
         self.speed = speed;
         Ok(())
@@ -227,10 +316,39 @@ mod tests {
     }
 
     #[test]
+    fn estimated_total_grows_when_download_exceeds_it() {
+        let mut progress = Progress::estimated(Some(100));
+        progress
+            .record_estimated(50, Some(100), Duration::seconds(1), 50)
+            .expect("advance");
+
+        progress
+            .record_estimated(120, Some(100), Duration::seconds(2), 60)
+            .expect("grow estimate");
+
+        assert_eq!(progress.downloaded(), 120);
+        assert_eq!(progress.total(), Some(120));
+        assert!(progress.total_estimated());
+    }
+
+    #[test]
     fn unknown_total_has_no_percentage_or_estimate() {
         let progress = Progress::new(None);
 
         assert_eq!(progress.percent(), None);
         assert_eq!(progress.remaining(), None);
+    }
+
+    #[test]
+    fn part_progress_is_clamped_to_the_total() {
+        let mut progress = Progress::new(None);
+
+        progress.set_parts(3, 5);
+        assert_eq!(progress.completed_parts(), 3);
+        assert_eq!(progress.total_parts(), 5);
+
+        progress.set_parts(7, 5);
+        assert_eq!(progress.completed_parts(), 5);
+        assert_eq!(progress.total_parts(), 5);
     }
 }

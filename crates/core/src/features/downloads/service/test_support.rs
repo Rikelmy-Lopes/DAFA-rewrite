@@ -254,6 +254,7 @@ impl ResponseBody for GatedBody {
 
 pub(super) struct MemoryHttp {
     pub(super) total: Option<u64>,
+    pub(super) content_type: Option<String>,
     pub(super) filename: Option<String>,
     pub(super) supports_ranges: bool,
     pub(super) chunks: Vec<Vec<u8>>,
@@ -275,6 +276,7 @@ impl MemoryHttp {
         let total = data.len();
         Self {
             total: Some(u64::try_from(total).expect("fits")),
+            content_type: None,
             filename: None,
             supports_ranges: false,
             chunks,
@@ -333,6 +335,7 @@ impl HttpPort for MemoryHttp {
     fn head(&self, url: &Url) -> HttpFuture<'_, Result<HeadResponse, HttpError>> {
         let response = HeadResponse {
             total_size: self.total,
+            content_type: self.content_type.clone(),
             filename: Some(
                 self.filename
                     .clone()
