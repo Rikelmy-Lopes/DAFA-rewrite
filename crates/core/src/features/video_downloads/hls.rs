@@ -7,8 +7,9 @@ use url::Url;
 
 use super::manifest::Manifests;
 use super::{
-    estimated_bytes, join, ranged_bytes, supported_codecs, track_duration, Discovery, MediaSegment,
-    Plan, Resource, SegmentKey, Track, VideoError, VideoOption, MAX_SEGMENTS,
+    estimated_bytes, join, plan_duration, ranged_bytes, supported_codecs, track_duration,
+    video_duration, Discovery, MediaSegment, Plan, Resource, SegmentKey, Track, VideoError,
+    VideoOption, MAX_SEGMENTS,
 };
 use crate::ports::net::ByteRange;
 
@@ -26,6 +27,7 @@ pub(super) async fn plans(
             }
             let video = track(&base, playlist, &body)?;
             let estimated_bytes = direct_estimate(&video, &body);
+            let duration = video_duration(track_duration(&video));
             let selected = selection.map(|_| Plan {
                 resolution: None,
                 video,
@@ -35,6 +37,7 @@ pub(super) async fn plans(
                 options: vec![VideoOption {
                     resolution: None,
                     estimated_bytes,
+                    duration,
                 }],
                 selected,
             })
@@ -96,6 +99,7 @@ async fn master_plans(
                 discovery.options.push(VideoOption {
                     resolution,
                     estimated_bytes: estimate_plan(&plan, bandwidth),
+                    duration: plan_duration(&plan),
                 });
                 if selection.is_some() {
                     discovery.selected = Some(plan);

@@ -3,10 +3,11 @@
 use std::num::NonZeroU32;
 
 use dafa_core::features::file_finder::{ManifestKind, ScanCoverage};
-use dafa_core::features::video_downloads::HlsRole;
+use dafa_core::features::video_downloads::{is_video_url, HlsRole};
 use eframe::egui;
 
 use crate::{
+    format::format_video_duration,
     theme::Theme,
     viewmodel::{preview_name, ViewModel},
 };
@@ -87,15 +88,17 @@ fn show_results(ui: &mut egui::Ui, view_model: &ViewModel, height: f32) -> Optio
         ui.label(view_model.translate(status));
     }
     let theme = Theme::for_dark(ui.visuals().dark_mode);
-    let row_height = ui.text_style_height(&egui::TextStyle::Small)
-        + ui.text_style_height(&egui::TextStyle::Body)
-        + 3.0 * theme.spacing.xs;
+    let small_height = ui.text_style_height(&egui::TextStyle::Small);
+    let row_height =
+        small_height + ui.text_style_height(&egui::TextStyle::Body) + 3.0 * theme.spacing.xs;
+    let video_row_extra = small_height + theme.spacing.xs;
     egui::ScrollArea::vertical()
         .max_height(height)
         .auto_shrink([false, true])
-        .show_rows(ui, row_height, results.urls.len(), |ui, rows| {
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
             let mut selected = None;
-            for url in &results.urls[rows] {
+            for url in &results.urls {
                 let (detail, downloadable) = match results.manifest_kind(url) {
                     Some(ManifestKind::Hls) => hls_detail(view_model, url),
                     Some(ManifestKind::Dash) => (
@@ -108,7 +111,23 @@ fn show_results(ui: &mut egui::Ui, view_model: &ViewModel, height: f32) -> Optio
                 if let Some(detail) = detail {
                     filename = format!("{filename} · {detail}");
                 }
-                if show_result(ui, &theme, url, &filename, row_height, downloadable) {
+                let is_video = results.manifest_kind(url).is_some() || is_video_url(url);
+                let duration = is_video.then(|| {
+                    let value = format_video_duration(view_model.video_duration(url));
+                    view_model
+                        .translate("browser.find_files.duration_value")
+                        .replace("{duration}", &value)
+                });
+                let row_height = row_height + if is_video { video_row_extra } else { 0.0 };
+                if show_result(
+                    ui,
+                    &theme,
+                    url,
+                    &filename,
+                    row_height,
+                    downloadable,
+                    duration.as_deref(),
+                ) {
                     selected = Some(url.clone());
                 }
             }
@@ -124,6 +143,7 @@ fn show_result(
     filename: &str,
     row_height: f32,
     downloadable: bool,
+    duration: Option<&str>,
 ) -> bool {
     let sense = if downloadable {
         egui::Sense::click()
@@ -155,6 +175,17 @@ fn show_result(
             .selectable(false),
     );
     row_ui.add(egui::Label::new(filename).truncate().selectable(false));
+    if let Some(duration) = duration {
+        row_ui.add(
+            egui::Label::new(
+                egui::RichText::new(duration)
+                    .small()
+                    .color(theme.palette.muted),
+            )
+            .truncate()
+            .selectable(false),
+        );
+    }
     response
         .on_hover_text(format!("{url}\n{filename}"))
         .clicked()

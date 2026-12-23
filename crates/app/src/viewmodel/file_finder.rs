@@ -1,6 +1,10 @@
 //! File finder modal and preference intents.
 
-use std::{collections::BTreeMap, sync::Arc, time::Instant};
+use std::{
+    collections::BTreeMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use dafa_core::features::downloads::service::DownloadsService;
 use dafa_core::features::file_finder::{FileScan, ManifestKind, ScanResults};
@@ -13,17 +17,25 @@ use url::Url;
 
 use super::ViewModel;
 
+type InspectionTask = (
+    String,
+    Option<HttpOrigin>,
+    Option<HlsPlaylist>,
+    Option<Duration>,
+);
+
 pub(super) struct FileFinder {
     pub(super) settings: FileFinderSettings,
     pub(super) scan: FileScan,
     open: bool,
     playlists: BTreeMap<String, Inspection>,
-    inspections: JoinSet<(String, Option<HttpOrigin>, Option<HlsPlaylist>)>,
+    inspections: JoinSet<InspectionTask>,
 }
 
 struct Inspection {
     origin: Option<HttpOrigin>,
     playlist: Option<HlsPlaylist>,
+    duration: Option<Duration>,
 }
 
 impl FileFinder {
@@ -49,18 +61,19 @@ impl FileFinder {
         self.inspections = JoinSet::new();
     }
 
-    fn poll_hls(&mut self, service: &Arc<DownloadsService>, runtime: &Handle) {
+    fn poll_inspections(&mut self, service: &Arc<DownloadsService>, runtime: &Handle) {
         const CONCURRENT_INSPECTIONS: usize = 4;
 
         while let Some(result) = self.inspections.try_join_next() {
             match result {
-                Ok((url, origin, playlist)) => {
+                Ok((url, origin, playlist, duration)) => {
                     if let Some(entry) = self.playlists.get_mut(&url).filter(|e| e.origin == origin)
                     {
                         entry.playlist = playlist;
+                        entry.duration = duration;
                     }
                 }
-                Err(error) => tracing::warn!(%error, "HLS inspection task stopped"),
+                Err(error) => tracing::warn!(%error, "manifest inspection task stopped"),
             }
         }
         let Some(results) = self
@@ -71,16 +84,19 @@ impl FileFinder {
             return;
         };
         self.playlists.retain(|url, entry| {
-            results.manifest_kind(url) == Some(ManifestKind::Hls)
-                && results.manifest_origin(url) == entry.origin.as_ref()
+            matches!(
+                results.manifest_kind(url),
+                Some(ManifestKind::Hls | ManifestKind::Dash)
+            ) && results.manifest_origin(url) == entry.origin.as_ref()
         });
         for raw in &results.urls {
             if self.inspections.len() >= CONCURRENT_INSPECTIONS {
                 break;
             }
-            if results.manifest_kind(raw) != Some(ManifestKind::Hls)
-                || self.playlists.contains_key(raw)
-            {
+            let Some(kind) = results.manifest_kind(raw) else {
+                continue;
+            };
+            if self.playlists.contains_key(raw) {
                 continue;
             }
             let Ok(url) = Url::parse(raw) else {
@@ -92,18 +108,38 @@ impl FileFinder {
                 Inspection {
                     origin: origin.clone(),
                     playlist: None,
+                    duration: None,
                 },
             );
             let service = Arc::clone(service);
             let raw = raw.clone();
             self.inspections.spawn_on(
                 async move {
-                    let playlist = service
-                        .inspect_hls(&url, origin.as_ref())
-                        .await
-                        .map_err(|error| tracing::debug!(%error, "could not inspect HLS playlist"))
-                        .ok();
-                    (raw, origin, playlist)
+                    let (playlist, duration) = match kind {
+                        ManifestKind::Hls => match service.inspect_hls(&url, origin.as_ref()).await
+                        {
+                            Ok(playlist) => {
+                                let duration = playlist.duration();
+                                (Some(playlist), duration)
+                            }
+                            Err(error) => {
+                                tracing::debug!(%error, "could not inspect HLS playlist");
+                                (None, None)
+                            }
+                        },
+                        ManifestKind::Dash => {
+                            let duration = service
+                                .inspect_dash(&url, origin.as_ref())
+                                .await
+                                .map_err(|error| {
+                                    tracing::debug!(%error, "could not inspect DASH manifest")
+                                })
+                                .ok()
+                                .flatten();
+                            (None, duration)
+                        }
+                    };
+                    (raw, origin, playlist, duration)
                 },
                 runtime,
             );
@@ -168,10 +204,19 @@ impl ViewModel {
         self.browser.finder.scan.in_progress()
     }
 
-    pub(super) fn poll_hls(&mut self) {
+    pub(super) fn poll_inspections(&mut self) {
         self.browser
             .finder
-            .poll_hls(&self.downloads_service, &self.runtime);
+            .poll_inspections(&self.downloads_service, &self.runtime);
+    }
+
+    /// Returns a manifest result's inspected media duration.
+    pub fn video_duration(&self, url: &str) -> Option<Duration> {
+        self.browser
+            .finder
+            .playlists
+            .get(url)
+            .and_then(|entry| entry.duration)
     }
 
     /// Returns an inspected HLS result's role and its verified master, when available.

@@ -540,7 +540,7 @@ impl ViewModel {
     /// Refreshes snapshots from every background source.
     pub fn poll(&mut self) {
         self.poll_browser_messages();
-        self.poll_hls();
+        self.poll_inspections();
         self.poll_events();
         self.poll_outcomes();
         self.poll_previews();

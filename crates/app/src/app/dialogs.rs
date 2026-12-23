@@ -88,7 +88,7 @@ fn show_download_dialog(
     let mut decision = DownloadDecision::None;
     let mut close_requested = false;
     let mut size = theme.metrics.dialogs.download;
-    if pending.is_video() {
+    if pending.shows_duration() {
         size.y += theme.metrics.dialogs.download_video_extra_height;
     }
     context.show_viewport_immediate(

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use m3u8_rs::{AlternativeMediaType, MasterPlaylist, Playlist};
 use url::Url;
 
-use super::{hls, join, VideoError};
+use super::{hls, join, video_duration, VideoError};
 
 /// The role of a File Finder result among inspected HLS playlists.
 pub enum HlsRole<'a> {
@@ -25,6 +25,7 @@ pub enum HlsRole<'a> {
 pub struct HlsPlaylist {
     endpoint: Url,
     master: Option<Master>,
+    duration: Option<std::time::Duration>,
 }
 
 struct Master {
@@ -36,11 +37,49 @@ struct Master {
 
 impl HlsPlaylist {
     pub(super) fn parse(endpoint: Url, body: &[u8]) -> Result<Self, VideoError> {
+        let mut duration = None;
         let master = match hls::parse(body)? {
             Playlist::MasterPlaylist(playlist) => Some(Master::new(&endpoint, &playlist, body)),
-            Playlist::MediaPlaylist(_) => None,
+            Playlist::MediaPlaylist(playlist) => {
+                if !playlist.segments.is_empty()
+                    && playlist
+                        .segments
+                        .iter()
+                        .all(|segment| segment.duration.is_finite() && segment.duration > 0.0)
+                {
+                    let seconds = playlist
+                        .segments
+                        .iter()
+                        .map(|segment| f64::from(segment.duration))
+                        .sum();
+                    duration = video_duration(seconds);
+                }
+                None
+            }
         };
-        Ok(Self { endpoint, master })
+        Ok(Self {
+            endpoint,
+            master,
+            duration,
+        })
+    }
+
+    /// Returns the media playlist duration when every segment declares one.
+    #[must_use]
+    pub fn duration(&self) -> Option<std::time::Duration> {
+        self.duration
+    }
+
+    /// Returns one supported variant URL whose media playlist can supply a master duration.
+    pub(super) fn duration_source(&self) -> Option<Url> {
+        self.master.as_ref()?.variants.keys().next().cloned()
+    }
+
+    /// Stores an inspected duration when the playlist does not declare one directly.
+    pub(super) fn set_duration(&mut self, duration: Option<std::time::Duration>) {
+        if self.duration.is_none() {
+            self.duration = duration;
+        }
     }
 
     /// Classifies a result by exact URL, using the final URL as an alias after redirects.
@@ -244,5 +283,18 @@ mod tests {
             ),
             HlsRole::Media(None)
         ));
+    }
+
+    #[test]
+    fn exposes_media_playlist_duration_only() {
+        let master = master();
+        let child = HlsPlaylist::parse(
+            Url::parse("https://cdn.example/stream/video.m3u8").unwrap(),
+            MEDIA,
+        )
+        .unwrap();
+
+        assert_eq!(master.duration(), None);
+        assert_eq!(child.duration(), Some(std::time::Duration::from_secs(1)));
     }
 }

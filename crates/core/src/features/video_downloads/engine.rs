@@ -13,6 +13,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::time::Instant;
 use url::Url;
 
+use super::dash;
 use super::keys::Keys;
 use super::manifest::{cancelled, check_cancel, Manifests};
 use super::staging::{publish, Staging, MAX_RESOURCE_BYTES};
@@ -79,12 +80,43 @@ impl VideoEngine {
         url: &Url,
         origin: Option<&HttpOrigin>,
     ) -> Result<HlsPlaylist, VideoError> {
+        let (endpoint, body) = self.read_manifest(url, origin).await?;
+        let mut playlist = HlsPlaylist::parse(endpoint, &body)?;
+        if playlist.duration().is_none() {
+            if let Some(source) = playlist.duration_source() {
+                if let Ok((endpoint, body)) = self.read_manifest(&source, origin).await {
+                    if let Ok(child) = HlsPlaylist::parse(endpoint, &body) {
+                        playlist.set_duration(child.duration());
+                    }
+                }
+            }
+        }
+        Ok(playlist)
+    }
+
+    /// Reads one DASH manifest and returns its declared presentation duration.
+    ///
+    /// Returns an error when the manifest cannot be read or parsed.
+    pub async fn inspect_dash(
+        &self,
+        url: &Url,
+        origin: Option<&HttpOrigin>,
+    ) -> Result<Option<Duration>, VideoError> {
+        let (_, body) = self.read_manifest(url, origin).await?;
+        dash::duration(&body)
+    }
+
+    async fn read_manifest(
+        &self,
+        url: &Url,
+        origin: Option<&HttpOrigin>,
+    ) -> Result<(Url, Vec<u8>), VideoError> {
         let manifests = Manifests {
             http: &*self.http,
             cancel: &AtomicBool::new(false),
             origin,
         };
-        let (endpoint, body) = tokio::time::timeout(Duration::from_secs(5), manifests.read(url))
+        tokio::time::timeout(Duration::from_secs(5), manifests.read(url))
             .await
             .map_err(|_| {
                 VideoError::http(
@@ -92,8 +124,7 @@ impl VideoEngine {
                     url,
                     HttpError::Transport("inspection timed out".into()),
                 )
-            })??;
-        HlsPlaylist::parse(endpoint, &body)
+            })?
     }
 
     /// Returns selectable resolutions in ascending order.
@@ -858,13 +889,30 @@ mod tests {
                 VideoOption {
                     resolution: Some(480),
                     estimated_bytes: Some(270_000),
+                    duration: Some(Duration::from_secs(2)),
                 },
                 VideoOption {
                     resolution: Some(720),
                     estimated_bytes: Some(400_000),
+                    duration: Some(Duration::from_secs(2)),
                 },
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn master_inspection_derives_duration_from_a_variant() {
+        let directory = tempfile::tempdir().unwrap();
+        let engine = VideoEngine::new(
+            Arc::new(MediaServer::default()),
+            Arc::new(Meter::default()),
+            directory.path().to_path_buf(),
+        );
+        let url = Url::parse("https://example.test/playlist/1").unwrap();
+
+        let playlist = engine.inspect_hls(&url, None).await.unwrap();
+
+        assert_eq!(playlist.duration(), Some(Duration::from_secs(2)));
     }
 
     #[tokio::test]

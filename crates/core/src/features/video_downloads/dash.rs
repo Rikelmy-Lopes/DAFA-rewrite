@@ -4,8 +4,9 @@ use roxmltree::{Document, Node};
 use url::Url;
 
 use super::{
-    estimated_bytes, join, supported_codecs, Discovery, MediaSegment, Plan, Resource, Track,
-    VideoError, VideoOption, MAX_MEDIA_URL_BYTES, MAX_SEGMENTS,
+    estimated_bytes, join, supported_codecs, track_duration, video_duration, Discovery,
+    MediaSegment, Plan, Resource, Track, VideoError, VideoOption, MAX_MEDIA_URL_BYTES,
+    MAX_SEGMENTS,
 };
 use crate::ports::net::ByteRange;
 
@@ -91,10 +92,15 @@ fn video_plans(
         }
         match rep.track() {
             Ok(video) => {
+                let duration = rep
+                    .duration
+                    .and_then(video_duration)
+                    .or_else(|| video_duration(track_duration(&video)));
                 discovery.options.push(VideoOption {
                     resolution,
                     estimated_bytes: estimate_track(&video, rep.bandwidth())
                         .and_then(|bytes| bytes.checked_add(audio_estimate?)),
+                    duration,
                 });
                 if selection.is_some() {
                     discovery.selected = Some(Plan {
@@ -446,6 +452,23 @@ fn expand(
     Ok(result)
 }
 
+/// Reads the static presentation duration from a DASH manifest.
+pub(super) fn duration(body: &[u8]) -> Result<Option<std::time::Duration>, VideoError> {
+    let xml = std::str::from_utf8(body).map_err(|_| VideoError::Invalid)?;
+    let doc = Document::parse(xml).map_err(|_| VideoError::Invalid)?;
+    let mpd = doc.root_element();
+    if !mpd.has_tag_name("MPD") {
+        return Err(VideoError::Invalid);
+    }
+    let period = children(mpd, "Period").next().ok_or(VideoError::Invalid)?;
+    let seconds = period
+        .attribute("duration")
+        .or(mpd.attribute("mediaPresentationDuration"))
+        .map(parse_duration)
+        .transpose()?;
+    Ok(seconds.and_then(video_duration))
+}
+
 fn parse_duration(value: &str) -> Result<f64, VideoError> {
     let mut rest = value.strip_prefix("PT").ok_or(VideoError::Unsupported)?;
     let mut duration = 0.0;
@@ -560,5 +583,13 @@ mod tests {
         let discovery = plans(&base, xml, None).unwrap();
 
         assert_eq!(discovery.options[0].estimated_bytes, Some(2_250));
+        assert_eq!(
+            discovery.options[0].duration,
+            Some(std::time::Duration::from_secs(6))
+        );
+        assert_eq!(
+            duration(xml).unwrap(),
+            Some(std::time::Duration::from_secs(6))
+        );
     }
 }

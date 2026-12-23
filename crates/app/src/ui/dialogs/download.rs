@@ -2,7 +2,7 @@
 
 use eframe::egui::{self, RichText};
 
-use crate::format::format_total_size;
+use crate::format::{format_total_size, format_video_duration};
 use crate::theme::Theme;
 use crate::ui::common::primary_button;
 use crate::viewmodel::PendingDownload;
@@ -22,6 +22,8 @@ pub struct DownloadLabels {
     pub size: String,
     /// Label for the video resolution field.
     pub resolution: String,
+    /// Label for the video duration field.
+    pub duration: String,
     /// Resolution display pattern.
     pub resolution_value: String,
     /// Manifest error to show in the dialog.
@@ -130,6 +132,11 @@ pub fn show(
             ui.add_space(theme.spacing.xs);
 
             show_resolution(ui, pending, labels, theme);
+            if pending.shows_duration() {
+                field_label(ui, &labels.duration, theme);
+                ui.label(format_video_duration(pending.duration()));
+                ui.add_space(theme.spacing.xs);
+            }
             field_label(ui, &labels.size, theme);
             ui.horizontal(|ui| {
                 if resolving {

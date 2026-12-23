@@ -52,6 +52,17 @@ impl DownloadsService {
         self.shared.video.inspect_hls(url, origin).await
     }
 
+    /// Reads DASH manifest duration metadata for File Finder without queueing.
+    ///
+    /// Returns an error when manifest metadata cannot be read.
+    pub async fn inspect_dash(
+        &self,
+        url: &Url,
+        origin: Option<&HttpOrigin>,
+    ) -> Result<Option<std::time::Duration>, VideoError> {
+        self.shared.video.inspect_dash(url, origin).await
+    }
+
     /// Returns every destination and incomplete path currently owned by the
     /// queue.
     fn occupied_paths(&self) -> Result<HashSet<PathBuf>, DownloadError> {
@@ -822,6 +833,7 @@ mod tests {
                     options: vec![VideoOption {
                         resolution: None,
                         estimated_bytes: None,
+                        duration: Some(std::time::Duration::from_secs(1)),
                     }],
                 },
             }
@@ -857,6 +869,7 @@ mod tests {
                 options: vec![VideoOption {
                     resolution: None,
                     estimated_bytes: Some(8192),
+                    duration: Some(std::time::Duration::from_secs(1)),
                 }],
             }
         );

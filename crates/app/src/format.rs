@@ -64,6 +64,16 @@ pub fn format_elapsed(duration: Duration) -> String {
     }
 }
 
+/// Formats a video duration, or an empty value when it is unavailable.
+#[must_use]
+pub fn format_video_duration(duration: Option<std::time::Duration>) -> String {
+    let Some(duration) = duration else {
+        return String::new();
+    };
+    let seconds = duration.as_secs().min(i64::MAX as u64) as i64;
+    format_elapsed(Duration::seconds(seconds))
+}
+
 /// Formats a visit time as `HH:MM` in the given offset.
 #[must_use]
 pub fn format_hour_minute(visited_at: OffsetDateTime, offset: UtcOffset) -> String {
@@ -188,6 +198,15 @@ mod tests {
     fn elapsed_hides_the_hour_field_below_one_hour() {
         assert_eq!(format_elapsed(Duration::seconds(65)), "01:05");
         assert_eq!(format_elapsed(Duration::seconds(3_665)), "1:01:05");
+    }
+
+    #[test]
+    fn video_duration_is_empty_when_unavailable() {
+        assert_eq!(format_video_duration(None), "");
+        assert_eq!(
+            format_video_duration(Some(std::time::Duration::from_secs(65))),
+            "01:05"
+        );
     }
 
     #[test]

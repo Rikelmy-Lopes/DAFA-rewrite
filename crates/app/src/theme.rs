@@ -70,7 +70,7 @@ pub struct Dialogs {
     #[allow(dead_code)]
     pub manual_url: Vec2,
     pub download: Vec2,
-    /// Extra height for video resolution and manifest status.
+    /// Extra height for video resolution, duration and manifest status.
     pub download_video_extra_height: f32,
     /// Width of the file-extension field.
     pub download_extension_width: f32,
@@ -174,7 +174,7 @@ impl Theme {
                 dialogs: Dialogs {
                     manual_url: Vec2::new(520.0, 220.0),
                     download: Vec2::new(560.0, 400.0),
-                    download_video_extra_height: 52.0,
+                    download_video_extra_height: 96.0,
                     download_extension_width: 88.0,
                     download_name_min_width: 160.0,
                 },

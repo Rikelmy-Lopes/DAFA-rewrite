@@ -5,7 +5,7 @@ use std::sync::Arc;
 use dafa_core::dispatch::CommandError;
 use dafa_core::features::downloads::model::filename::{filename_from_title, url_has_filename};
 use dafa_core::features::downloads::service::{DownloadPreviewKind, DownloadView};
-use dafa_core::features::video_downloads::{VideoFormat, VideoOption, VideoSource};
+use dafa_core::features::video_downloads::{is_video_url, VideoFormat, VideoOption, VideoSource};
 use dafa_core::ids::DownloadId;
 use url::Url;
 
@@ -190,6 +190,23 @@ impl PendingDownload {
                 .find(|option| option.resolution == video.source.resolution)
                 .and_then(|option| option.estimated_bytes),
         }
+    }
+
+    /// Returns the selected video duration when the manifest provides one.
+    pub(crate) fn duration(&self) -> Option<std::time::Duration> {
+        match &self.kind {
+            PendingKind::File(_) => None,
+            PendingKind::Video(video) => video
+                .options
+                .iter()
+                .find(|option| option.resolution == video.source.resolution)
+                .and_then(|option| option.duration),
+        }
+    }
+
+    /// Returns whether the dialog shows a duration field for this item.
+    pub(crate) fn shows_duration(&self) -> bool {
+        self.is_video() || is_video_url(&self.url)
     }
 
     /// Returns the catalog key for a failed video preview.
@@ -439,6 +456,7 @@ mod tests {
                     .map(|height| VideoOption {
                         resolution: Some(height),
                         estimated_bytes: None,
+                        duration: Some(std::time::Duration::from_secs(u64::from(height))),
                     })
                     .to_vec(),
             },
@@ -452,6 +470,37 @@ mod tests {
             pending.video().and_then(|source| source.resolution),
             Some(720)
         );
+        assert_eq!(
+            pending.duration(),
+            Some(std::time::Duration::from_secs(720))
+        );
+    }
+
+    #[test]
+    fn direct_video_file_shows_an_empty_duration() {
+        let pending = PendingDownload::from_url(
+            "https://example.test/movie.mp4".to_owned(),
+            PathBuf::from("downloads"),
+            1,
+            4,
+            None,
+        );
+
+        assert!(pending.shows_duration());
+        assert_eq!(pending.duration(), None);
+    }
+
+    #[test]
+    fn other_files_do_not_show_a_duration() {
+        let pending = PendingDownload::from_url(
+            "https://example.test/archive.zip".to_owned(),
+            PathBuf::from("downloads"),
+            1,
+            4,
+            None,
+        );
+
+        assert!(!pending.shows_duration());
     }
 
     fn hls_source() -> VideoSource {

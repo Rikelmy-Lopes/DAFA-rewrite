@@ -83,6 +83,26 @@ pub struct VideoOption {
     pub resolution: Option<u32>,
     /// Estimated output size in bytes, when the manifest provides enough data.
     pub estimated_bytes: Option<u64>,
+    /// Media duration, when the manifest provides enough data.
+    pub duration: Option<std::time::Duration>,
+}
+
+/// Returns whether a URL path has a recognized video file or manifest extension.
+#[must_use]
+pub fn is_video_url(url: &str) -> bool {
+    const EXTENSIONS: &[&str] = &[
+        "3g2", "3gp", "asf", "avi", "divx", "f4v", "flv", "m2ts", "m3u8", "m4v", "mkv", "mov",
+        "mp4", "mpd", "mpeg", "mpg", "mts", "ogv", "rm", "rmvb", "ts", "vob", "webm", "wmv",
+    ];
+    let Ok(url) = Url::parse(url) else {
+        return false;
+    };
+    let Some((_, extension)) = url.path().rsplit_once('.') else {
+        return false;
+    };
+    EXTENSIONS
+        .iter()
+        .any(|candidate| extension.eq_ignore_ascii_case(candidate))
 }
 
 /// Why the video could not be prepared or transferred.
@@ -249,6 +269,20 @@ fn track_duration(track: &Track) -> f64 {
     track.segments.iter().map(|segment| segment.duration).sum()
 }
 
+/// Converts positive finite seconds to a media duration.
+fn video_duration(seconds: f64) -> Option<std::time::Duration> {
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return None;
+    }
+    std::time::Duration::try_from_secs_f64(seconds).ok()
+}
+
+/// Uses the longest track duration as the plan's presentation duration.
+fn plan_duration(plan: &Plan) -> Option<std::time::Duration> {
+    let seconds = track_duration(&plan.video).max(plan.audio.as_ref().map_or(0.0, track_duration));
+    video_duration(seconds)
+}
+
 /// Sums exact byte ranges when every resource in the track declares one.
 fn ranged_bytes(track: &Track) -> Option<u64> {
     let init = track
@@ -300,5 +334,13 @@ mod tests {
             Some(VideoFormat::Dash)
         );
         assert_eq!(VideoFormat::from_content_type("video/mp4"), None);
+    }
+
+    #[test]
+    fn recognizes_video_file_and_manifest_urls() {
+        assert!(is_video_url("https://example.test/movie.mp4?token=secret"));
+        assert!(is_video_url("https://example.test/stream.M3U8"));
+        assert!(!is_video_url("https://example.test/archive.zip"));
+        assert!(!is_video_url("not a url"));
     }
 }

@@ -151,7 +151,7 @@ The global bandwidth budget is separate from concurrency. More segments or more 
 
 On Windows, File Finder can attach the browser's HTTP(S) origin to an observed manifest. Preview and transfer send it in `Origin` and `Referer` on manifest requests. Transfer also sends it on initialization, media and HLS key requests. Pasted URLs have no browser origin. Key bytes stay in memory for the transfer and are never written to staging.
 
-One video takes one slot in the existing download scheduler. Its initialization, audio and video requests share the job's segment limit and use the same bandwidth governor as direct files. After transfer, an in-process muxer writes and syncs the MP4 at the destination's `.part` path before the queue publishes the final name.
+One video takes one slot in the existing download scheduler. Its initialization, audio and video requests share the job's segment limit and use the same bandwidth governor as direct files. After transfer, an in-process muxer writes and syncs the MP4 at the destination's `.part` path before the queue publishes the final name. Manifest options carry a duration derived from complete media segments or the DASH presentation duration when available.
 
 ## Feature boundaries
 

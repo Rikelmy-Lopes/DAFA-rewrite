@@ -204,6 +204,7 @@ mod tests {
             "download.dialog.extension",
             "download.dialog.size",
             "download.dialog.resolution",
+            "download.dialog.duration",
             "download.dialog.resolution_value",
             "downloads.state.finalizing",
             "errors.video.invalid",
@@ -253,6 +254,7 @@ mod tests {
             "browser.find_files.hls_media",
             "browser.find_files.hls_audio",
             "browser.find_files.hls_subtitles",
+            "browser.find_files.duration_value",
             "browser.find_files.failed",
             "browser.find_files.close",
         ] {
