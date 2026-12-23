@@ -16,6 +16,8 @@ pub fn sync_webview(
     browser_rect: Option<egui::Rect>,
 ) {
     let now = Instant::now();
+    #[cfg(target_os = "linux")]
+    crate::webview::pump_events();
     let enabled = view_model.webview_enabled();
 
     let visible = enabled

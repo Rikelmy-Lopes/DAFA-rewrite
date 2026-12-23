@@ -33,6 +33,14 @@ const HIDDEN_X: i32 = -100_000;
 /// Address loaded the first time the browser tab appears.
 const DEFAULT_URL: &str = "https://www.google.com";
 
+/// Advances the GTK event loop that WebKitGTK requires alongside winit.
+#[cfg(target_os = "linux")]
+pub fn pump_events() {
+    while gtk::events_pending() {
+        gtk::main_iteration_do(false);
+    }
+}
+
 /// One native child webview owned by the UI thread.
 pub struct BrowserWebView {
     view: WebView,
@@ -69,6 +77,8 @@ impl BrowserWebView {
         let download_messages = messages.clone();
         let view_messages = messages.clone();
         let bounds = bounds(rect, scale);
+        #[cfg(target_os = "linux")]
+        gtk::init().map_err(|error| error.to_string())?;
         let mut context = WebContext::new(Some(data_dir.to_path_buf()));
         let document = Rc::new(Document::new(Rc::default()));
         let navigating = Rc::clone(&document);

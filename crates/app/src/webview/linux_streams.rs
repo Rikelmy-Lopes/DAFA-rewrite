@@ -39,9 +39,9 @@ pub(super) fn subscribe(view: &WebView, capture: &Rc<RefCell<ManifestCapture>>) 
 }
 
 fn watch(resource: &WebResource, document: CaptureId, capture: &Rc<RefCell<ManifestCapture>>) {
-    let capture = Rc::clone(capture);
-    resource.connect_response_notify(move |resource| observe(resource, document, &capture));
-    observe(resource, document, &capture);
+    let notify = Rc::clone(capture);
+    resource.connect_response_notify(move |resource| observe(resource, document, &notify));
+    observe(resource, document, capture);
 }
 
 fn observe(resource: &WebResource, document: CaptureId, capture: &RefCell<ManifestCapture>) {
