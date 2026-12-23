@@ -11,8 +11,6 @@ use url::Url;
 
 use super::{preview_name, split_extension, DownloadPreview, PathBuf, PreviewOutcome, ViewModel};
 
-const VIDEO_EXTENSION: &str = "mp4";
-
 #[derive(Debug, Clone)]
 enum PendingKind {
     File(PendingFile),
@@ -176,7 +174,7 @@ impl PendingDownload {
     pub(crate) fn extension(&self) -> &str {
         match &self.kind {
             PendingKind::File(file) => &file.extension,
-            PendingKind::Video(_) => VIDEO_EXTENSION,
+            PendingKind::Video(video) => video.source.file_extension(),
         }
     }
 
@@ -321,20 +319,20 @@ impl PendingVideo {
 }
 
 fn video_title_stem(title: &str) -> &str {
-    const EXTENSION: &str = ".mp4";
-    if title.len() < EXTENSION.len() || !title.is_char_boundary(title.len() - EXTENSION.len()) {
-        return title;
+    for extension in [".mp4", ".m4a"] {
+        if title.len() < extension.len() || !title.is_char_boundary(title.len() - extension.len()) {
+            continue;
+        }
+        let suffix = &title[title.len() - extension.len()..];
+        if !suffix.eq_ignore_ascii_case(extension) {
+            continue;
+        }
+        let stem = title[..title.len() - extension.len()].trim_end();
+        if !stem.is_empty() {
+            return stem;
+        }
     }
-    let suffix = &title[title.len() - EXTENSION.len()..];
-    if !suffix.eq_ignore_ascii_case(EXTENSION) {
-        return title;
-    }
-    let stem = title[..title.len() - EXTENSION.len()].trim_end();
-    if stem.is_empty() {
-        title
-    } else {
-        stem
-    }
+    title
 }
 
 impl ViewModel {
@@ -362,6 +360,7 @@ impl ViewModel {
                     resolution: None,
                     origin: None,
                     hls_variant: None,
+                    audio_only: false,
                 })
         });
         self.pending.push_back(PendingDownload::from_url_with_title(
@@ -447,6 +446,7 @@ mod tests {
             resolution: None,
             origin: None,
             hls_variant: None,
+            audio_only: false,
         };
         let preview = DownloadPreview {
             filename: "1.mp4".to_owned(),
@@ -509,6 +509,7 @@ mod tests {
             resolution: None,
             origin: None,
             hls_variant: None,
+            audio_only: false,
         }
     }
 
@@ -569,6 +570,30 @@ mod tests {
         );
 
         assert_eq!(pending.filename(), "Movie.mp4");
+    }
+
+    #[test]
+    fn audio_only_source_uses_the_m4a_extension() {
+        let source = VideoSource {
+            audio_only: true,
+            ..hls_source()
+        };
+        let mut pending = PendingDownload::from_url_with_title(
+            "https://example.test/playlist/1".to_owned(),
+            PathBuf::from("downloads"),
+            1,
+            4,
+            Some(source.clone()),
+            Some("Song.M4A".to_owned()),
+        );
+
+        assert_eq!(pending.filename(), "Song.m4a");
+
+        pending
+            .apply_preview(video_preview("1.m4a", source))
+            .expect("audio preview");
+
+        assert_eq!(pending.filename(), "Song.m4a");
     }
 
     #[test]

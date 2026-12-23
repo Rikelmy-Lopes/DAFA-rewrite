@@ -47,6 +47,7 @@ pub(super) async fn write_mp4(
             .any(|track| track.track_type == kind)
     };
     if !has_track(hls_transmux::TrackType::Video)
+        && !(plan.audio.is_none() && has_track(hls_transmux::TrackType::Audio))
         || (requires_audio && !has_track(hls_transmux::TrackType::Audio))
     {
         return Err(VideoError::Unsupported);

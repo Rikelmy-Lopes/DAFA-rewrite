@@ -132,19 +132,20 @@ impl DownloadsService {
                 )
                 .await
                 .map_err(video_error)?;
-            let filename = resolve_available_filename(
-                &video_filename(&url),
-                directory,
-                &*self.shared.probe,
-                &occupied,
-            )
-            .map_err(command_error)?;
             let source = source.cloned().unwrap_or(VideoSource {
                 format,
                 resolution: None,
                 origin: None,
                 hls_variant: None,
+                audio_only: false,
             });
+            let filename = resolve_available_filename(
+                &video_filename(&url, source.file_extension()),
+                directory,
+                &*self.shared.probe,
+                &occupied,
+            )
+            .map_err(command_error)?;
             return Ok(DownloadPreview {
                 filename,
                 kind: DownloadPreviewKind::Video { source, options },
@@ -191,9 +192,10 @@ impl DownloadsService {
                 .await?
                 .map_or((None, None), |(source, bytes)| (Some(source), bytes)),
         };
+        let video_extension = video.as_ref().map_or("mp4", VideoSource::file_extension);
         let target = if video.is_some() {
             ResolvedTarget {
-                filename: video_filename(&url),
+                filename: video_filename(&url, video_extension),
                 total_size: None,
                 supports_ranges: false,
             }
@@ -225,7 +227,7 @@ impl DownloadsService {
             .filename
             .as_deref()
             .filter(|_| video.is_some())
-            .map(mp4_filename);
+            .map(|name| with_extension(name, video_extension));
         let filename = match video_name.as_deref().or(command.filename.as_deref()) {
             Some(requested) => {
                 resolve_available_filename(requested, &directory, &*self.shared.probe, &occupied)?
@@ -324,6 +326,7 @@ impl DownloadsService {
                 resolution: option.resolution,
                 origin: None,
                 hls_variant: None,
+                audio_only: false,
             };
             (source, option.estimated_bytes)
         }))
@@ -622,13 +625,16 @@ impl DownloadsService {
     }
 }
 
-fn video_filename(url: &Url) -> String {
-    filename_from_url(url).map_or_else(|| "video.mp4".to_owned(), |name| mp4_filename(&name))
+fn video_filename(url: &Url, extension: &str) -> String {
+    filename_from_url(url).map_or_else(
+        || format!("video.{extension}"),
+        |name| with_extension(&name, extension),
+    )
 }
 
-fn mp4_filename(name: &str) -> String {
+fn with_extension(name: &str, extension: &str) -> String {
     Path::new(name)
-        .with_extension("mp4")
+        .with_extension(extension)
         .to_string_lossy()
         .into_owned()
 }
@@ -725,6 +731,7 @@ mod tests {
             resolution: Some(720),
             origin: None,
             hls_variant: None,
+            audio_only: false,
         });
         video.video_estimated_bytes = Some(720_000);
 
@@ -829,6 +836,7 @@ mod tests {
                         resolution: None,
                         origin: None,
                         hls_variant: None,
+                        audio_only: false,
                     },
                     options: vec![VideoOption {
                         resolution: None,
@@ -838,6 +846,66 @@ mod tests {
                 },
             }
         );
+    }
+
+    #[tokio::test]
+    async fn audio_only_source_preview_uses_the_m4a_extension() {
+        let manifest = b"#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:1\n\
+            #EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1,\npart.m4s\n#EXT-X-ENDLIST\n";
+        let fixture = fixture(MemoryHttp::new(vec![manifest.to_vec()]), 1);
+        let source = VideoSource {
+            format: VideoFormat::Hls,
+            resolution: None,
+            origin: None,
+            hls_variant: None,
+            audio_only: true,
+        };
+
+        let preview = fixture
+            .service
+            .preview_with_source(
+                "https://example.test/song.m3u8",
+                Path::new("chosen"),
+                Some(&source),
+            )
+            .await
+            .expect("audio preview");
+
+        assert_eq!(preview.filename, "song.m4a");
+        assert_eq!(
+            preview.kind,
+            DownloadPreviewKind::Video {
+                source,
+                options: vec![VideoOption {
+                    resolution: None,
+                    estimated_bytes: None,
+                    duration: Some(std::time::Duration::from_secs(1)),
+                }],
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn audio_only_enqueue_uses_the_m4a_extension() {
+        let fixture = fixture(MemoryHttp::new(vec![]), 1);
+        let mut command = enqueue("https://example.test/song.m3u8");
+        command.mode = EnqueueMode::Hold;
+        command.video = Some(VideoSource {
+            format: VideoFormat::Hls,
+            resolution: None,
+            origin: None,
+            hls_variant: None,
+            audio_only: true,
+        });
+        command.filename = Some("song.mp3".to_owned());
+
+        fixture
+            .service
+            .apply(&command)
+            .await
+            .expect("enqueue audio");
+
+        assert_eq!(fixture.service.downloads()[0].filename, "song.m4a");
     }
 
     #[tokio::test]
@@ -865,6 +933,7 @@ mod tests {
                     resolution: None,
                     origin: None,
                     hls_variant: None,
+                    audio_only: false,
                 },
                 options: vec![VideoOption {
                     resolution: None,

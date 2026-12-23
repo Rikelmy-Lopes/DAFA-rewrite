@@ -74,6 +74,21 @@ pub struct VideoSource {
     /// Exact child playlist required when downloading a matched HLS variant with audio.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hls_variant: Option<Url>,
+    /// Whether the selected source contains only an audio track.
+    #[serde(default)]
+    pub audio_only: bool,
+}
+
+impl VideoSource {
+    /// Returns the extension matching the output container's content.
+    #[must_use]
+    pub const fn file_extension(&self) -> &'static str {
+        if self.audio_only {
+            "m4a"
+        } else {
+            "mp4"
+        }
+    }
 }
 
 /// A selectable video variant and its manifest-derived size estimate.

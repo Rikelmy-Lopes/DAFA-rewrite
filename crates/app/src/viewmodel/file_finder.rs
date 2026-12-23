@@ -238,12 +238,11 @@ impl ViewModel {
                 ManifestKind::Hls => VideoFormat::Hls,
                 ManifestKind::Dash => VideoFormat::Dash,
             };
-            Some(VideoSource {
+            Some(found_video_source(
                 format,
-                resolution: None,
-                origin: results.manifest_origin(&url).cloned(),
-                hls_variant: None,
-            })
+                results.manifest_origin(&url).cloned(),
+                self.hls_role(&url),
+            ))
         });
         self.close_file_finder();
         self.push_pending_with_title(url, source, self.browser.current_title.clone());
@@ -257,5 +256,38 @@ impl ViewModel {
     /// Clears results when the native browser is removed.
     pub(crate) fn reset_file_finder(&mut self) {
         self.browser.finder.reset();
+    }
+}
+
+fn found_video_source(
+    format: VideoFormat,
+    origin: Option<HttpOrigin>,
+    role: HlsRole<'_>,
+) -> VideoSource {
+    VideoSource {
+        format,
+        resolution: None,
+        origin,
+        hls_variant: None,
+        audio_only: matches!(role, HlsRole::Audio),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_rendition_results_are_marked_audio_only() {
+        let source = found_video_source(VideoFormat::Hls, None, HlsRole::Audio);
+
+        assert!(source.audio_only);
+    }
+
+    #[test]
+    fn video_results_are_not_marked_audio_only() {
+        let source = found_video_source(VideoFormat::Hls, None, HlsRole::Media(None));
+
+        assert!(!source.audio_only);
     }
 }

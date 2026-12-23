@@ -327,6 +327,7 @@ mod tests {
             resolution: Some(720),
             origin: crate::ports::net::HttpOrigin::parse("https://player.example"),
             hls_variant: Some(url::Url::parse("https://cdn.example/video.m3u8").unwrap()),
+            audio_only: true,
         };
         item.video = Some(source.clone());
         queue.add(item);
@@ -344,6 +345,7 @@ mod tests {
 
         assert_eq!(source.origin, None);
         assert_eq!(source.hls_variant, None);
+        assert!(!source.audio_only);
     }
 
     #[test]

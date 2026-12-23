@@ -642,6 +642,7 @@ mod tests {
                 resolution: None,
                 origin: Some(origin),
                 hls_variant: None,
+                audio_only: false,
             },
             output: root.join("video.mp4.part"),
             parallelism: 1,
@@ -660,6 +661,18 @@ mod tests {
             .unwrap();
 
         assert_eq!(&fs::read(path).await.unwrap()[4..8], b"ftyp");
+    }
+
+    #[tokio::test]
+    async fn audio_only_playlist_is_remuxed_to_mp4() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = transfer_ts(directory.path(), "https://example.test/audio.m3u8", false)
+            .await
+            .unwrap();
+
+        let mp4 = fs::read(path).await.unwrap();
+        assert!(mp4.windows(4).any(|box_type| box_type == b"mp4a"));
+        assert!(!mp4.windows(4).any(|box_type| box_type == b"avc1"));
     }
 
     #[tokio::test]
@@ -685,6 +698,7 @@ mod tests {
                 resolution: resolutions.last().copied(),
                 origin: None,
                 hls_variant: Some(variant),
+                audio_only: false,
             },
             output: directory.path().join("paired.mp4.part"),
             parallelism: 2,
@@ -719,6 +733,7 @@ mod tests {
                 resolution: Some(360),
                 origin: None,
                 hls_variant: Some(variant),
+                audio_only: false,
             },
             output: directory.path().join("video.mp4.part"),
             parallelism: 2,
@@ -830,6 +845,7 @@ mod tests {
                 resolution: Some(720),
                 origin: Some(origin),
                 hls_variant: None,
+                audio_only: false,
             },
             output: directory.path().join("video.mp4.part"),
             parallelism: 1,
