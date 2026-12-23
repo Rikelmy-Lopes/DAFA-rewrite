@@ -36,6 +36,9 @@ const DEFAULT_URL: &str = "https://www.google.com";
 /// Advances the GTK event loop that WebKitGTK requires alongside winit.
 #[cfg(target_os = "linux")]
 pub fn pump_events() {
+    if !gtk::is_initialized_main_thread() {
+        return;
+    }
     while gtk::events_pending() {
         gtk::main_iteration_do(false);
     }
