@@ -40,13 +40,28 @@ pub async fn resolve_target(
     probe: &dyn FileProbe,
     occupied: &HashSet<PathBuf>,
 ) -> Result<ResolvedTarget, DownloadError> {
-    let head = http.head(url).await.map_err(|error| {
-        DownloadError::Transfer(format!(
-            "HEAD {}: {}",
-            redact_url(url),
-            format_error_chain(&error)
-        ))
-    })?;
+    resolve_target_with_metadata(http, url, directory, probe, occupied, None).await
+}
+
+/// Resolves a target using existing metadata when available.
+pub(crate) async fn resolve_target_with_metadata(
+    http: &dyn HttpPort,
+    url: &Url,
+    directory: &Path,
+    probe: &dyn FileProbe,
+    occupied: &HashSet<PathBuf>,
+    head: Option<HeadResponse>,
+) -> Result<ResolvedTarget, DownloadError> {
+    let head = match head {
+        Some(head) => head,
+        None => http.head(url).await.map_err(|error| {
+            DownloadError::Transfer(format!(
+                "HEAD {}: {}",
+                redact_url(url),
+                format_error_chain(&error)
+            ))
+        })?,
+    };
     let filename = resolve_name(&base_filename(&head, url), directory, probe, occupied)?;
     Ok(ResolvedTarget {
         filename,

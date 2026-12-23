@@ -264,6 +264,7 @@ pub(super) struct MemoryHttp {
     pub(super) interrupt: AtomicUsize,
     pub(super) rate_limit_once: AtomicBool,
     pub(super) requests: Mutex<Vec<Option<ByteRange>>>,
+    pub(super) head_requests: AtomicUsize,
     pub(super) signal: Option<mpsc::UnboundedSender<()>>,
     pub(super) gate: Option<Arc<Semaphore>>,
     pub(super) blocked_heads: HashSet<String>,
@@ -286,6 +287,7 @@ impl MemoryHttp {
             interrupt: AtomicUsize::new(0),
             rate_limit_once: AtomicBool::new(false),
             requests: Mutex::new(Vec::new()),
+            head_requests: AtomicUsize::new(0),
             signal: None,
             gate: None,
             blocked_heads: HashSet::new(),
@@ -333,6 +335,7 @@ impl MemoryHttp {
 
 impl HttpPort for MemoryHttp {
     fn head(&self, url: &Url) -> HttpFuture<'_, Result<HeadResponse, HttpError>> {
+        self.head_requests.fetch_add(1, Ordering::Relaxed);
         let response = HeadResponse {
             total_size: self.total,
             content_type: self.content_type.clone(),

@@ -14,7 +14,7 @@ use crate::features::downloads::events::{
     DownloadCancelled, DownloadPaused, DownloadQueued, DownloadRemoved, DownloadResumed,
 };
 use crate::features::downloads::filename_resolver::{
-    resolve_available_filename, resolve_target, ResolvedTarget,
+    resolve_available_filename, resolve_target_with_metadata, ResolvedTarget,
 };
 use crate::features::downloads::model::download::Download;
 use crate::features::downloads::model::filename::filename_from_url;
@@ -26,7 +26,7 @@ use crate::features::downloads::url::parse_source;
 use crate::features::video_downloads::{HlsPlaylist, VideoError, VideoFormat, VideoSource};
 use crate::ids::DownloadId;
 use crate::logging::{format_error_chain, redact_url};
-use crate::ports::net::HttpOrigin;
+use crate::ports::net::{HeadResponse, HttpOrigin};
 use url::Url;
 
 /// File cleanup selected for one removal.
@@ -103,23 +103,9 @@ impl DownloadsService {
     ) -> Result<DownloadPreview, CommandError> {
         let url = parse_source(url)?;
         let occupied = self.occupied_paths().map_err(command_error)?;
-        let format = match source
-            .map(|source| source.format)
-            .or_else(|| VideoFormat::from_url(&url))
-        {
-            Some(format) => Some(format),
-            None => {
-                let head = self.shared.http.head(&url).await.map_err(|error| {
-                    CommandError::rejected(
-                        "errors.download.transfer",
-                        format!("HEAD {}: {}", redact_url(&url), format_error_chain(&error)),
-                    )
-                })?;
-                head.content_type
-                    .as_deref()
-                    .and_then(VideoFormat::from_content_type)
-            }
-        };
+        let (format, head) = self
+            .classify_source(&url, source.map(|source| source.format))
+            .await?;
         if let Some(format) = format {
             let options = self
                 .shared
@@ -151,12 +137,13 @@ impl DownloadsService {
                 kind: DownloadPreviewKind::Video { source, options },
             });
         }
-        let target = resolve_target(
+        let target = resolve_target_with_metadata(
             self.shared.http.as_ref(),
             &url,
             directory,
             self.shared.probe.as_ref(),
             &occupied,
+            head,
         )
         .await
         .map_err(|error| {
@@ -185,12 +172,16 @@ impl DownloadsService {
         let occupied = self.occupied_paths().map_err(command_error)?;
         // The HEAD runs outside the gate so one unresponsive server cannot stall
         // every later enqueue. The gate is taken only for the queue mutation.
-        let (video, estimated_bytes) = match &command.video {
-            Some(source) => (Some(source.clone()), command.video_estimated_bytes),
-            None => self
-                .discover_video(&url)
+        let (format, head) = self
+            .classify_source(&url, command.video.as_ref().map(|source| source.format))
+            .await?;
+        let (video, estimated_bytes) = match (&command.video, format) {
+            (Some(source), _) => (Some(source.clone()), command.video_estimated_bytes),
+            (None, Some(format)) => self
+                .discover_video(&url, format)
                 .await?
                 .map_or((None, None), |(source, bytes)| (Some(source), bytes)),
+            (None, None) => (None, None),
         };
         let video_extension = video.as_ref().map_or("mp4", VideoSource::file_extension);
         let target = if video.is_some() {
@@ -200,12 +191,13 @@ impl DownloadsService {
                 supports_ranges: false,
             }
         } else {
-            resolve_target(
+            resolve_target_with_metadata(
                 self.shared.http.as_ref(),
                 &url,
                 &directory,
                 self.shared.probe.as_ref(),
                 &occupied,
+                head,
             )
             .await
             .map_err(|error| {
@@ -291,29 +283,32 @@ impl DownloadsService {
         Ok(())
     }
 
+    async fn classify_source(
+        &self,
+        url: &Url,
+        format: Option<VideoFormat>,
+    ) -> Result<(Option<VideoFormat>, Option<HeadResponse>), CommandError> {
+        if let Some(format) = format.or_else(|| VideoFormat::from_url(url)) {
+            return Ok((Some(format), None));
+        }
+        let head = self.shared.http.head(url).await.map_err(|error| {
+            CommandError::rejected(
+                "errors.download.transfer",
+                format!("HEAD {}: {}", redact_url(url), format_error_chain(&error)),
+            )
+        })?;
+        let format = head
+            .content_type
+            .as_deref()
+            .and_then(VideoFormat::from_content_type);
+        Ok((format, Some(head)))
+    }
+
     async fn discover_video(
         &self,
         url: &Url,
+        format: VideoFormat,
     ) -> Result<Option<(VideoSource, Option<u64>)>, CommandError> {
-        let format = match VideoFormat::from_url(url) {
-            Some(format) => format,
-            None => {
-                let head = self.shared.http.head(url).await.map_err(|error| {
-                    CommandError::rejected(
-                        "errors.download.transfer",
-                        format!("HEAD {}: {}", redact_url(url), format_error_chain(&error)),
-                    )
-                })?;
-                let Some(format) = head
-                    .content_type
-                    .as_deref()
-                    .and_then(VideoFormat::from_content_type)
-                else {
-                    return Ok(None);
-                };
-                format
-            }
-        };
         let options = self
             .shared
             .video
@@ -812,6 +807,23 @@ mod tests {
             }
         );
         assert!(fixture.service.downloads().is_empty());
+    }
+
+    #[tokio::test]
+    async fn preview_and_enqueue_each_send_one_head_for_a_direct_file() {
+        let fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 1);
+        let url = "https://example.test/file.bin";
+        fixture
+            .service
+            .preview(url, Path::new("chosen"))
+            .await
+            .expect("preview");
+        assert_eq!(fixture.http.head_requests.load(Ordering::Relaxed), 1);
+
+        let mut command = enqueue(url);
+        command.mode = EnqueueMode::Hold;
+        fixture.service.apply(&command).await.expect("enqueue");
+        assert_eq!(fixture.http.head_requests.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test]
