@@ -1,5 +1,7 @@
 //! Plans on-demand HLS playlists.
 
+use std::time::Duration;
+
 use hls_transmux::playlist::{EncryptionMethod, InputId, PlaylistContext};
 use hls_transmux::{parse_playlist_snapshot, SourceLocation, TextResource};
 use m3u8_rs::{AlternativeMedia, AlternativeMediaType, MediaPlaylist, Playlist, VariantStream};
@@ -26,7 +28,10 @@ pub(super) async fn plans(
                 return Err(VideoError::ResolutionUnavailable);
             }
             let video = track(&base, playlist, &body)?;
-            let estimated_bytes = direct_estimate(&video, &body);
+            let mut estimated_bytes = direct_estimate(&video, &body);
+            if estimated_bytes.is_none() && selection.is_none() {
+                estimated_bytes = sampled_estimate(manifests, &video).await;
+            }
             let duration = video_duration(track_duration(&video));
             let selected = selection.map(|_| Plan {
                 resolution: None,
@@ -198,6 +203,38 @@ fn direct_estimate(video: &Track, body: &[u8]) -> Option<u64> {
         .try_fold(0_u64, |total, (segment, rate)| {
             total.checked_add(estimated_bytes(rate, segment.duration)?)
         })
+}
+
+async fn sampled_estimate(manifests: &Manifests<'_>, track: &Track) -> Option<u64> {
+    // One middle segment keeps preview work bounded and avoids a short trailing segment.
+    let segment = track
+        .segments
+        .get(track.segments.len().saturating_sub(1) / 2)?;
+    let bytes = match segment.resource.range {
+        Some(range) => range.len(),
+        None => {
+            let range = ByteRange::new(0, 1);
+            let request =
+                manifests
+                    .http
+                    .get_resource(&segment.resource.url, Some(range), manifests.origin);
+            let resource = tokio::time::timeout(Duration::from_secs(2), request)
+                .await
+                .ok()?
+                .ok()?;
+            let total = resource.response.total_size?;
+            match resource.response.status {
+                200 => total,
+                // A length of one may be the partial response's Content-Length.
+                206 if resource.range == Some(range) && total > range.len() => total,
+                _ => return None,
+            }
+        }
+    };
+    estimated_bytes(
+        bytes.checked_mul(8)?,
+        track_duration(track) / segment.duration,
+    )
 }
 
 fn media_bitrates(body: &[u8]) -> Option<Vec<u64>> {

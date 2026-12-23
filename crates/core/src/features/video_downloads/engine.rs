@@ -149,7 +149,7 @@ impl VideoEngine {
             .collect())
     }
 
-    /// Returns choices sorted by height with estimates from manifest metadata.
+    /// Returns choices sorted by height with size estimates when available.
     ///
     /// # Errors
     ///
@@ -545,6 +545,7 @@ mod tests {
                     ),
                     "/keyed-master-with-audio" => (200, None, KEYED_MASTER_WITH_AUDIO.as_bytes()),
                     "/audio.m3u8" => (200, None, AUDIO_TS.as_bytes()),
+                    "/audio.ts" if range == Some(ByteRange::new(0, 1)) => (206, range, b"x"),
                     "/audio.ts" => (200, None, include_bytes!("fixtures/audio.ts")),
                     "/denied" => {
                         final_url.set_path("/redirected/master.m3u8");
@@ -590,7 +591,11 @@ mod tests {
                 };
                 let response = HttpResponse {
                     status,
-                    total_size: Some(body.len() as u64),
+                    total_size: Some(if url.path() == "/audio.ts" && status == 206 {
+                        12_000
+                    } else {
+                        body.len() as u64
+                    }),
                     body: Box::new(Body(Some(Bytes::from_static(body)))),
                 };
                 Ok(HttpResource {
@@ -882,6 +887,28 @@ mod tests {
             .unwrap();
 
         assert_eq!(offered, [360, 720]);
+    }
+
+    #[tokio::test]
+    async fn preview_estimates_audio_without_playlist_bitrate() {
+        let directory = tempfile::tempdir().unwrap();
+        let origin = HttpOrigin::parse("https://example.test").unwrap();
+        let engine = VideoEngine::new(
+            Arc::new(MediaServer {
+                required_origin: Some(origin.clone()),
+                ..MediaServer::default()
+            }),
+            Arc::new(Meter::default()),
+            directory.path().to_path_buf(),
+        );
+        let url = Url::parse("https://example.test/audio.m3u8").unwrap();
+
+        let options = engine
+            .options(&url, VideoFormat::Hls, Some(&origin), None)
+            .await
+            .unwrap();
+
+        assert_eq!(options[0].estimated_bytes, Some(12_000));
     }
 
     #[tokio::test]
