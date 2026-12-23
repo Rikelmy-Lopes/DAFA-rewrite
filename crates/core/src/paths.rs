@@ -204,36 +204,41 @@ mod tests {
         }
     }
 
+    fn windows_path(base: &str, parts: &[&str]) -> PathBuf {
+        parts
+            .iter()
+            .fold(PathBuf::from(base), |path, part| path.join(part))
+    }
+
     #[test]
     fn windows_paths_resolve_under_local_app_data() {
         let paths = AppPaths::from_environment(&windows_environment())
             .expect("windows environment resolves");
+        let app_data = r"C:\Users\test\AppData\Local";
+        let home = r"C:\Users\test";
 
         assert_eq!(
             paths.config_file(),
-            PathBuf::from(r"C:\Users\test\AppData\Local\DAFA\config.json")
+            windows_path(app_data, &["DAFA", "config.json"])
         );
-        assert_eq!(
-            paths.logs_dir(),
-            PathBuf::from(r"C:\Users\test\AppData\Local\DAFA\logs")
-        );
+        assert_eq!(paths.logs_dir(), windows_path(app_data, &["DAFA", "logs"]));
         assert_eq!(
             paths.download_state_file(),
-            PathBuf::from(r"C:\Users\test\AppData\Local\DAFA\downloads.json")
+            windows_path(app_data, &["DAFA", "downloads.json"])
         );
         assert_eq!(
             paths.segments_dir(),
-            PathBuf::from(r"C:\Users\test\AppData\Local\DAFA\segments")
+            windows_path(app_data, &["DAFA", "segments"])
         );
         assert_eq!(
             paths.history_file(),
-            PathBuf::from(r"C:\Users\test\AppData\Local\DAFA\history.json")
+            windows_path(app_data, &["DAFA", "history.json"])
         );
         assert_eq!(
             paths.webview_data_dir(),
-            PathBuf::from(r"C:\Users\test\AppData\Local\DAFA\webview")
+            windows_path(app_data, &["DAFA", "webview"])
         );
-        assert_eq!(paths.downloads_dir(), Path::new(r"C:\Users\test\Downloads"));
+        assert_eq!(paths.downloads_dir(), windows_path(home, &["Downloads"]));
     }
 
     #[test]
