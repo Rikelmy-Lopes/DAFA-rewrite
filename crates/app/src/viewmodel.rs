@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use dafa_core::dispatch::{Command, CommandError, CommandId, Dispatcher, EventSubscription};
 use dafa_core::features::browser::history::{BrowserHistory, HistoryEntry};
+use dafa_core::features::downloads::actions::DownloadAction;
 use dafa_core::features::downloads::commands::{
     CancelDownload, EnqueueDownload, EnqueueMode, PauseDownload, RemoveDownloads, RemoveFiles,
     ResumeDownload, RetryDownload,
@@ -156,53 +157,31 @@ pub enum BrowserMessage {
     DownloadRequested(String),
 }
 
-/// One action available on a download row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DownloadAction {
-    /// Pause a queued or running download.
-    Pause(DownloadId),
-    /// Resume a paused download.
-    Resume(DownloadId),
-    /// Retry a failed download.
-    Retry(DownloadId),
-    /// Cancel a download and keep its partial data.
-    Cancel(DownloadId),
-    /// Remove a download and delete its data.
-    Remove(DownloadId),
-    /// Remove a download and delete its destination file.
-    DeleteFiles(DownloadId),
-    /// Open the completed file.
-    OpenFile(DownloadId),
-    /// Reveal the completed file in the file manager.
-    OpenFolder(DownloadId),
-}
-
-impl DownloadAction {
-    /// Returns the catalog keys when the action is destructive.
-    #[must_use]
-    pub fn confirmation(self) -> Option<(&'static str, &'static str, &'static str)> {
-        match self {
-            Self::Cancel(_) => Some((
-                "downloads.cancel_confirm.title",
-                "downloads.cancel_confirm.body",
-                "downloads.cancel_confirm.confirm",
-            )),
-            Self::Remove(_) => Some((
-                "downloads.remove_confirm.title",
-                "downloads.remove_confirm.body",
-                "downloads.remove_confirm.confirm",
-            )),
-            Self::DeleteFiles(_) => Some((
-                "downloads.delete_confirm.title",
-                "downloads.delete_confirm.single_body",
-                "downloads.delete_confirm.delete",
-            )),
-            Self::Pause(_)
-            | Self::Resume(_)
-            | Self::Retry(_)
-            | Self::OpenFile(_)
-            | Self::OpenFolder(_) => None,
-        }
+/// Returns the catalog keys when the action is destructive.
+pub fn action_confirmation(
+    action: DownloadAction,
+) -> Option<(&'static str, &'static str, &'static str)> {
+    match action {
+        DownloadAction::Cancel(_) => Some((
+            "downloads.cancel_confirm.title",
+            "downloads.cancel_confirm.body",
+            "downloads.cancel_confirm.confirm",
+        )),
+        DownloadAction::Remove(_) => Some((
+            "downloads.remove_confirm.title",
+            "downloads.remove_confirm.body",
+            "downloads.remove_confirm.confirm",
+        )),
+        DownloadAction::DeleteFiles(_) => Some((
+            "downloads.delete_confirm.title",
+            "downloads.delete_confirm.single_body",
+            "downloads.delete_confirm.delete",
+        )),
+        DownloadAction::Pause(_)
+        | DownloadAction::Resume(_)
+        | DownloadAction::Retry(_)
+        | DownloadAction::OpenFile(_)
+        | DownloadAction::OpenFolder(_) => None,
     }
 }
 
@@ -807,9 +786,9 @@ mod tests {
     fn destructive_actions_require_confirmation() {
         let id = DownloadId::from_uuid(uuid::Uuid::from_u128(4));
 
-        assert!(DownloadAction::Cancel(id).confirmation().is_some());
-        assert!(DownloadAction::Remove(id).confirmation().is_some());
-        assert!(DownloadAction::Pause(id).confirmation().is_none());
+        assert!(action_confirmation(DownloadAction::Cancel(id)).is_some());
+        assert!(action_confirmation(DownloadAction::Remove(id)).is_some());
+        assert!(action_confirmation(DownloadAction::Pause(id)).is_none());
     }
 
     #[test]

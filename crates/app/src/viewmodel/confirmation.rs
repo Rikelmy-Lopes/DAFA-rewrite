@@ -1,6 +1,6 @@
 //! Presentation state for a destructive action confirmation.
 
-use super::{DownloadAction, ViewModel};
+use super::{action_confirmation, DownloadAction, ViewModel};
 use eframe::egui;
 
 #[derive(Default)]
@@ -44,7 +44,7 @@ impl ViewModel {
     /// Runs an action, asking first when it is destructive.
     pub fn request_action(&mut self, action: DownloadAction) {
         match action {
-            _ if action.confirmation().is_some() => {
+            _ if action_confirmation(action).is_some() => {
                 self.downloads.confirmation.action = Some(action);
             }
             _ => self.perform_action(action),

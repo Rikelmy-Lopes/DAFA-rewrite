@@ -3,6 +3,7 @@
 //! The feature exposes commands, queries, events and a constructor that takes
 //! its ports. The composition root wires concrete adapters.
 
+pub mod actions;
 pub mod bandwidth;
 pub mod commands;
 pub mod error;

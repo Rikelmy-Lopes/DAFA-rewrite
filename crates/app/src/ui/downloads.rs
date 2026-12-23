@@ -1,9 +1,9 @@
 //! Downloads screen: queue rows, progress and lifecycle actions.
 
+use dafa_core::features::downloads::actions::{download_row_actions, DownloadAction};
 use dafa_core::features::downloads::commands::RemoveFiles;
 use dafa_core::features::downloads::model::state::DownloadState;
 use dafa_core::features::downloads::service::DownloadView;
-use dafa_core::ids::DownloadId;
 use eframe::egui::{self, Id, RichText};
 
 use crate::format::{
@@ -11,7 +11,7 @@ use crate::format::{
 };
 use crate::theme::{Columns, Theme};
 use crate::ui::common::{icon_button, icon_button_size, primary_button, state_color, RowIcon};
-use crate::viewmodel::{DownloadAction, ViewModel};
+use crate::viewmodel::{action_confirmation, ViewModel};
 
 /// Renders the download queue.
 pub fn show(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) {
@@ -175,10 +175,16 @@ fn show_row_columns(
         column(ui, name_width, |ui| {
             ui.add(egui::Label::new(RichText::new(&download.filename).strong()).truncate());
         });
-        if let Some((icon, key, action, enabled)) = toggle_action(download.state, id) {
-            let response = icon_button(ui, icon, &view_model.translate(key), theme, enabled);
+        if let Some(item) = download_row_actions(download.state, id).toggle {
+            let icon = if matches!(item.action, DownloadAction::Pause(_)) {
+                RowIcon::Pause
+            } else {
+                RowIcon::Play
+            };
+            let text = view_model.translate(action_label(item.action, download.state));
+            let response = icon_button(ui, icon, &text, theme, item.enabled);
             if response.clicked() {
-                view_model.request_action(action);
+                view_model.request_action(item.action);
             }
         }
         let mut selected = view_model.is_selected(id);
@@ -191,43 +197,17 @@ fn show_row_columns(
     });
 }
 
-fn toggle_action(
-    state: DownloadState,
-    id: DownloadId,
-) -> Option<(RowIcon, &'static str, DownloadAction, bool)> {
-    match state {
-        DownloadState::Added => Some((
-            RowIcon::Play,
-            "downloads.menu.start",
-            DownloadAction::Resume(id),
-            true,
-        )),
-        DownloadState::Cancelled => None,
-        DownloadState::Queued | DownloadState::Running => Some((
-            RowIcon::Pause,
-            "downloads.menu.pause",
-            DownloadAction::Pause(id),
-            true,
-        )),
-        DownloadState::Pausing => Some((
-            RowIcon::Pause,
-            "downloads.menu.pause",
-            DownloadAction::Pause(id),
-            false,
-        )),
-        DownloadState::Paused => Some((
-            RowIcon::Play,
-            "downloads.menu.resume",
-            DownloadAction::Resume(id),
-            true,
-        )),
-        DownloadState::Failed => Some((
-            RowIcon::Play,
-            "downloads.menu.retry",
-            DownloadAction::Retry(id),
-            true,
-        )),
-        DownloadState::Completed => None,
+fn action_label(action: DownloadAction, state: DownloadState) -> &'static str {
+    match action {
+        DownloadAction::Pause(_) => "downloads.menu.pause",
+        DownloadAction::Resume(_) if state == DownloadState::Added => "downloads.menu.start",
+        DownloadAction::Resume(_) => "downloads.menu.resume",
+        DownloadAction::Retry(_) => "downloads.menu.retry",
+        DownloadAction::OpenFile(_) => "downloads.menu.open",
+        DownloadAction::OpenFolder(_) => "downloads.menu.reveal",
+        DownloadAction::Cancel(_) => "downloads.menu.cancel",
+        DownloadAction::Remove(_) => "downloads.delete_confirm.remove",
+        DownloadAction::DeleteFiles(_) => "downloads.delete_confirm.delete",
     }
 }
 
@@ -240,22 +220,11 @@ fn show_menu_popup(
     row_rect: egui::Rect,
 ) {
     let id = download.id;
-    let items = [
-        ("downloads.menu.open", DownloadAction::OpenFile(id)),
-        ("downloads.menu.reveal", DownloadAction::OpenFolder(id)),
-        ("downloads.menu.cancel", DownloadAction::Cancel(id)),
-        (
-            "downloads.delete_confirm.remove",
-            DownloadAction::Remove(id),
-        ),
-        (
-            "downloads.delete_confirm.delete",
-            DownloadAction::DeleteFiles(id),
-        ),
-    ];
+    let items = download_row_actions(download.state, id).menu;
     let bounds = ctx.content_rect();
     let width = 190.0;
-    let height = 5.0 * (theme.spacing.lg + theme.spacing.sm) + theme.spacing.md * 2.0;
+    let height =
+        items.len() as f32 * (theme.spacing.lg + theme.spacing.sm) + theme.spacing.md * 2.0;
     let pointer = ctx
         .data(|data| data.get_temp::<Option<egui::Pos2>>(Id::unique("download_menu_position")))
         .flatten()
@@ -272,25 +241,10 @@ fn show_menu_popup(
         .show(ctx, |ui| {
             frame.show(ui, |ui| {
                 ui.set_min_width(width - theme.spacing.md * 2.0);
-                for (key, action) in items {
-                    let enabled = download.state != DownloadState::Pausing
-                        || !matches!(
-                            action,
-                            DownloadAction::Cancel(_)
-                                | DownloadAction::Remove(_)
-                                | DownloadAction::DeleteFiles(_)
-                        );
-                    let enabled = enabled
-                        && (download.state != DownloadState::Completed
-                            || !matches!(action, DownloadAction::Cancel(_)))
-                        && (download.state != DownloadState::Cancelled
-                            || !matches!(action, DownloadAction::Cancel(_)))
-                        && (download.state == DownloadState::Completed
-                            || !matches!(
-                                action,
-                                DownloadAction::OpenFile(_) | DownloadAction::OpenFolder(_)
-                            ));
-                    let text = view_model.translate(key);
+                for item in items {
+                    let action = item.action;
+                    let enabled = item.enabled;
+                    let text = view_model.translate(action_label(action, download.state));
                     let response = ui.add_enabled(
                         enabled,
                         egui::Label::new(text).sense(egui::Sense::click()).extend(),
@@ -306,7 +260,7 @@ fn show_menu_popup(
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
                     if response.clicked() {
-                        if action.confirmation().is_some() {
+                        if action_confirmation(action).is_some() {
                             view_model.set_confirmation_anchor(ui.min_rect().left_top());
                         }
                         view_model.request_action(action);
@@ -333,114 +287,6 @@ fn menu_position(pointer: egui::Pos2, bounds: egui::Rect, size: egui::Vec2) -> e
             .y
             .clamp(bounds.top(), (bounds.bottom() - size.y).max(bounds.top())),
     )
-}
-
-/// Legacy lifecycle actions retained for headless state checks.
-#[cfg(test)]
-fn menu_items(
-    state: DownloadState,
-    id: DownloadId,
-) -> Vec<(RowIcon, &'static str, DownloadAction, bool)> {
-    let cancel = |enabled| {
-        (
-            RowIcon::Cancel,
-            "downloads.menu.cancel",
-            DownloadAction::Cancel(id),
-            enabled,
-        )
-    };
-    let remove = |enabled| {
-        (
-            RowIcon::Remove,
-            "downloads.menu.remove",
-            DownloadAction::Remove(id),
-            enabled,
-        )
-    };
-    match state {
-        DownloadState::Added => vec![
-            (
-                RowIcon::Play,
-                "downloads.menu.start",
-                DownloadAction::Resume(id),
-                true,
-            ),
-            cancel(true),
-            remove(true),
-        ],
-        DownloadState::Queued => vec![
-            (
-                RowIcon::Pause,
-                "downloads.menu.pause_queue",
-                DownloadAction::Pause(id),
-                true,
-            ),
-            cancel(true),
-            remove(true),
-        ],
-        DownloadState::Running => vec![
-            (
-                RowIcon::Pause,
-                "downloads.menu.pause",
-                DownloadAction::Pause(id),
-                true,
-            ),
-            cancel(true),
-            remove(true),
-        ],
-        DownloadState::Pausing => vec![
-            (
-                RowIcon::Pause,
-                "downloads.menu.pause",
-                DownloadAction::Pause(id),
-                false,
-            ),
-            (
-                RowIcon::Play,
-                "downloads.menu.resume",
-                DownloadAction::Resume(id),
-                false,
-            ),
-            cancel(false),
-            remove(false),
-        ],
-        DownloadState::Paused => vec![
-            (
-                RowIcon::Play,
-                "downloads.menu.resume",
-                DownloadAction::Resume(id),
-                true,
-            ),
-            cancel(true),
-            remove(true),
-        ],
-        DownloadState::Failed => vec![
-            (
-                RowIcon::Play,
-                "downloads.menu.retry",
-                DownloadAction::Retry(id),
-                true,
-            ),
-            cancel(true),
-            remove(true),
-        ],
-        DownloadState::Cancelled => vec![remove(true)],
-        DownloadState::Completed => vec![
-            (
-                RowIcon::Play,
-                "downloads.menu.open",
-                DownloadAction::OpenFile(id),
-                true,
-            ),
-            (
-                RowIcon::Pause,
-                "downloads.menu.reveal",
-                DownloadAction::OpenFolder(id),
-                true,
-            ),
-            remove(true),
-        ],
-    }
 }
 
 /// Clamps the proportional file-name column between the theme bounds.
@@ -556,7 +402,7 @@ fn show_confirmation(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Them
     let Some(action) = view_model.confirmation() else {
         return;
     };
-    let Some((title_key, body_key, confirm_key)) = action.confirmation() else {
+    let Some((title_key, body_key, confirm_key)) = action_confirmation(action) else {
         return;
     };
     let title = view_model.translate(title_key);
@@ -696,86 +542,6 @@ mod tests {
 
         assert_eq!(name_width(0.0, &columns), columns.name_min);
         assert_eq!(name_width(10_000.0, &columns), columns.name_max);
-    }
-
-    #[test]
-    fn added_row_offers_start_not_pause() {
-        let id = DownloadId::from_uuid(uuid::Uuid::from_u128(4));
-        let items = menu_items(DownloadState::Added, id);
-
-        assert!(items.iter().any(
-            |(_, _, action, _)| matches!(action, DownloadAction::Resume(resume) if *resume == id)
-        ));
-        assert!(!items
-            .iter()
-            .any(|(_, _, action, _)| matches!(action, DownloadAction::Pause(_))));
-    }
-
-    #[test]
-    fn queued_row_can_be_paused() {
-        let id = DownloadId::from_uuid(uuid::Uuid::from_u128(1));
-        let items = menu_items(DownloadState::Queued, id);
-
-        assert!(items.iter().any(
-            |(_, _, action, _)| matches!(action, DownloadAction::Pause(pause) if *pause == id)
-        ));
-    }
-
-    #[test]
-    fn pausing_row_disables_actions() {
-        let id = DownloadId::from_uuid(uuid::Uuid::from_u128(5));
-        let items = menu_items(DownloadState::Pausing, id);
-
-        assert!(items.iter().all(|(_, _, _, enabled)| !*enabled));
-        for expected in [
-            DownloadAction::Pause(id),
-            DownloadAction::Resume(id),
-            DownloadAction::Cancel(id),
-            DownloadAction::Remove(id),
-        ] {
-            assert!(items.iter().any(|(_, _, action, _)| *action == expected));
-        }
-    }
-
-    #[test]
-    fn failed_row_offers_retry() {
-        let id = DownloadId::from_uuid(uuid::Uuid::from_u128(2));
-        let items = menu_items(DownloadState::Failed, id);
-
-        assert!(items.iter().any(
-            |(_, _, action, _)| matches!(action, DownloadAction::Retry(retry) if *retry == id)
-        ));
-    }
-
-    #[test]
-    fn completed_row_offers_open() {
-        let id = DownloadId::from_uuid(uuid::Uuid::from_u128(3));
-        let items = menu_items(DownloadState::Completed, id);
-
-        assert!(items.iter().any(
-            |(_, _, action, _)| matches!(action, DownloadAction::OpenFile(open) if *open == id)
-        ));
-    }
-
-    #[test]
-    fn row_toggle_matches_transfer_state() {
-        let id = DownloadId::from_uuid(uuid::Uuid::from_u128(6));
-        assert_eq!(
-            toggle_action(DownloadState::Running, id).map(|item| item.2),
-            Some(DownloadAction::Pause(id))
-        );
-        assert_eq!(
-            toggle_action(DownloadState::Paused, id).map(|item| item.2),
-            Some(DownloadAction::Resume(id))
-        );
-        assert_eq!(
-            toggle_action(DownloadState::Failed, id).map(|item| item.2),
-            Some(DownloadAction::Retry(id))
-        );
-        assert_eq!(
-            toggle_action(DownloadState::Added, id).map(|item| item.2),
-            Some(DownloadAction::Resume(id))
-        );
     }
 
     #[test]
