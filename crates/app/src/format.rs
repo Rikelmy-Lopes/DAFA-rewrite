@@ -112,7 +112,10 @@ pub fn video_progress_label(
     }
     let completed = completed_parts.min(total_parts);
     let percent = u64::from(completed).saturating_mul(100) / u64::from(total_parts);
-    format!("{percent}% \u{00B7} {}", format_size(downloaded))
+    format!(
+        "{percent}% \u{00B7} {completed} / {total_parts} parts \u{00B7} {}",
+        format_size(downloaded)
+    )
 }
 
 /// Formats the progress-bar label with percentage and byte counts.
@@ -230,8 +233,18 @@ mod tests {
         assert_eq!(video_fraction(1, 4), 0.25);
         assert_eq!(video_fraction(5, 4), 1.0);
         assert_eq!(video_fraction(1, 0), 0.0);
-        assert_eq!(video_progress_label(1, 4, 500, "?"), "25% \u{00B7} 500 B");
-        assert_eq!(video_progress_label(5, 4, 500, "?"), "100% \u{00B7} 500 B");
+        assert_eq!(
+            video_progress_label(1, 4, 500, "?"),
+            "25% \u{00B7} 1 / 4 parts \u{00B7} 500 B"
+        );
+        assert_eq!(
+            video_progress_label(5, 4, 500, "?"),
+            "100% \u{00B7} 4 / 4 parts \u{00B7} 500 B"
+        );
+        assert_eq!(
+            video_progress_label(3, 8, 500, "?"),
+            "37% \u{00B7} 3 / 8 parts \u{00B7} 500 B"
+        );
         assert_eq!(video_progress_label(0, 0, 500, "?"), "? \u{00B7} 500 B");
     }
 }
