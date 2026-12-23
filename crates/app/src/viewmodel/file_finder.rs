@@ -234,10 +234,7 @@ impl ViewModel {
     /// Opens the download dialog for the selected URL.
     pub fn download_found_file(&mut self, url: String) {
         let source = self.file_scan_results().and_then(|results| {
-            let format = match results.manifest_kind(&url)? {
-                ManifestKind::Hls => VideoFormat::Hls,
-                ManifestKind::Dash => VideoFormat::Dash,
-            };
+            let format = results.manifest_kind(&url)?;
             Some(found_video_source(
                 format,
                 results.manifest_origin(&url).cloned(),

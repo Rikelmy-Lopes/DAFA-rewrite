@@ -7,46 +7,10 @@ use url::Url;
 use crate::features::downloads::url::is_http_source;
 use crate::ports::net::HttpOrigin;
 
+use super::ManifestKind;
+
 const MAX_MANIFESTS: usize = 64;
 const MAX_URL_BYTES: usize = 4096;
-
-/// Identifies the format of a detected streaming manifest.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ManifestKind {
-    /// HTTP Live Streaming playlist.
-    Hls,
-    /// MPEG-DASH media presentation description.
-    Dash,
-}
-
-impl ManifestKind {
-    pub(super) fn from_url(url: &Url) -> Option<Self> {
-        let (_, extension) = url.path().rsplit_once('.')?;
-        if extension.eq_ignore_ascii_case("m3u8") {
-            return Some(Self::Hls);
-        }
-        if extension.eq_ignore_ascii_case("mpd") {
-            return Some(Self::Dash);
-        }
-        None
-    }
-
-    fn from_content_type(content_type: &str) -> Option<Self> {
-        let media_type = content_type.split(';').next()?.trim();
-        if media_type.eq_ignore_ascii_case("application/dash+xml") {
-            return Some(Self::Dash);
-        }
-        [
-            "application/vnd.apple.mpegurl",
-            "application/x-mpegurl",
-            "audio/mpegurl",
-            "audio/x-mpegurl",
-        ]
-        .iter()
-        .any(|hls| media_type.eq_ignore_ascii_case(hls))
-        .then_some(Self::Hls)
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Manifest {

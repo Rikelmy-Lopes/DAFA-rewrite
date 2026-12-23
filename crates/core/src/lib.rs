@@ -12,6 +12,7 @@ pub mod dispatch;
 pub mod i18n;
 pub mod ids;
 pub mod logging;
+mod manifest_format;
 pub mod paths;
 pub mod ports;
 

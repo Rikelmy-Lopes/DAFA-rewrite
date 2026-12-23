@@ -4,8 +4,9 @@ mod frame_targets;
 mod manifests;
 mod results;
 
+pub use crate::manifest_format::VideoFormat as ManifestKind;
 pub use frame_targets::FrameTargets;
-pub use manifests::{CaptureId, ManifestCapture, ManifestCaptureGap, ManifestKind};
+pub use manifests::{CaptureId, ManifestCapture, ManifestCaptureGap};
 pub use results::{DocumentFiles, ScanCoverage, ScanResults};
 
 use std::time::{Duration, Instant};
