@@ -8,7 +8,7 @@ use crate::features::downloads::transfer::{
     cancellable, granted_length, Pacing, ProgressListener, TransferError, TransferRequest,
 };
 use crate::ports::fs::{StorageError, StoragePort};
-use crate::ports::net::{ByteRange, HttpPort};
+use crate::ports::net::{ByteRange, HttpError, HttpPort};
 
 /// Downloads a response body sequentially.
 ///
@@ -47,20 +47,27 @@ pub async fn run(
         None => cancellable(http.get_full(url), cancel).await??,
     };
     let mut offset = resume_from;
+    let expected_end;
     match response.status {
         200 => {
+            expected_end = if request.representation.is_some() {
+                total.or(response.total_size)
+            } else {
+                response.total_size.or(total)
+            };
             clear_destination(storage, destination)?;
             if let Some(listener) = listener.filter(|_| request.representation.is_none()) {
                 listener.on_full_response(request.id, representation, response.total_size)?;
             }
             offset = 0;
         }
-        206 if range.is_some() => {}
-        status => {
-            return Err(TransferError::Http(crate::ports::net::HttpError::Status(
-                status,
-            )))
+        206 if range.is_some() => {
+            if response.total_size.is_some() && response.total_size != total {
+                return Err(HttpError::Status(412).into());
+            }
+            expected_end = total;
         }
+        status => return Err(HttpError::Status(status).into()),
     }
     let mut writer = None;
     while let Some(chunk) = cancellable(response.body.next_chunk(), cancel).await?? {
@@ -69,6 +76,12 @@ pub async fn run(
         }
         if chunk.is_empty() {
             continue;
+        }
+        let length = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+        if expected_end.is_some_and(|end| length > end.saturating_sub(offset)) {
+            return Err(
+                HttpError::Body("response body exceeded the expected size".to_owned()).into(),
+            );
         }
         let mut remaining = chunk.as_ref();
         while let Some(length) = NonZeroUsize::new(remaining.len()) {
@@ -89,6 +102,12 @@ pub async fn run(
             on_chunk(length);
             remaining = rest;
         }
+    }
+    if let Some(end) = expected_end.filter(|end| *end != offset) {
+        return Err(HttpError::Interrupted(format!(
+            "response ended at byte {offset}; expected {end} bytes"
+        ))
+        .into());
     }
     storage.sync(destination)?;
     Ok(offset)
@@ -256,6 +275,7 @@ mod tests {
 
     struct FakeHttp {
         status: u16,
+        total_size: Option<u64>,
         body: Vec<u8>,
         requested_range: std::sync::Mutex<Option<ByteRange>>,
     }
@@ -312,11 +332,12 @@ mod tests {
         ) -> HttpFuture<'_, Result<HttpResponse, crate::ports::net::HttpError>> {
             *self.requested_range.lock().expect("lock") = range;
             let status = self.status;
+            let total_size = self.total_size;
             let body = self.body.clone();
             Box::pin(async move {
                 Ok(HttpResponse {
                     status,
-                    total_size: Some(u64::try_from(body.len()).unwrap_or(0)),
+                    total_size,
                     body: Box::new(Body(body)),
                 })
             })
@@ -324,10 +345,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn clean_early_eof_does_not_complete_a_known_length_download() {
+        let http = FakeHttp {
+            status: 200,
+            total_size: None,
+            body: b"abc".to_vec(),
+            requested_range: std::sync::Mutex::new(None),
+        };
+        let mut request = request(Some(5), 0);
+        request.representation = None;
+
+        let result = run(
+            &http,
+            &MemoryStorage::default(),
+            &request,
+            &AtomicBool::new(false),
+            None,
+            None,
+            &mut |_| {},
+        )
+        .await;
+
+        assert!(matches!(
+            result,
+            Err(TransferError::Http(
+                crate::ports::net::HttpError::Interrupted(_)
+            ))
+        ));
+    }
+
+    #[tokio::test]
     async fn progress_is_recorded_before_the_whole_http_chunk_is_authorized() {
         let storage = MemoryStorage::default();
         let http = FakeHttp {
             status: 200,
+            total_size: Some(8),
             body: b"abcdefgh".to_vec(),
             requested_range: std::sync::Mutex::new(None),
         };
@@ -376,6 +428,7 @@ mod tests {
         let storage = MemoryStorage::default();
         let http = FakeHttp {
             status: 200,
+            total_size: Some(8),
             body: b"abcdefgh".to_vec(),
             requested_range: std::sync::Mutex::new(None),
         };
@@ -420,6 +473,7 @@ mod tests {
         let storage = Arc::new(MemoryStorage::default());
         let http = FakeHttp {
             status: 200,
+            total_size: Some(5),
             body: b"hello".to_vec(),
             requested_range: std::sync::Mutex::new(None),
         };
@@ -456,6 +510,7 @@ mod tests {
             .insert(PathBuf::from("file.bin"), b"old".to_vec());
         let http = FakeHttp {
             status: 200,
+            total_size: Some(3),
             body: b"new".to_vec(),
             requested_range: std::sync::Mutex::new(None),
         };
@@ -489,6 +544,7 @@ mod tests {
             .insert(PathBuf::from("file.bin"), b"old".to_vec());
         let http = FakeHttp {
             status: 200,
+            total_size: Some(3),
             body: b"new".to_vec(),
             requested_range: std::sync::Mutex::new(None),
         };
@@ -517,6 +573,7 @@ mod tests {
         let storage = Arc::new(MemoryStorage::default());
         let http = FakeHttp {
             status: 200,
+            total_size: Some(5),
             body: b"hello".to_vec(),
             requested_range: std::sync::Mutex::new(None),
         };
@@ -543,6 +600,7 @@ mod tests {
         let storage = crate::ports::fs::StdStorage;
         let http = FakeHttp {
             status: 200,
+            total_size: Some(5),
             body: b"hello".to_vec(),
             requested_range: std::sync::Mutex::new(None),
         };

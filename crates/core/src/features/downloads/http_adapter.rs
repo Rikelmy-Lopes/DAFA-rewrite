@@ -200,11 +200,15 @@ impl ReqwestHttp {
                 )?;
             }
             validate_download_response(status, headers, url)?;
-            let total_size = headers
+            let range_total = headers
                 .get(CONTENT_RANGE)
                 .and_then(|value| value.to_str().ok())
-                .and_then(parse_content_range_total)
-                .or_else(|| header_u64(headers, CONTENT_LENGTH));
+                .and_then(parse_content_range_total);
+            let total_size = match status {
+                StatusCode::PARTIAL_CONTENT => range_total,
+                StatusCode::OK => header_u64(headers, CONTENT_LENGTH),
+                _ => range_total.or_else(|| header_u64(headers, CONTENT_LENGTH)),
+            };
             let body: Box<dyn ResponseBody> = Box::new(TimedBody {
                 inner: ReqwestBody { response },
             });

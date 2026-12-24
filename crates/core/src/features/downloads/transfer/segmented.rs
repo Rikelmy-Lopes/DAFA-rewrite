@@ -31,6 +31,7 @@ struct Endpoint<'a> {
     url: &'a Url,
     representation: Option<&'a Representation>,
     destination: &'a Path,
+    total: u64,
 }
 
 #[derive(Debug)]
@@ -123,6 +124,7 @@ struct Context {
     url: Url,
     representation: Option<Representation>,
     destination: PathBuf,
+    total: u64,
     cancel: Arc<AtomicBool>,
     progress: UnboundedSender<u64>,
     checkpoint: Arc<Checkpoint>,
@@ -175,6 +177,11 @@ pub async fn run(
     });
     let mut pending = VecDeque::new();
     let mut finished = Vec::new();
+    let total = segments
+        .iter()
+        .map(|segment| segment.range.end)
+        .max()
+        .unwrap_or(0);
     for mut segment in segments {
         if segment.status == SegmentStatus::Complete || segment.remaining() == 0 {
             segment.status = SegmentStatus::Complete;
@@ -190,6 +197,7 @@ pub async fn run(
         url,
         representation,
         destination: destination.clone(),
+        total,
         cancel: Arc::clone(&cancel),
         progress,
         checkpoint: Arc::clone(&checkpoint),
@@ -231,6 +239,7 @@ pub async fn run(
                         url: &task.url,
                         representation: task.representation.as_ref(),
                         destination: &task.destination,
+                        total: task.total,
                     };
                     match download_segment(
                         &endpoint,
@@ -373,6 +382,12 @@ async fn download_segment(
             Err(error) => return Err(error),
         };
         match response.status {
+            206 if response
+                .total_size
+                .is_some_and(|total| total != endpoint.total) =>
+            {
+                return Err(HttpError::Status(412).into());
+            }
             206 => {}
             200 => return Err(HttpError::Status(412).into()),
             416 => {
@@ -647,6 +662,7 @@ mod tests {
             url: &url,
             representation: None,
             destination: &destination,
+            total: 12,
         };
         let checkpoint = Checkpoint {
             id,
@@ -681,9 +697,12 @@ mod tests {
         assert!(receiver.try_recv().is_err());
     }
 
-    struct OversizedHttp;
+    struct PartialHttp {
+        body: &'static [u8],
+        total: u64,
+    }
 
-    impl HttpPort for OversizedHttp {
+    impl HttpPort for PartialHttp {
         fn head<'a>(&'a self, _url: &'a Url) -> HttpFuture<'a, Result<HeadResponse, HttpError>> {
             Box::pin(async { Err(HttpError::Status(404)) })
         }
@@ -693,12 +712,12 @@ mod tests {
             _url: &'a Url,
             _range: Option<ByteRange>,
         ) -> HttpFuture<'a, Result<HttpResponse, HttpError>> {
-            Box::pin(async {
+            Box::pin(async move {
                 Ok(HttpResponse {
                     status: 206,
-                    total_size: Some(4),
+                    total_size: Some(self.total),
                     body: Box::new(ChunkBody {
-                        chunk: Some(b"oversized".to_vec()),
+                        chunk: Some(self.body.to_vec()),
                         gate: None,
                     }),
                 })
@@ -708,6 +727,31 @@ mod tests {
 
     #[tokio::test]
     async fn oversized_response_is_rejected_before_writing_outside_segment() {
+        let result = rejected_segment(PartialHttp {
+            body: b"oversized",
+            total: 4,
+        })
+        .await;
+        assert!(matches!(
+            result,
+            Err(TransferError::Http(HttpError::Body(_)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn correct_range_length_with_wrong_resource_total_is_rejected() {
+        let result = rejected_segment(PartialHttp {
+            body: b"abcd",
+            total: 8,
+        })
+        .await;
+        assert!(matches!(
+            result,
+            Err(TransferError::Http(HttpError::Status(412)))
+        ));
+    }
+
+    async fn rejected_segment(http: PartialHttp) -> Result<SegmentOutcome, TransferError> {
         let id = DownloadId::from_uuid(uuid::Uuid::from_u128(1));
         let segment = Segment::new(0, ByteRange::new(0, 4));
         let storage = VecStorage::default();
@@ -715,11 +759,12 @@ mod tests {
         let url = Url::parse("https://example.test/file.bin").expect("url");
         let endpoint = Endpoint {
             id,
-            http: &OversizedHttp,
+            http: &http,
             storage: &storage,
             url: &url,
             representation: None,
             destination: &destination,
+            total: 4,
         };
         let checkpoint = Checkpoint {
             id,
@@ -739,12 +784,9 @@ mod tests {
             None,
         )
         .await;
-        assert!(matches!(
-            result,
-            Err(TransferError::Http(HttpError::Body(_)))
-        ));
         assert!(storage.data.lock().expect("lock").is_empty());
         assert!(receiver.try_recv().is_err());
+        result
     }
 
     #[tokio::test]

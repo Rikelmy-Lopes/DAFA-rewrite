@@ -379,7 +379,7 @@ impl TransferEngine {
         self.publish_progress(request, outcome, started_at, speed, listener);
         Ok(TransferOutcome {
             downloaded: outcome,
-            total: request.total,
+            total: Some(outcome),
         })
     }
 
