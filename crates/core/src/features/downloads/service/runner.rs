@@ -759,10 +759,20 @@ async fn run_transfer(shared: Arc<Shared>, id: DownloadId) {
         shared: Arc::clone(&shared),
         run,
     };
-    let (result, video) = match request {
-        RunRequest::File(request) => (run_file(&progress, request, cancel).await, false),
-        RunRequest::Video(request, elapsed) => {
-            (run_video(&progress, &request, elapsed, &cancel).await, true)
+    let (output, video) = match &request {
+        RunRequest::File(request) => (&request.destination, false),
+        RunRequest::Video(request, _) => (&request.output, true),
+    };
+    let result = if cancel.load(Ordering::Relaxed) {
+        Err(TransferError::Cancelled)
+    } else if let Err(error) = shared.storage.check_publication(output) {
+        Err(error.into())
+    } else {
+        match request {
+            RunRequest::File(request) => run_file(&progress, request, cancel).await,
+            RunRequest::Video(request, elapsed) => {
+                run_video(&progress, &request, elapsed, &cancel).await
+            }
         }
     };
     if shared.finish(id, run, result) && video {
@@ -1404,6 +1414,24 @@ mod tests {
         );
         assert!(fixture.storage.contents(&destination()).is_some());
         assert!(fixture.storage.contents(&part_destination()).is_none());
+    }
+
+    #[tokio::test]
+    async fn unsupported_publication_fails_before_requesting_the_body() {
+        let fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 1);
+        *fixture.storage.fail_publication_check.lock().expect("lock") = true;
+
+        fixture
+            .service
+            .apply(&enqueue("https://example.test/file.bin"))
+            .await
+            .expect("enqueue");
+        fixture.service.wait_for_idle().await;
+
+        let view = &fixture.service.downloads()[0];
+        assert_eq!(view.state, DownloadState::Failed);
+        assert_eq!(view.last_error.as_deref(), Some("errors.download.storage"));
+        assert!(fixture.http.requests.lock().expect("lock").is_empty());
     }
 
     #[tokio::test]

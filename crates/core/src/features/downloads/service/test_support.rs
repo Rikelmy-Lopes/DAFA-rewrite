@@ -101,6 +101,7 @@ impl SegmentPersistence for MemorySegments {
 pub(super) struct MemoryStorage {
     pub(super) files: Mutex<HashMap<PathBuf, Vec<u8>>>,
     pub(super) fail_writes: Mutex<bool>,
+    pub(super) fail_publication_check: Mutex<bool>,
 }
 
 impl MemoryStorage {
@@ -110,6 +111,13 @@ impl MemoryStorage {
 }
 
 impl StoragePort for MemoryStorage {
+    fn check_publication(&self, _output: &Path) -> Result<(), StorageError> {
+        if *self.fail_publication_check.lock().expect("lock") {
+            return Err(StorageError::Io("publication unsupported".to_owned()));
+        }
+        Ok(())
+    }
+
     fn preallocate(&self, path: &Path, size: u64) -> Result<(), StorageError> {
         let mut files = self.files.lock().expect("lock");
         let buffer = files

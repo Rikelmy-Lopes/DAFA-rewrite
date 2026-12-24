@@ -243,6 +243,15 @@ pub trait StoragePort: Send + Sync {
     /// [`StorageError::Io`] or [`StorageError::NotFound`] when the rename fails.
     fn rename_no_replace(&self, from: &Path, to: &Path) -> Result<(), StorageError>;
 
+    /// Checks whether the output directory supports publishing without replacement.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error if publication cannot be performed in the directory.
+    fn check_publication(&self, _output: &Path) -> Result<(), StorageError> {
+        Ok(())
+    }
+
     /// Deletes a file. A missing file is not an error.
     ///
     /// # Errors
@@ -261,6 +270,54 @@ pub trait StoragePort: Send + Sync {
 /// Byte storage adapter over [`std::fs`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StdStorage;
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    let wide_path = |path: &Path| {
+        let path = std::path::absolute(path)?;
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+        }
+        wide.push(0);
+        Ok(wide)
+    };
+    let from = wide_path(from)?;
+    let to = wide_path(to)?;
+    // Both buffers are live and NUL-terminated. Zero flags forbid replacement and copying.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use rustix::fs::{renameat_with, RenameFlags, CWD};
+    use rustix::io::Errno;
+
+    match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+        Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP) => rename_by_link(from, to),
+        result => result.map_err(Into::into),
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+use rename_by_link as rename_no_replace;
+
+#[cfg(not(windows))]
+fn rename_by_link(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::hard_link(from, to)?;
+    if let Err(error) = fs::remove_file(from) {
+        let _ = fs::remove_file(to);
+        return Err(error);
+    }
+    Ok(())
+}
 
 /// Writer that keeps one [`fs::File`] open for every chunk.
 struct StdWriter {
@@ -367,7 +424,7 @@ impl StoragePort for StdStorage {
         if from == to {
             return Ok(());
         }
-        fs::hard_link(from, to).map_err(|error| match error.kind() {
+        rename_no_replace(from, to).map_err(|error| match error.kind() {
             std::io::ErrorKind::AlreadyExists => StorageError::AlreadyExists(format!(
                 "rename {} to {} fails because the target exists",
                 from.display(),
@@ -378,13 +435,23 @@ impl StoragePort for StdStorage {
                 from.display(),
                 to.display()
             )),
-            _ => storage_error("hard_link", to, &error),
-        })?;
-        if let Err(error) = fs::remove_file(from) {
-            let _ = fs::remove_file(to);
-            return Err(storage_error("remove_source_after_hard_link", from, &error));
-        }
-        Ok(())
+            _ => storage_error("rename_no_replace", to, &error),
+        })
+    }
+
+    fn check_publication(&self, output: &Path) -> Result<(), StorageError> {
+        let parent = output
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let map_error = |error| storage_error("check_publication", parent, &error);
+        fs::create_dir_all(parent).map_err(map_error)?;
+        let probe = tempfile::tempdir_in(parent).map_err(map_error)?;
+        let source = probe.path().join("source");
+        let target = probe.path().join("target");
+        fs::File::create(&source).map_err(map_error)?;
+        rename_no_replace(&source, &target).map_err(map_error)?;
+        probe.close().map_err(map_error)
     }
 
     fn delete(&self, path: &Path) -> Result<(), StorageError> {
@@ -505,6 +572,35 @@ mod tests {
 
         assert!(!source.exists());
         assert_eq!(std::fs::read(&target).expect("read target"), b"part");
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn native_rename_moves_a_directory_that_cannot_be_hard_linked() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let source = directory.path().join("source");
+        let target = directory.path().join("target");
+        fs::create_dir(&source).expect("create source");
+        assert!(fs::hard_link(&source, &target).is_err());
+
+        StdStorage
+            .rename_no_replace(&source, &target)
+            .expect("native rename succeeds");
+
+        assert!(!source.exists());
+        assert!(target.is_dir());
+    }
+
+    #[test]
+    fn publication_check_leaves_no_probe_files() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let output = directory.path().join("download.bin.part");
+
+        StdStorage
+            .check_publication(&output)
+            .expect("probe succeeds");
+
+        assert_eq!(fs::read_dir(directory.path()).expect("read dir").count(), 0);
     }
 
     #[test]
