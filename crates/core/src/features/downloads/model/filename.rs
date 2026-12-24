@@ -128,6 +128,11 @@ fn unquote(value: &str) -> &str {
         .unwrap_or(value)
 }
 
+/// Checks that an explicit download name is a single portable filename.
+pub(crate) fn is_valid_explicit_filename(value: &str) -> bool {
+    !value.ends_with('.') && sanitize_filename(value).as_deref() == Some(value)
+}
+
 fn sanitize_filename(value: &str) -> Option<String> {
     let replaced: String = value
         .chars()

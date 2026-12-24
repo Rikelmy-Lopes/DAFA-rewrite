@@ -12,6 +12,7 @@
   "errors.download.not_found": "The download does not exist.",
   "errors.download.invalid_state": "The download is in the wrong state for this action.",
   "errors.download.invalid_value": "The value is not valid for this download.",
+  "errors.download.invalid_filename": "Enter a filename without a folder or path.",
   "errors.config.read": "The configuration could not be read.",
   "errors.config.write": "The configuration could not be saved.",
   "errors.config.invalid_value": "The configuration value is not valid.",

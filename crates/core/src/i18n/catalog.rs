@@ -281,6 +281,14 @@ mod tests {
     }
 
     #[test]
+    fn invalid_download_filename_error_resolves() {
+        let catalog = Catalog::english().expect("embedded catalog loads");
+        assert!(catalog
+            .translate("errors.download.invalid_filename")
+            .is_ok());
+    }
+
+    #[test]
     fn download_state_keys_resolve() {
         let catalog = Catalog::english().expect("embedded catalog loads");
 

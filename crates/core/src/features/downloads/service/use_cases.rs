@@ -17,7 +17,7 @@ use crate::features::downloads::filename_resolver::{
     resolve_available_filename, resolve_target_with_metadata, ResolvedTarget,
 };
 use crate::features::downloads::model::download::Download;
-use crate::features::downloads::model::filename::filename_from_url;
+use crate::features::downloads::model::filename::{filename_from_url, is_valid_explicit_filename};
 use crate::features::downloads::model::progress::Progress;
 use crate::features::downloads::model::state::{DownloadState, TransitionError};
 use crate::features::downloads::service::runner::{checkpoint_bytes, start_ready, Shared};
@@ -164,6 +164,13 @@ impl DownloadsService {
     }
 
     pub(super) async fn enqueue(&self, command: &EnqueueDownload) -> Result<(), CommandError> {
+        if command
+            .filename
+            .as_deref()
+            .is_some_and(|name| !is_valid_explicit_filename(name))
+        {
+            return Err(DownloadError::InvalidFilename.into());
+        }
         let url = parse_source(&command.url)?;
         let directory = command
             .directory
@@ -221,6 +228,12 @@ impl DownloadsService {
             .as_deref()
             .filter(|_| video.is_some())
             .map(|name| with_extension(name, video_extension));
+        if video_name
+            .as_deref()
+            .is_some_and(|name| !is_valid_explicit_filename(name))
+        {
+            return Err(DownloadError::InvalidFilename.into());
+        }
         let filename = match video_name.as_deref().or(command.filename.as_deref()) {
             Some(requested) => {
                 resolve_available_filename(requested, &directory, &*self.shared.probe, &occupied)?
@@ -645,7 +658,9 @@ pub(super) fn command_error(error: DownloadError) -> CommandError {
         DownloadError::NotFound(_) => {
             CommandError::rejected(error.message_key(), error.to_string())
         }
-        DownloadError::InvalidTransition(_) | DownloadError::InvalidValue(_) => {
+        DownloadError::InvalidTransition(_)
+        | DownloadError::InvalidValue(_)
+        | DownloadError::InvalidFilename => {
             CommandError::rejected(error.message_key(), error.to_string())
         }
         _ => CommandError::handler(error.message_key(), error.to_string()),
@@ -1126,6 +1141,38 @@ mod tests {
             downloads[1].destination,
             PathBuf::from("downloads").join("file-1.bin")
         );
+    }
+
+    #[tokio::test]
+    async fn explicit_filenames_must_be_single_components() {
+        let fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 1);
+        let mut command = enqueue("https://example.test/file.bin");
+        command.mode = EnqueueMode::Hold;
+        command.directory = Some(PathBuf::from("chosen"));
+
+        for name in [
+            "/scratch/file.bin",
+            r"C:\scratch\file.bin",
+            "../file.bin",
+            r"..\file.bin",
+            "file.ext/sub.bin",
+            r"file.ext\sub.bin",
+            ".",
+            "..",
+        ] {
+            command.filename = Some(name.to_owned());
+            let error = fixture
+                .service
+                .apply(&command)
+                .await
+                .expect_err("invalid filename must be rejected");
+            assert!(matches!(
+                error,
+                CommandError::Rejected { message_key, .. }
+                    if message_key == "errors.download.invalid_filename"
+            ));
+        }
+        assert!(fixture.service.downloads().is_empty());
     }
 
     #[tokio::test]
