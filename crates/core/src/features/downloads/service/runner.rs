@@ -11,9 +11,7 @@ use crate::clock::Clock;
 use crate::dispatch::{Event, EventBus};
 use crate::features::downloads::bandwidth::BandwidthGovernor;
 use crate::features::downloads::error::DownloadError;
-use crate::features::downloads::events::{
-    DownloadCompleted, DownloadFailed, DownloadPaused, DownloadStarted, QueueChanged,
-};
+use crate::features::downloads::events::{DownloadStarted, QueueChanged};
 use crate::features::downloads::model::download::Download;
 use crate::features::downloads::model::progress::Progress;
 use crate::features::downloads::model::queue::Queue;
@@ -22,6 +20,7 @@ use crate::features::downloads::model::state::DownloadState;
 use crate::features::downloads::ports::{DownloadStatePersistence, FileProbe, SegmentPersistence};
 use crate::features::downloads::scheduler::Scheduler;
 use crate::features::downloads::segment_store::{resume_plan, SegmentLoad};
+use crate::features::downloads::service::completion::{self, CompletionCleanup, CompletionOutcome};
 use crate::features::downloads::service::DownloadView;
 use crate::features::downloads::transfer::{
     ProgressListener, ProgressUpdate, SharedConcurrency, TransferEngine, TransferError,
@@ -455,181 +454,43 @@ impl Shared {
         }
     }
 
-    pub(super) fn finish(
+    fn finish(
         self: &Arc<Self>,
         id: DownloadId,
         run: RunId,
         result: Result<TransferOutcome, TransferError>,
-    ) -> bool {
+    ) -> CompletionCleanup {
         let now = self.clock.now();
-        let mut events: Vec<Arc<dyn Event>> = Vec::new();
-        let mut delete_segments = false;
-        {
+        let completion = {
             let Ok(mut queue) = self.queue.lock() else {
                 tracing::warn!(
                     id = %id,
                     "final download result could not be recorded because the queue lock is poisoned"
                 );
-                return false;
+                return CompletionCleanup::KeepPartial;
             };
-            if queue.get(id).is_none() {
+            let Some(download) = queue.get_mut(id) else {
                 tracing::debug!(id = %id, "final result arrived for a removed download");
-                return false;
-            }
+                return CompletionCleanup::KeepPartial;
+            };
             if !self.is_current_run(id, run) {
                 tracing::debug!(
                     id = %id,
                     "final result from a previous transfer run was ignored"
                 );
-                return false;
+                return CompletionCleanup::KeepPartial;
             }
-            let Some(download) = queue.get_mut(id) else {
-                return false;
-            };
-            match result {
+            let outcome = match result.as_ref() {
                 Ok(outcome) => {
-                    let total = outcome.total.or_else(|| download.progress.total());
-                    if download.video.is_none() {
-                        let elapsed = download.progress.elapsed();
-                        let speed = download.progress.speed();
-                        if let Err(error) =
-                            download
-                                .progress
-                                .record(outcome.downloaded, total, elapsed, speed)
-                        {
-                            tracing::warn!(
-                                id = %id,
-                                error = %format_error_chain(&error),
-                                "final progress could not be recorded"
-                            );
-                        }
-                    }
-                    if matches!(
-                        download.state,
-                        DownloadState::Running | DownloadState::Pausing
-                    ) {
-                        let pausing = download.state == DownloadState::Pausing;
-                        let part = download.part_path();
-                        let rename_failed = if part == download.destination {
-                            false
-                        } else {
-                            match self.storage.rename_no_replace(&part, &download.destination) {
-                                Ok(()) => false,
-                                Err(error) => {
-                                    tracing::error!(
-                                        id = %id,
-                                        part = %part.display(),
-                                        destination = %download.destination.display(),
-                                        error = %format_error_chain(&error),
-                                        "completed download could not be renamed from its temporary path"
-                                    );
-                                    true
-                                }
-                            }
-                        };
-                        if rename_failed {
-                            if pausing {
-                                download.last_error = None;
-                                if download.transition_to(DownloadState::Paused, now).is_ok() {
-                                    events.push(Arc::new(DownloadPaused { id }));
-                                }
-                            } else {
-                                download.last_error = Some("errors.download.storage".to_owned());
-                                if download.transition_to(DownloadState::Failed, now).is_ok() {
-                                    events.push(Arc::new(DownloadFailed {
-                                        id,
-                                        message_key: "errors.download.storage".to_owned(),
-                                    }));
-                                }
-                            }
-                        } else if download
-                            .transition_to(DownloadState::Completed, now)
-                            .is_ok()
-                        {
-                            if download.video.is_some() {
-                                let elapsed = download.progress.elapsed();
-                                let total_parts = download.progress.total_parts();
-                                download.progress = Progress::new(total);
-                                let _ =
-                                    download
-                                        .progress
-                                        .record(outcome.downloaded, total, elapsed, 0);
-                                download.progress.set_parts(total_parts, total_parts);
-                            }
-                            delete_segments = true;
-                            tracing::info!(
-                                id = %id,
-                                destination = %download.destination.display(),
-                                downloaded = outcome.downloaded,
-                                total = ?total,
-                                "download completed"
-                            );
-                            events.push(Arc::new(DownloadCompleted { id }));
-                        }
-                    }
+                    record_file_completion_progress(download, *outcome);
+                    self.publication_outcome(download)
                 }
-                Err(TransferError::Cancelled) => {
-                    tracing::info!(id = %id, "download transfer stopped by cancellation");
-                    let total = download.progress.total();
-                    let checkpoint = checkpoint_bytes(self, download);
-                    let elapsed = download.progress.elapsed();
-                    let speed = download.progress.speed();
-                    let _ = download.progress.reset(checkpoint, total, elapsed, speed);
-                    if download.state == DownloadState::Running {
-                        let _ = download.transition_to(DownloadState::Pausing, now);
-                    }
-                    if download.state == DownloadState::Pausing {
-                        download.last_error = None;
-                        if download.transition_to(DownloadState::Paused, now).is_ok() {
-                            events.push(Arc::new(DownloadPaused { id }));
-                        }
-                    }
-                }
-                Err(error) => {
-                    let key = transfer_error_key(&error);
-                    let total = download.progress.total();
-                    let checkpoint = checkpoint_bytes(self, download);
-                    let elapsed = download.progress.elapsed();
-                    let speed = download.progress.speed();
-                    if let Err(error) = download.progress.reset(checkpoint, total, elapsed, speed) {
-                        tracing::warn!(
-                            id = %id,
-                            error = %format_error_chain(&error),
-                            "failed download progress could not be reset"
-                        );
-                    }
-                    match download.state {
-                        DownloadState::Pausing => {
-                            tracing::warn!(
-                                id = %id,
-                                url = %redact_url(&download.source_url),
-                                destination = %download.destination.display(),
-                                error = %format_error_chain(&error),
-                                "download failed while pausing; keeping partial data paused"
-                            );
-                            download.last_error = None;
-                            if download.transition_to(DownloadState::Paused, now).is_ok() {
-                                events.push(Arc::new(DownloadPaused { id }));
-                            }
-                        }
-                        DownloadState::Running => {
-                            tracing::error!(
-                                id = %id,
-                                url = %redact_url(&download.source_url),
-                                destination = %download.destination.display(),
-                                error = %format_error_chain(&error),
-                                "download failed"
-                            );
-                            download.last_error = Some(key.to_owned());
-                            if download.transition_to(DownloadState::Failed, now).is_ok() {
-                                events.push(Arc::new(DownloadFailed {
-                                    id,
-                                    message_key: key.to_owned(),
-                                }));
-                            }
-                        }
-                        _ => {}
-                    }
+                Err(error) => Some(self.interrupted_outcome(download, error)),
+            };
+            let completion = outcome.and_then(|outcome| completion::apply(download, outcome, now));
+            if let Ok(outcome) = result {
+                if download.state == DownloadState::Completed && completion.is_some() {
+                    record_completed_download(download, outcome);
                 }
             }
             if let Err(error) = self.save_queue(&queue) {
@@ -642,8 +503,14 @@ impl Shared {
             self.forget_run(id, run);
             self.bandwidth.unregister(id);
             self.forget_activity(id);
-        }
-        if delete_segments {
+            completion
+        };
+        let cleanup = completion
+            .as_ref()
+            .map_or(CompletionCleanup::KeepPartial, |completion| {
+                completion.cleanup
+            });
+        if cleanup != CompletionCleanup::KeepPartial {
             if let Err(error) = self.segments.delete(id) {
                 tracing::warn!(
                     id = %id,
@@ -652,12 +519,126 @@ impl Shared {
                 );
             }
         }
-        for event in events {
-            self.publish(event);
+        if let Some(completion) = completion {
+            self.publish(completion.event);
         }
         self.publish_queue_changed();
         start_ready(self);
-        delete_segments
+        cleanup
+    }
+
+    fn publication_outcome(&self, download: &Download) -> Option<CompletionOutcome> {
+        if !download.state.can_transition_to(DownloadState::Completed) {
+            return None;
+        }
+        let part = download.part_path();
+        if part == download.destination {
+            return Some(CompletionOutcome::Published);
+        }
+        match self.storage.rename_no_replace(&part, &download.destination) {
+            Ok(()) => Some(CompletionOutcome::Published),
+            Err(error) => {
+                tracing::error!(
+                    id = %download.id,
+                    part = %part.display(),
+                    destination = %download.destination.display(),
+                    error = %format_error_chain(&error),
+                    "completed download could not be renamed from its temporary path"
+                );
+                Some(CompletionOutcome::Failed("errors.download.storage"))
+            }
+        }
+    }
+
+    fn interrupted_outcome(
+        &self,
+        download: &mut Download,
+        error: &TransferError,
+    ) -> CompletionOutcome {
+        let cancelled = matches!(error, TransferError::Cancelled);
+        if cancelled {
+            tracing::info!(id = %download.id, "download transfer stopped by cancellation");
+        }
+        let checkpoint = checkpoint_bytes(self, download);
+        let progress = &mut download.progress;
+        if let Err(error) = progress.reset(
+            checkpoint,
+            progress.total(),
+            progress.elapsed(),
+            progress.speed(),
+        ) {
+            if !cancelled {
+                tracing::warn!(
+                    id = %download.id,
+                    error = %format_error_chain(&error),
+                    "failed download progress could not be reset"
+                );
+            }
+        }
+        if cancelled {
+            return CompletionOutcome::Cancelled;
+        }
+        log_transfer_failure(download, error);
+        CompletionOutcome::Failed(transfer_error_key(error))
+    }
+}
+
+fn record_file_completion_progress(download: &mut Download, outcome: TransferOutcome) {
+    if download.video.is_some() {
+        return;
+    }
+    let progress = &mut download.progress;
+    let total = outcome.total.or_else(|| progress.total());
+    if let Err(error) = progress.record(
+        outcome.downloaded,
+        total,
+        progress.elapsed(),
+        progress.speed(),
+    ) {
+        tracing::warn!(
+            id = %download.id,
+            error = %format_error_chain(&error),
+            "final progress could not be recorded"
+        );
+    }
+}
+
+fn record_completed_download(download: &mut Download, outcome: TransferOutcome) {
+    let progress = &mut download.progress;
+    let total = outcome.total.or_else(|| progress.total());
+    if download.video.is_some() {
+        let elapsed = progress.elapsed();
+        let total_parts = progress.total_parts();
+        *progress = Progress::new(total);
+        let _ = progress.record(outcome.downloaded, total, elapsed, 0);
+        progress.set_parts(total_parts, total_parts);
+    }
+    tracing::info!(
+        id = %download.id,
+        destination = %download.destination.display(),
+        downloaded = outcome.downloaded,
+        total = ?total,
+        "download completed"
+    );
+}
+
+fn log_transfer_failure(download: &Download, error: &TransferError) {
+    match download.state {
+        DownloadState::Pausing => tracing::warn!(
+            id = %download.id,
+            url = %redact_url(&download.source_url),
+            destination = %download.destination.display(),
+            error = %format_error_chain(error),
+            "download failed while pausing; keeping partial data paused"
+        ),
+        DownloadState::Running => tracing::error!(
+            id = %download.id,
+            url = %redact_url(&download.source_url),
+            destination = %download.destination.display(),
+            error = %format_error_chain(error),
+            "download failed"
+        ),
+        _ => {}
     }
 }
 
@@ -775,7 +756,7 @@ async fn run_transfer(shared: Arc<Shared>, id: DownloadId) {
             }
         }
     };
-    if shared.finish(id, run, result) && video {
+    if shared.finish(id, run, result) == CompletionCleanup::DeleteSegmentsAndVideoStaging {
         shared.remove_video_staging(id).await;
     }
     if video

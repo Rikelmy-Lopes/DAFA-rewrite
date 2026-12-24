@@ -38,6 +38,7 @@ use crate::ports::fs::StoragePort;
 use crate::ports::net::HttpPort;
 
 mod checkpoint;
+mod completion;
 mod handlers;
 mod runner;
 mod use_cases;
