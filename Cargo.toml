@@ -46,6 +46,7 @@ unsafe_code = "deny"
 unused_imports = "deny"
 unused_mut = "deny"
 unused_variables = "deny"
+unused_crate_dependencies = "warn"
 
 [workspace.lints.clippy]
 expect_used = "deny"
