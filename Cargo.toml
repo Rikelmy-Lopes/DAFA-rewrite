@@ -46,3 +46,8 @@ unsafe_code = "deny"
 unused_imports = "deny"
 unused_mut = "deny"
 unused_variables = "deny"
+
+[workspace.lints.clippy]
+expect_used = "deny"
+panic = "deny"
+unwrap_used = "deny"
