@@ -39,5 +39,10 @@ wry = "0.58"
 rfd = "0.18"
 
 [workspace.lints.rust]
+dead_code = "deny"
 missing_docs = "deny"
+unreachable_code = "deny"
 unsafe_code = "deny"
+unused_imports = "deny"
+unused_mut = "deny"
+unused_variables = "deny"

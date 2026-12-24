@@ -260,7 +260,7 @@ pub async fn run(
         if hold_new_launches && active.is_empty() {
             hold_new_launches = false;
         }
-        let due = launch_after.map_or(true, |at| tokio::time::Instant::now() >= at);
+        let due = launch_after.is_none_or(|at| tokio::time::Instant::now() >= at);
         if !hold_new_launches && due {
             launch_after = None;
             let limit = concurrency.current().max(1) as usize;

@@ -270,7 +270,7 @@ fn show_menu_popup(
             });
         });
     if ctx.input(|i| i.pointer.any_click())
-        && ctx.pointer_latest_pos().map_or(true, |pointer| {
+        && ctx.pointer_latest_pos().is_none_or(|pointer| {
             !area.response.rect.contains(pointer) && !row_rect.contains(pointer)
         })
     {

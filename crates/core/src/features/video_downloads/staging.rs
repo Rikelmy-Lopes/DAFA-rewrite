@@ -69,7 +69,7 @@ impl Staging {
         let length = meta.len();
         if length > 0
             && length <= MAX_RESOURCE_BYTES
-            && resource.range.map_or(true, |range| range.len() == length)
+            && resource.range.is_none_or(|range| range.len() == length)
         {
             return Ok(Some(length));
         }

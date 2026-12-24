@@ -68,7 +68,7 @@ impl FileScan {
             && self
                 .results
                 .as_ref()
-                .map_or(true, |result| result.coverage == ScanCoverage::Failed)
+                .is_none_or(|result| result.coverage == ScanCoverage::Failed)
         {
             self.set_results(None);
             self.refresh(now);

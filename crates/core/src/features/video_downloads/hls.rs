@@ -134,7 +134,7 @@ pub(super) fn supported_master(master: &m3u8_rs::MasterPlaylist, body: &[u8]) ->
 pub(super) fn supported_variant(variant: &VariantStream) -> bool {
     !variant.is_i_frame
         && variant.video.is_none()
-        && variant.codecs.as_deref().map_or(true, supported_codecs)
+        && variant.codecs.as_deref().is_none_or(supported_codecs)
 }
 
 pub(super) fn default_audio<'a>(
