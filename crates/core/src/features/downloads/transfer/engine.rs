@@ -13,7 +13,7 @@ use crate::clock::Clock;
 use crate::dispatch::EventBus;
 use crate::features::downloads::error::DownloadError;
 use crate::features::downloads::events::DownloadProgress;
-use crate::features::downloads::model::segment::{split, Segment};
+use crate::features::downloads::model::segment::{split, uses_segmented_mode, Segment};
 use crate::features::downloads::model::speed::{SpeedMeter, DEFAULT_SPEED_WINDOW};
 use crate::features::downloads::transfer::{
     segmented, single_stream, Pacing, ProgressListener, ProgressUpdate, ResumeSource,
@@ -316,11 +316,12 @@ impl TransferEngine {
         } else {
             request.saved_segments.clone()
         };
-        let saved_segmented = request.saved_segments.len() > 1;
-        let segmented_mode = request.total.is_some()
-            && segments.len() > 1
-            && (request.supports_ranges || saved_segmented);
-        if segmented_mode {
+        if uses_segmented_mode(
+            request.total,
+            &segments,
+            &request.saved_segments,
+            request.supports_ranges,
+        ) {
             return self
                 .attempt_segmented(request, segments, Arc::clone(cancel), listener)
                 .await;

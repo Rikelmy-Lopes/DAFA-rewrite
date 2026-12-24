@@ -111,9 +111,70 @@ pub fn split(total: Option<u64>, segment_count: u32) -> Vec<Segment> {
     segments
 }
 
+/// Selects segmented mode for the chosen layout and available range support.
+pub(in crate::features::downloads) fn uses_segmented_mode(
+    total: Option<u64>,
+    chosen: &[Segment],
+    saved: &[Segment],
+    supports_ranges: bool,
+) -> bool {
+    total.is_some() && chosen.len() > 1 && (supports_ranges || saved.len() > 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn segmented_mode_uses_the_chosen_layout_and_saved_range_support() {
+        let total = Some(2 * MIN_SEGMENT_SIZE);
+        let fresh = split(total, 2);
+        let single = split(total, 1);
+        let mut saved = fresh.clone();
+        assert!(saved[0].advance(1));
+        let mut completed = fresh.clone();
+        for segment in &mut completed {
+            assert!(segment.advance(segment.range.len()));
+        }
+        let cases: [(_, _, &[Segment], &[Segment], _, _); 7] = [
+            ("fresh with ranges", total, &fresh, &[], true, true),
+            ("fresh without ranges", total, &fresh, &[], false, false),
+            ("saved ranges", total, &saved, &saved, false, true),
+            (
+                "completed, kept layout",
+                total,
+                &completed,
+                &completed,
+                false,
+                true,
+            ),
+            (
+                "completed, split again",
+                total,
+                &fresh,
+                &completed,
+                false,
+                true,
+            ),
+            (
+                "completed, one new segment",
+                total,
+                &single,
+                &completed,
+                true,
+                false,
+            ),
+            ("unknown total", None, &saved, &saved, true, false),
+        ];
+
+        for (name, total, chosen, saved, supports_ranges, expected) in cases {
+            assert_eq!(
+                uses_segmented_mode(total, chosen, saved, supports_ranges),
+                expected,
+                "{name}"
+            );
+        }
+    }
 
     #[test]
     fn exact_division_splits_evenly() {

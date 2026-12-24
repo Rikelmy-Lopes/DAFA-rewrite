@@ -15,11 +15,13 @@ use crate::features::downloads::events::{DownloadStarted, QueueChanged};
 use crate::features::downloads::model::download::Download;
 use crate::features::downloads::model::progress::Progress;
 use crate::features::downloads::model::queue::Queue;
-use crate::features::downloads::model::segment::split;
+use crate::features::downloads::model::segment::{split, uses_segmented_mode};
 use crate::features::downloads::model::state::DownloadState;
 use crate::features::downloads::ports::{DownloadStatePersistence, FileProbe, SegmentPersistence};
 use crate::features::downloads::scheduler::Scheduler;
-use crate::features::downloads::segment_store::{resume_plan, SegmentLoad};
+use crate::features::downloads::service::checkpoint::{
+    load_saved_segments, read_checkpoint, ReadCheckpoint,
+};
 use crate::features::downloads::service::completion::{self, CompletionCleanup, CompletionOutcome};
 use crate::features::downloads::service::DownloadView;
 use crate::features::downloads::transfer::{
@@ -336,40 +338,9 @@ impl Shared {
         concurrency: Arc<SharedConcurrency>,
     ) -> TransferRequest {
         let id = download.id;
-        let saved = match self.segments.load(id) {
-            Ok(SegmentLoad::Loaded(segments)) => segments,
-            Ok(SegmentLoad::Missing) => Vec::new(),
-            Ok(SegmentLoad::Corrupt) => {
-                tracing::warn!(
-                    id = %id,
-                    "segment state is corrupt; the download restarts from zero"
-                );
-                Vec::new()
-            }
-            Err(error) => {
-                tracing::warn!(
-                    id = %id,
-                    error = %format_error_chain(&error),
-                    "segment state could not be read; the download restarts from zero"
-                );
-                Vec::new()
-            }
-        };
         let part = download.part_path();
-        let file_len = match self.storage.len(&part) {
-            Ok(length) => length,
-            Err(StorageError::NotFound(_)) => 0,
-            Err(error) => {
-                tracing::warn!(
-                    id = %id,
-                    path = %part.display(),
-                    error = %format_error_chain(&error),
-                    "destination length could not be read; the download restarts from zero"
-                );
-                0
-            }
-        };
-        let plan = resume_plan(&saved, file_len);
+        let ReadCheckpoint { file_len, plan, .. } =
+            read_checkpoint(self.segments.as_ref(), self.storage.as_ref(), id, &part);
         let can_resume = download.supports_ranges || download.representation.is_some();
         let saved_segments = if plan.restart_all || !can_resume {
             Vec::new()
@@ -381,13 +352,15 @@ impl Shared {
         // segmented mode ignores this field because it derives offsets from
         // its own segments.
         let total = download.progress.total();
-        let segmented = total.is_some()
-            && (if saved_segments.is_empty() {
-                split(total, download.segment_count).len()
-            } else {
-                saved_segments.len()
-            }) > 1
-            && (download.supports_ranges || saved_segments.len() > 1);
+        let fresh_segments;
+        let segments = if saved_segments.is_empty() {
+            fresh_segments = split(total, download.segment_count);
+            &fresh_segments
+        } else {
+            &saved_segments
+        };
+        let segmented =
+            uses_segmented_mode(total, segments, &saved_segments, download.supports_ranges);
         // Segmented parts are preallocated to their full size, so disk length
         // is the total size rather than the completed byte count.
         let resume_from = if segmented {
@@ -845,54 +818,32 @@ pub(super) fn checkpoint_bytes(shared: &Shared, download: &Download) -> u64 {
     if download.video.is_some() {
         return download.progress.downloaded();
     }
-    let loaded = match shared.segments.load(download.id) {
-        Ok(SegmentLoad::Loaded(segments)) => Some(segments),
-        Ok(SegmentLoad::Missing) => None,
-        Ok(SegmentLoad::Corrupt) => {
-            tracing::warn!(
-                id = %download.id,
-                "segment checkpoint is corrupt; using the destination length"
-            );
-            None
-        }
-        Err(error) => {
-            tracing::warn!(
-                id = %download.id,
-                error = %format_error_chain(&error),
-                "segment checkpoint could not be read; using the destination length"
-            );
-            None
-        }
-    };
-    let from_segments = loaded
-        .as_ref()
-        .map(|segments| segments.iter().map(|segment| segment.offset).sum());
     let total = download.progress.total();
-    let segments_count = match loaded.as_ref() {
-        Some(segments) if !segments.is_empty() => segments.len(),
-        _ => split(total, download.segment_count).len(),
-    };
-    let saved_segmented = loaded.as_ref().is_some_and(|segments| segments.len() > 1);
-    let segmented =
-        total.is_some() && segments_count > 1 && (download.supports_ranges || saved_segmented);
-    let bytes = from_segments.unwrap_or_else(|| {
-        if segmented {
+    let bytes = match load_saved_segments(shared.segments.as_ref(), download.id) {
+        Some(segments) => segments.iter().map(|segment| segment.offset).sum(),
+        // A preallocated part cannot tell us how many bytes were downloaded.
+        None if uses_segmented_mode(
+            total,
+            &split(total, download.segment_count),
+            &[],
+            download.supports_ranges,
+        ) =>
+        {
             0
-        } else {
-            shared
-                .storage
-                .len(&download.part_path())
-                .unwrap_or_else(|error| {
-                    tracing::warn!(
-                        id = %download.id,
-                        path = %download.part_path().display(),
-                        error = %format_error_chain(&error),
-                        "destination length could not be read; using the recorded progress"
-                    );
-                    download.progress.downloaded()
-                })
         }
-    });
+        None => shared
+            .storage
+            .len(&download.part_path())
+            .unwrap_or_else(|error| {
+                tracing::warn!(
+                    id = %download.id,
+                    path = %download.part_path().display(),
+                    error = %format_error_chain(&error),
+                    "destination length could not be read; using the recorded progress"
+                );
+                download.progress.downloaded()
+            }),
+    };
     total.map_or(bytes, |total| bytes.min(total))
 }
 

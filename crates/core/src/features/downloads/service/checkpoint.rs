@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::features::downloads::model::segment::Segment;
 use crate::features::downloads::ports::SegmentPersistence;
-use crate::features::downloads::segment_store::{resume_plan, SegmentLoad};
+use crate::features::downloads::segment_store::{resume_plan, ResumePlan, SegmentLoad};
 use crate::features::downloads::transfer::{ResumeSource, ResumeState, SegmentCheckpoint};
 use crate::ids::DownloadId;
 use crate::logging::format_error_chain;
@@ -31,44 +31,20 @@ impl SegmentCheckpoint for StoreCheckpoint {
 
 impl ResumeSource for StoreCheckpoint {
     fn resume(&self, id: DownloadId, destination: &Path) -> Option<ResumeState> {
-        let file_len = match self.storage.len(destination) {
-            Ok(length) => length,
-            Err(StorageError::NotFound(_)) => 0,
-            Err(error) => {
-                tracing::warn!(
-                    id = %id,
-                    path = %destination.display(),
-                    error = %format_error_chain(&error),
-                    "resume length could not be read; restarting from zero"
-                );
-                0
-            }
-        };
-        let saved = match self.segments.load(id) {
-            Ok(SegmentLoad::Loaded(segments)) => segments,
-            Ok(SegmentLoad::Missing) => Vec::new(),
-            Ok(SegmentLoad::Corrupt) => {
-                tracing::warn!(id = %id, "segment state is corrupt; restarting from zero");
-                Vec::new()
-            }
-            Err(error) => {
-                tracing::warn!(
-                    id = %id,
-                    error = %format_error_chain(&error),
-                    "segment state could not be read; restarting from zero"
-                );
-                Vec::new()
-            }
-        };
-        let plan = resume_plan(&saved, file_len);
-        if plan.restart_all && !saved.is_empty() {
+        let ReadCheckpoint {
+            file_len,
+            plan,
+            has_saved_segments,
+        } = read_checkpoint(
+            self.segments.as_ref(),
+            self.storage.as_ref(),
+            id,
+            destination,
+        );
+        if plan.restart_all && has_saved_segments {
             return Some(self.restart(destination, id));
         }
-        let segments = if plan.restart_all {
-            Vec::new()
-        } else {
-            plan.segments
-        };
+        let segments = plan.segments;
         let resume_from = if segments.is_empty() {
             file_len
         } else {
@@ -78,6 +54,64 @@ impl ResumeSource for StoreCheckpoint {
             resume_from,
             segments,
         })
+    }
+}
+
+/// On-disk data used to choose a resume offset.
+pub(super) struct ReadCheckpoint {
+    pub(super) file_len: u64,
+    pub(super) plan: ResumePlan,
+    pub(super) has_saved_segments: bool,
+}
+
+/// Reads and validates a checkpoint without modifying the partial file.
+pub(super) fn read_checkpoint(
+    persistence: &dyn SegmentPersistence,
+    storage: &dyn StoragePort,
+    id: DownloadId,
+    destination: &Path,
+) -> ReadCheckpoint {
+    let saved = load_saved_segments(persistence, id).unwrap_or_default();
+    let file_len = match storage.len(destination) {
+        Ok(length) => length,
+        Err(StorageError::NotFound(_)) => 0,
+        Err(error) => {
+            tracing::warn!(
+                id = %id,
+                path = %destination.display(),
+                error = %format_error_chain(&error),
+                "resume length could not be read; using zero"
+            );
+            0
+        }
+    };
+    ReadCheckpoint {
+        file_len,
+        plan: resume_plan(&saved, file_len),
+        has_saved_segments: !saved.is_empty(),
+    }
+}
+
+/// Loads saved segments, preserving the distinction between empty and unavailable.
+pub(super) fn load_saved_segments(
+    persistence: &dyn SegmentPersistence,
+    id: DownloadId,
+) -> Option<Vec<Segment>> {
+    match persistence.load(id) {
+        Ok(SegmentLoad::Loaded(segments)) => Some(segments),
+        Ok(SegmentLoad::Missing) => None,
+        Ok(SegmentLoad::Corrupt) => {
+            tracing::warn!(id = %id, "segment checkpoint is corrupt");
+            None
+        }
+        Err(error) => {
+            tracing::warn!(
+                id = %id,
+                error = %format_error_chain(&error),
+                "segment checkpoint could not be read"
+            );
+            None
+        }
     }
 }
 
