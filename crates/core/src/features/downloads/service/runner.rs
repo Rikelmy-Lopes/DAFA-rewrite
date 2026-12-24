@@ -26,40 +26,11 @@ use crate::features::downloads::transfer::{
     ProgressListener, ProgressUpdate, SharedConcurrency, TransferEngine, TransferError,
     TransferOutcome, TransferRequest,
 };
-use crate::features::video_downloads::{VideoEngine, VideoError, VideoProgress, VideoRequest};
+use crate::features::video_downloads::{VideoError, VideoProgress, VideoRequest, VideoTransfer};
 use crate::ids::{DownloadId, IdSource};
 use crate::logging::{format_error_chain, redact_url};
 use crate::ports::fs::{StorageError, StoragePort};
 use crate::ports::net::{HttpError, HttpPort};
-
-pub(super) type VideoFuture<'a, T> =
-    std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, VideoError>> + Send + 'a>>;
-
-pub(super) trait VideoTransfer: Send + Sync {
-    fn transfer<'a>(
-        &'a self,
-        request: &'a VideoRequest,
-        cancel: &'a Arc<AtomicBool>,
-        progress: &'a (dyn Fn(VideoProgress) + Send + Sync),
-    ) -> VideoFuture<'a, u64>;
-
-    fn remove_staging(&self, id: DownloadId) -> VideoFuture<'_, ()>;
-}
-
-impl VideoTransfer for VideoEngine {
-    fn transfer<'a>(
-        &'a self,
-        request: &'a VideoRequest,
-        cancel: &'a Arc<AtomicBool>,
-        progress: &'a (dyn Fn(VideoProgress) + Send + Sync),
-    ) -> VideoFuture<'a, u64> {
-        Box::pin(VideoEngine::transfer(self, request, cancel, progress))
-    }
-
-    fn remove_staging(&self, id: DownloadId) -> VideoFuture<'_, ()> {
-        Box::pin(VideoEngine::remove_staging(self, id))
-    }
-}
 
 pub(super) struct Shared {
     pub(super) queue: Mutex<Queue>,
@@ -68,8 +39,7 @@ pub(super) struct Shared {
     pub(super) state: Arc<dyn DownloadStatePersistence>,
     pub(super) segments: Arc<dyn SegmentPersistence>,
     pub(super) engine: TransferEngine,
-    pub(super) video: Arc<VideoEngine>,
-    pub(super) video_transfer: Arc<dyn VideoTransfer>,
+    pub(super) video: Arc<dyn VideoTransfer>,
     pub(super) http: Arc<dyn HttpPort>,
     pub(super) storage: Arc<dyn StoragePort>,
     pub(super) probe: Arc<dyn FileProbe>,
@@ -192,7 +162,7 @@ impl Shared {
     }
 
     pub(super) async fn remove_video_staging(&self, id: DownloadId) {
-        if let Err(error) = self.video_transfer.remove_staging(id).await {
+        if let Err(error) = self.video.remove_staging(id).await {
             tracing::warn!(id = %id, %error, "video staging could not be removed");
         }
     }
@@ -808,7 +778,7 @@ async fn run_video(
     let update = |value| progress.video_update(request.id, elapsed, value);
     let downloaded = progress
         .shared
-        .video_transfer
+        .video
         .transfer(request, cancel, &update)
         .await
         .map_err(video_transfer_error)?;

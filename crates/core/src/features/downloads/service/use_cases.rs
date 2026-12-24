@@ -844,6 +844,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hls_inspection_returns_the_injected_error() {
+        let fixture = video_fixture();
+        let url = Url::parse("https://example.test/stream.m3u8").expect("URL");
+
+        let result = fixture.service.inspect_hls(&url, None).await;
+
+        assert!(matches!(result, Err(VideoError::Unsupported)));
+    }
+
+    #[tokio::test]
+    async fn dash_inspection_returns_the_injected_duration() {
+        let fixture = video_fixture();
+        let url = Url::parse("https://example.test/stream.mpd").expect("URL");
+
+        let duration = fixture
+            .service
+            .inspect_dash(&url, None)
+            .await
+            .expect("DASH");
+
+        assert_eq!(duration, VIDEO_OPTION.duration);
+    }
+
+    #[tokio::test]
+    async fn preview_returns_the_injected_video_options() {
+        let fixture = video_fixture();
+
+        let preview = fixture
+            .service
+            .preview("https://example.test/stream.mpd", Path::new("chosen"))
+            .await
+            .expect("video preview");
+
+        assert!(matches!(
+            preview.kind,
+            DownloadPreviewKind::Video { options, .. } if options == vec![VIDEO_OPTION]
+        ));
+    }
+
+    #[tokio::test]
+    async fn enqueue_uses_the_injected_video_size_estimate() {
+        let fixture = video_fixture();
+        let mut command = enqueue("https://example.test/stream.mpd");
+        command.mode = EnqueueMode::Hold;
+
+        fixture
+            .service
+            .apply(&command)
+            .await
+            .expect("enqueue video");
+
+        assert_eq!(
+            fixture.service.downloads()[0].total,
+            VIDEO_OPTION.estimated_bytes
+        );
+    }
+
+    #[tokio::test]
     async fn media_playlist_without_a_declared_height_still_has_a_video_preview() {
         let manifest = b"#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:1\n\
             #EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1,\npart.m4s\n#EXT-X-ENDLIST\n";

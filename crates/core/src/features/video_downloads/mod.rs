@@ -7,6 +7,7 @@ mod hls_inspection;
 mod keys;
 mod manifest;
 mod mux;
+mod ports;
 mod staging;
 
 use serde::{Deserialize, Serialize};
@@ -18,6 +19,7 @@ use crate::ports::net::{ByteRange, HttpError, HttpOrigin};
 pub use crate::manifest_format::VideoFormat;
 pub use engine::{VideoEngine, VideoProgress, VideoRequest};
 pub use hls_inspection::{HlsPlaylist, HlsRole};
+pub use ports::{VideoFuture, VideoTransfer};
 
 /// Video source and the resolution selected in the dialog.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

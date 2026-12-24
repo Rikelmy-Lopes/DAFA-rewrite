@@ -28,7 +28,7 @@ use crate::features::downloads::model::state::DownloadState;
 use crate::features::downloads::ports::DownloadStatePersistence;
 use crate::features::downloads::ports::{FileProbe, SegmentPersistence};
 use crate::features::downloads::service::checkpoint::StoreCheckpoint;
-use crate::features::downloads::service::runner::{counts_of, start_ready, Shared, VideoTransfer};
+use crate::features::downloads::service::runner::{counts_of, start_ready, Shared};
 use crate::features::downloads::transfer::{
     Pacing, ResumeSource, SegmentCheckpoint, TransferEngine,
 };
@@ -46,7 +46,7 @@ mod use_cases;
 #[cfg(test)]
 mod test_support;
 
-use crate::features::video_downloads::{VideoEngine, VideoOption, VideoSource};
+use crate::features::video_downloads::{VideoOption, VideoSource, VideoTransfer};
 pub use handlers::{command_ids, register_handlers};
 
 /// Ports and settings that the downloads service needs.
@@ -55,8 +55,8 @@ pub struct DownloadsPorts {
     pub state: Arc<dyn DownloadStatePersistence>,
     /// Segment persistence.
     pub segments: Arc<dyn SegmentPersistence>,
-    /// Directory for per-job video staging.
-    pub video_segments_dir: PathBuf,
+    /// Video inspection, option discovery, transfer and staging cleanup.
+    pub video: Arc<dyn VideoTransfer>,
     /// HTTP transport.
     pub http: Arc<dyn HttpPort>,
     /// Byte storage.
@@ -217,13 +217,6 @@ impl DownloadsService {
     /// Creates the service and wires the transfer engine to segment storage.
     #[must_use]
     pub fn new(ports: DownloadsPorts) -> Self {
-        Self::with_video_transfer(ports, None)
-    }
-
-    fn with_video_transfer(
-        ports: DownloadsPorts,
-        video_transfer: Option<Arc<dyn VideoTransfer>>,
-    ) -> Self {
         let checkpoint = Arc::new(StoreCheckpoint {
             segments: Arc::clone(&ports.segments),
             storage: Arc::clone(&ports.storage),
@@ -237,19 +230,13 @@ impl DownloadsService {
         .with_checkpoint(Arc::clone(&checkpoint) as Arc<dyn SegmentCheckpoint>)
         .with_resume(checkpoint as Arc<dyn ResumeSource>)
         .with_pacing(Arc::clone(&ports.bandwidth) as Arc<dyn Pacing>);
-        let video = Arc::new(VideoEngine::new(
-            ports.http.clone(),
-            ports.bandwidth.clone(),
-            ports.video_segments_dir,
-        ));
         let shared = Shared {
             queue: Mutex::new(Queue::new()),
             max_concurrent: AtomicU32::new(ports.max_concurrent.max(1)),
             state: ports.state,
             segments: ports.segments,
             engine,
-            video_transfer: video_transfer.unwrap_or_else(|| video.clone()),
-            video,
+            video: ports.video,
             http: ports.http,
             storage: ports.storage,
             probe: ports.probe,

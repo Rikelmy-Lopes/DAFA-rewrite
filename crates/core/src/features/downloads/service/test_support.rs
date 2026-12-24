@@ -4,13 +4,13 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use bytes::Bytes;
 use time::OffsetDateTime;
 use tokio::sync::{mpsc, Semaphore};
 use url::Url;
 
-use super::runner::VideoFuture;
 use super::*;
 use crate::clock::Clock;
 use crate::features::downloads::model::filename::{filename_from_url, FALLBACK_FILENAME};
@@ -19,10 +19,12 @@ use crate::features::downloads::model::segment::Segment;
 use crate::features::downloads::ports::{DownloadStatePersistence, FileProbe, SegmentPersistence};
 use crate::features::downloads::segment_store::SegmentLoad;
 use crate::features::downloads::state_store::RestoredDownloads;
-use crate::features::video_downloads::{VideoFormat, VideoProgress, VideoRequest};
+use crate::features::video_downloads::{
+    HlsPlaylist, VideoEngine, VideoError, VideoFormat, VideoFuture, VideoProgress, VideoRequest,
+};
 use crate::ports::fs::StorageError;
 use crate::ports::net::{
-    ByteRange, HeadResponse, HttpError, HttpFuture, HttpResponse, ResponseBody,
+    ByteRange, HeadResponse, HttpError, HttpFuture, HttpOrigin, HttpResponse, ResponseBody,
 };
 
 #[derive(Debug)]
@@ -477,8 +479,39 @@ pub(super) fn video_fixture() -> Fixture {
 struct MemoryVideo(Arc<MemoryStorage>);
 
 pub(super) const VIDEO_BYTES: &[u8] = b"muxed video";
+pub(super) const VIDEO_OPTION: VideoOption = VideoOption {
+    resolution: Some(720),
+    estimated_bytes: Some(8192),
+    duration: Some(Duration::from_secs(4)),
+};
 
 impl VideoTransfer for MemoryVideo {
+    fn inspect_hls<'a>(
+        &'a self,
+        _url: &'a Url,
+        _origin: Option<&'a HttpOrigin>,
+    ) -> VideoFuture<'a, HlsPlaylist> {
+        Box::pin(async { Err(VideoError::Unsupported) })
+    }
+
+    fn inspect_dash<'a>(
+        &'a self,
+        _url: &'a Url,
+        _origin: Option<&'a HttpOrigin>,
+    ) -> VideoFuture<'a, Option<Duration>> {
+        Box::pin(async { Ok(VIDEO_OPTION.duration) })
+    }
+
+    fn options<'a>(
+        &'a self,
+        _url: &'a Url,
+        _format: VideoFormat,
+        _origin: Option<&'a HttpOrigin>,
+        _variant: Option<&'a Url>,
+    ) -> VideoFuture<'a, Vec<VideoOption>> {
+        Box::pin(async { Ok(vec![VIDEO_OPTION]) })
+    }
+
     fn transfer<'a>(
         &'a self,
         request: &'a VideoRequest,
@@ -522,11 +555,21 @@ fn make_fixture(
     let storage = Arc::new(MemoryStorage::default());
     let probe = Arc::new(MemoryProbe::default());
     let events = Arc::new(EventBus::new(256));
-    let http_port: Arc<dyn HttpPort> = Arc::clone(&http) as Arc<dyn HttpPort>;
+    let http_port: Arc<dyn HttpPort> = http.clone();
+    let bandwidth = Arc::new(BandwidthGovernor::new(None));
+    let video: Arc<dyn VideoTransfer> = if fake_video {
+        Arc::new(MemoryVideo(storage.clone()))
+    } else {
+        Arc::new(VideoEngine::new(
+            Arc::clone(&http_port),
+            bandwidth.clone(),
+            PathBuf::from("video-segments"),
+        ))
+    };
     let ports = DownloadsPorts {
         state: Arc::clone(&state) as Arc<dyn DownloadStatePersistence>,
         segments: Arc::clone(&segments) as Arc<dyn SegmentPersistence>,
-        video_segments_dir: PathBuf::from("video-segments"),
+        video,
         http: http_port,
         storage: Arc::clone(&storage) as Arc<dyn StoragePort>,
         probe: Arc::clone(&probe) as Arc<dyn FileProbe>,
@@ -538,15 +581,10 @@ fn make_fixture(
         directory: PathBuf::from("downloads"),
         segment_count,
         max_concurrent,
-        bandwidth: Arc::new(BandwidthGovernor::new(None)),
-    };
-    let service = if fake_video {
-        DownloadsService::with_video_transfer(ports, Some(Arc::new(MemoryVideo(storage.clone()))))
-    } else {
-        DownloadsService::new(ports)
+        bandwidth,
     };
     Fixture {
-        service,
+        service: DownloadsService::new(ports),
         state,
         segments,
         storage,

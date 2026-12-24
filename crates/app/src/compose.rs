@@ -24,12 +24,13 @@ use dafa_core::features::settings::ports::{
 use dafa_core::features::settings::service::{
     register_handlers as register_settings_handlers, SettingsService,
 };
+use dafa_core::features::video_downloads::VideoEngine;
 use dafa_core::i18n::{Catalog, I18nError};
 use dafa_core::ids::UuidIdSource;
 use dafa_core::logging::format_error_chain;
 use dafa_core::paths::{AppPaths, PathError};
 use dafa_core::ports::fs::{StdFileSystem, StdStorage, StorageError};
-use dafa_core::ports::net::HttpError;
+use dafa_core::ports::net::{HttpError, HttpPort};
 use thiserror::Error;
 use tokio::runtime::{Builder, Runtime};
 
@@ -170,11 +171,17 @@ pub fn bootstrap() -> Result<Bootstrap, ComposeError> {
     let state_store =
         DownloadStateStore::new(Arc::clone(&file_system), paths.download_state_file());
     let segment_store = SegmentStateStore::new(Arc::clone(&file_system), paths.segments_dir());
+    let http: Arc<dyn HttpPort> = Arc::new(ReqwestHttp::new()?);
+    let video = Arc::new(VideoEngine::new(
+        Arc::clone(&http),
+        bandwidth.clone(),
+        paths.video_segments_dir(),
+    ));
     let downloads = Arc::new(DownloadsService::new(DownloadsPorts {
         state: Arc::new(state_store),
         segments: Arc::new(segment_store),
-        video_segments_dir: paths.video_segments_dir(),
-        http: Arc::new(ReqwestHttp::new()?),
+        video,
+        http,
         storage: Arc::new(StdStorage),
         probe: Arc::new(StdProbe),
         ids: Arc::new(UuidIdSource),
