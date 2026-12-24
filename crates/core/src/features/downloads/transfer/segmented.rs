@@ -15,7 +15,7 @@ use crate::features::downloads::transfer::{
     cancellable, Pacing, SegmentCheckpoint, SharedConcurrency, TransferError,
 };
 use crate::ids::DownloadId;
-use crate::ports::fs::StoragePort;
+use crate::ports::fs::{StorageError, StoragePort};
 use crate::ports::net::{ByteRange, HttpError, HttpPort, Representation};
 
 /// Default pause after a rate-limited segment before retrying queued work.
@@ -47,6 +47,12 @@ struct Checkpoint {
     state: Mutex<CheckpointState>,
 }
 
+#[derive(Clone, Copy)]
+enum FlushMode {
+    DirtyOnly,
+    Final,
+}
+
 impl Checkpoint {
     fn record(&self, segment: &Segment) {
         if let Ok(mut state) = self.state.lock() {
@@ -61,21 +67,54 @@ impl Checkpoint {
         }
     }
 
-    fn flush(&self) {
-        let Some(sink) = &self.sink else {
-            return;
-        };
-        let snapshot = {
-            let Ok(mut state) = self.state.lock() else {
-                return;
-            };
-            if !state.dirty {
-                return;
+    fn take_snapshot(&self) -> Option<Vec<Segment>> {
+        self.sink.as_ref()?;
+        let mut state = self.state.lock().ok()?;
+        if !state.dirty {
+            return None;
+        }
+        state.dirty = false;
+        Some(state.segments.clone())
+    }
+
+    async fn flush(
+        &self,
+        storage: &Arc<dyn StoragePort>,
+        destination: &Path,
+        mode: FlushMode,
+    ) -> Result<(), StorageError> {
+        // Writes recorded during sync belong to the next checkpoint.
+        let snapshot = self.take_snapshot();
+        if snapshot.is_none() && matches!(mode, FlushMode::DirtyOnly) {
+            return Ok(());
+        }
+        let retry_on_error = snapshot.is_some();
+        let storage = Arc::clone(storage);
+        let destination = destination.to_owned();
+        let sink = self.sink.clone();
+        let id = self.id;
+        let result = tokio::task::spawn_blocking(move || {
+            storage.sync(&destination)?;
+            if let (Some(sink), Some(snapshot)) = (sink, snapshot) {
+                sink.checkpoint(id, &snapshot);
             }
-            state.dirty = false;
-            state.segments.clone()
-        };
-        sink.checkpoint(self.id, &snapshot);
+            Ok(())
+        })
+        .await
+        .map_err(|error| StorageError::Io(format!("segment sync task failed: {error}")))
+        .and_then(|result| result);
+        if result.is_err() && retry_on_error {
+            if let Ok(mut state) = self.state.lock() {
+                state.dirty = true;
+            }
+        }
+        result
+    }
+
+    async fn flush_best_effort(&self, storage: &Arc<dyn StoragePort>, destination: &Path) {
+        if let Err(error) = self.flush(storage, destination, FlushMode::DirtyOnly).await {
+            tracing::warn!(id = %self.id, %error, "segment checkpoint sync failed");
+        }
     }
 }
 
@@ -276,7 +315,7 @@ pub async fn run(
             continue;
         }
         tokio::select! {
-            _ = ticker.tick() => checkpoint.flush(),
+            _ = ticker.tick() => checkpoint.flush_best_effort(&storage, &destination).await,
             result = active.join_next() => {
                 if result.is_some() {
                     concurrency.segment_finished();
@@ -332,14 +371,14 @@ pub async fn run(
         active.abort_all();
         while active.join_next().await.is_some() {}
         concurrency.set_running(0);
-        checkpoint.flush();
+        checkpoint.flush_best_effort(&storage, &destination).await;
         return Err(error);
     }
     concurrency.set_running(0);
     finished.sort_by_key(|segment| segment.index);
-    let synced = storage.sync(&destination);
-    checkpoint.flush();
-    synced?;
+    checkpoint
+        .flush(&storage, &destination, FlushMode::Final)
+        .await?;
     Ok(finished)
 }
 
@@ -452,19 +491,26 @@ mod tests {
     #[derive(Default)]
     struct RecordingSink {
         snapshots: Mutex<Vec<Vec<Segment>>>,
+        events: Arc<Mutex<Vec<&'static str>>>,
     }
 
     impl SegmentCheckpoint for RecordingSink {
         fn checkpoint(&self, _id: DownloadId, segments: &[Segment]) {
+            self.events.lock().expect("lock").push("save");
             self.snapshots.lock().expect("lock").push(segments.to_vec());
         }
     }
 
-    #[test]
-    fn records_coalesce_until_one_flush() {
+    #[tokio::test]
+    async fn records_coalesce_until_one_sync_then_save() {
         let first = Segment::new(0, ByteRange::new(0, 10));
         let second = Segment::new(1, ByteRange::new(10, 20));
         let sink = Arc::new(RecordingSink::default());
+        let storage: Arc<dyn StoragePort> = Arc::new(VecStorage {
+            events: Arc::clone(&sink.events),
+            ..VecStorage::default()
+        });
+        let destination = Path::new("download");
         let checkpoint = Checkpoint {
             id: DownloadId::from_uuid(uuid::Uuid::from_u128(1)),
             sink: Some(Arc::clone(&sink) as Arc<dyn SegmentCheckpoint>),
@@ -481,16 +527,61 @@ mod tests {
 
         assert!(sink.snapshots.lock().expect("lock").is_empty());
 
-        checkpoint.flush();
+        for _ in 0..2 {
+            checkpoint
+                .flush(&storage, destination, FlushMode::DirtyOnly)
+                .await
+                .expect("flush");
+        }
 
-        let snapshots = sink.snapshots.lock().expect("lock");
-        assert_eq!(snapshots.len(), 1);
-        assert_eq!(snapshots[0], vec![updated, second]);
-        drop(snapshots);
+        assert_eq!(
+            *sink.snapshots.lock().expect("lock"),
+            [vec![updated, second]]
+        );
+        assert_eq!(*sink.events.lock().expect("lock"), ["sync", "save"]);
+    }
 
-        checkpoint.flush();
+    #[tokio::test]
+    async fn failed_final_sync_keeps_previous_checkpoint_and_allows_retry() {
+        let segment = Segment::new(0, ByteRange::new(0, 10));
+        let sink = Arc::new(RecordingSink::default());
+        let fake = Arc::new(VecStorage::default());
+        let storage: Arc<dyn StoragePort> = fake.clone();
+        let destination = Path::new("download");
+        let checkpoint = Checkpoint {
+            id: DownloadId::from_uuid(uuid::Uuid::from_u128(1)),
+            sink: Some(sink.clone()),
+            state: Mutex::new(CheckpointState {
+                segments: vec![segment],
+                dirty: false,
+            }),
+        };
+        checkpoint.record(&segment);
+        checkpoint
+            .flush(&storage, destination, FlushMode::DirtyOnly)
+            .await
+            .expect("initial checkpoint");
 
-        assert_eq!(sink.snapshots.lock().expect("lock").len(), 1);
+        let mut complete = segment;
+        assert!(complete.advance(10));
+        checkpoint.record(&complete);
+        fake.fail_sync.store(true, Ordering::Relaxed);
+
+        assert!(checkpoint
+            .flush(&storage, destination, FlushMode::Final)
+            .await
+            .is_err());
+        assert_eq!(*sink.snapshots.lock().expect("lock"), [vec![segment]]);
+
+        fake.fail_sync.store(false, Ordering::Relaxed);
+        checkpoint
+            .flush(&storage, destination, FlushMode::DirtyOnly)
+            .await
+            .expect("retry checkpoint");
+        assert_eq!(
+            *sink.snapshots.lock().expect("lock"),
+            [vec![segment], vec![complete]]
+        );
     }
 
     use std::sync::atomic::AtomicUsize;
@@ -504,6 +595,8 @@ mod tests {
     #[derive(Default)]
     struct VecStorage {
         data: Mutex<Vec<u8>>,
+        events: Arc<Mutex<Vec<&'static str>>>,
+        fail_sync: AtomicBool,
     }
 
     impl StoragePort for VecStorage {
@@ -536,6 +629,10 @@ mod tests {
         }
 
         fn sync(&self, _path: &Path) -> Result<(), StorageError> {
+            self.events.lock().expect("lock").push("sync");
+            if self.fail_sync.load(Ordering::Relaxed) {
+                return Err(StorageError::Io("sync failed".to_owned()));
+            }
             Ok(())
         }
 
@@ -1041,8 +1138,8 @@ mod tests {
         assert!(matches!(result, Err(TransferError::Cancelled)));
     }
 
-    #[test]
-    fn rate_limited_segment_keeps_offset_and_pending_status() {
+    #[tokio::test]
+    async fn rate_limited_segment_keeps_offset_and_pending_status() {
         let mut segment = Segment::new(0, ByteRange::new(0, 10));
         segment.offset = 4;
         segment.status = SegmentStatus::Running;
@@ -1057,7 +1154,11 @@ mod tests {
         };
 
         let outcome = rate_limited(segment, &checkpoint);
-        checkpoint.flush();
+        let storage: Arc<dyn StoragePort> = Arc::new(VecStorage::default());
+        checkpoint
+            .flush(&storage, Path::new("download"), FlushMode::DirtyOnly)
+            .await
+            .expect("flush");
 
         let SegmentOutcome::RateLimited(requeued) = outcome else {
             panic!("expected rate limited outcome");

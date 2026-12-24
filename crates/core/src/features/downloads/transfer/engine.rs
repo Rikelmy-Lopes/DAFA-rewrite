@@ -24,6 +24,9 @@ use crate::logging::{format_error_chain, redact_url};
 use crate::ports::fs::StoragePort;
 use crate::ports::net::{HttpPort, Representation};
 
+const DEFAULT_PROGRESS_INTERVAL: time::Duration = time::Duration::milliseconds(250);
+const DEFAULT_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(2);
+
 /// Bounded retry policy with exponential backoff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetryPolicy {
@@ -132,10 +135,10 @@ impl TransferEngine {
             storage,
             events,
             clock,
-            progress_interval: time::Duration::milliseconds(250),
+            progress_interval: DEFAULT_PROGRESS_INTERVAL,
             retry: RetryPolicy::default(),
             checkpoint: None,
-            checkpoint_interval: Duration::from_secs(1),
+            checkpoint_interval: DEFAULT_CHECKPOINT_INTERVAL,
             resume: None,
             pacing: None,
             rate_limit_backoff: segmented::DEFAULT_RATE_LIMIT_BACKOFF,
