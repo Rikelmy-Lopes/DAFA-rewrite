@@ -21,6 +21,20 @@ pub enum HlsRole<'a> {
     Unknown,
 }
 
+impl HlsRole<'_> {
+    /// Returns whether File Finder can offer a download for this role.
+    #[must_use]
+    pub const fn is_downloadable(&self) -> bool {
+        !matches!(self, Self::Subtitles)
+    }
+
+    /// Returns whether the selected playlist should produce an audio-only download.
+    #[must_use]
+    pub const fn is_audio_only(&self) -> bool {
+        matches!(self, Self::Audio)
+    }
+}
+
 /// Parsed playlist metadata; never contains media or key bytes.
 pub struct HlsPlaylist {
     endpoint: Url,
@@ -199,6 +213,24 @@ mod tests {
             MASTER,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn only_subtitles_are_excluded_from_downloads() {
+        assert!(!HlsRole::Subtitles.is_downloadable());
+        assert!(HlsRole::Audio.is_downloadable());
+        assert!(HlsRole::Media(None).is_downloadable());
+        assert!(HlsRole::Master(None).is_downloadable());
+        assert!(HlsRole::Unknown.is_downloadable());
+    }
+
+    #[test]
+    fn only_audio_renditions_are_marked_audio_only() {
+        assert!(HlsRole::Audio.is_audio_only());
+        assert!(!HlsRole::Media(None).is_audio_only());
+        assert!(!HlsRole::Master(None).is_audio_only());
+        assert!(!HlsRole::Subtitles.is_audio_only());
+        assert!(!HlsRole::Unknown.is_audio_only());
     }
 
     #[test]

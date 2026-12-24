@@ -1,0 +1,255 @@
+//! Selection and caching of manifest inspections for the current scan.
+
+use std::{collections::btree_map::Entry, time::Duration};
+
+use url::Url;
+
+use crate::features::video_downloads::{HlsPlaylist, HlsRole, VideoSource};
+use crate::ports::net::HttpOrigin;
+
+use super::{FileScan, ManifestKind, ScanResults};
+
+const CONCURRENT_INSPECTIONS: usize = 4;
+
+/// An inspection reserved for execution by the caller.
+#[derive(Clone)]
+pub struct InspectionRequest {
+    sequence: u64,
+    url: Url,
+    kind: ManifestKind,
+    origin: Option<HttpOrigin>,
+}
+
+impl InspectionRequest {
+    /// Returns the manifest URL to inspect.
+    pub fn url(&self) -> &Url {
+        &self.url
+    }
+
+    /// Returns the manifest format to inspect.
+    pub fn kind(&self) -> ManifestKind {
+        self.kind
+    }
+
+    /// Returns the browser origin to use for inspection.
+    pub fn origin(&self) -> Option<&HttpOrigin> {
+        self.origin.as_ref()
+    }
+
+    fn matches(&self, results: &ScanResults) -> bool {
+        let url = self.url.as_str();
+        results.manifest_kind(url) == Some(self.kind)
+            && results.manifest_origin(url) == self.origin()
+    }
+}
+
+/// Metadata obtained by inspecting a manifest.
+pub enum ManifestInspection {
+    /// An inspected HLS playlist.
+    Hls(HlsPlaylist),
+    /// The duration declared by an inspected DASH manifest.
+    Dash(Duration),
+}
+
+pub(super) struct Inspection {
+    request: InspectionRequest,
+    result: Option<ManifestInspection>,
+}
+
+impl FileScan {
+    /// Reserves uninspected manifests up to the limit, counting tasks still running in the caller.
+    pub fn reserve_inspections(&mut self, running: usize) -> Vec<InspectionRequest> {
+        let Some(results) = self.merged.as_ref().or(self.results.as_ref()) else {
+            return Vec::new();
+        };
+        self.inspections
+            .retain(|_, entry| entry.request.matches(results));
+
+        let slots = CONCURRENT_INSPECTIONS.saturating_sub(running);
+        let mut requests = Vec::new();
+        for raw in &results.urls {
+            if requests.len() == slots {
+                break;
+            }
+            let Some(kind) = results.manifest_kind(raw) else {
+                continue;
+            };
+            if self.inspections.contains_key(raw) {
+                continue;
+            }
+            let Ok(url) = Url::parse(raw) else {
+                continue;
+            };
+            self.inspection_sequence = self.inspection_sequence.wrapping_add(1);
+            let request = InspectionRequest {
+                sequence: self.inspection_sequence,
+                url,
+                kind,
+                origin: results.manifest_origin(raw).cloned(),
+            };
+            self.inspections.insert(
+                raw.clone(),
+                Inspection {
+                    request: request.clone(),
+                    result: None,
+                },
+            );
+            requests.push(request);
+        }
+        requests
+    }
+
+    /// Records metadata only for a reservation that still matches the current scan.
+    pub fn complete_inspection(
+        &mut self,
+        request: InspectionRequest,
+        result: Option<ManifestInspection>,
+    ) {
+        let current = self
+            .results()
+            .is_some_and(|results| request.matches(results));
+        let Entry::Occupied(mut entry) = self.inspections.entry(request.url.into()) else {
+            return;
+        };
+        if entry.get().request.sequence != request.sequence {
+            return;
+        }
+        if current {
+            entry.get_mut().result = result;
+        } else {
+            // Let a manifest be inspected again if it returns to the scan.
+            entry.remove();
+        }
+    }
+
+    /// Returns the current manifest's inspected duration.
+    pub fn video_duration(&self, url: &str) -> Option<Duration> {
+        match self.current_inspection(self.inspections.get(url)?)? {
+            ManifestInspection::Hls(playlist) => playlist.duration(),
+            ManifestInspection::Dash(duration) => Some(*duration),
+        }
+    }
+
+    /// Returns the HLS role using only inspections that still match the scan.
+    pub fn hls_role(&self, url: &str) -> HlsRole<'_> {
+        HlsPlaylist::role(
+            url,
+            self.inspections
+                .get(url)
+                .and_then(|entry| self.hls_playlist(entry)),
+            self.inspections
+                .iter()
+                .filter_map(|(url, entry)| Some((url.as_str(), self.hls_playlist(entry)?))),
+        )
+    }
+
+    /// Builds a video source for a manifest selected in File Finder.
+    pub fn video_source(&self, url: &str) -> Option<VideoSource> {
+        let results = self.results()?;
+        let format = results.manifest_kind(url)?;
+        Some(VideoSource {
+            format,
+            resolution: None,
+            origin: results.manifest_origin(url).cloned(),
+            hls_variant: None,
+            audio_only: format == ManifestKind::Hls && self.hls_role(url).is_audio_only(),
+        })
+    }
+
+    fn current_inspection<'a>(&self, entry: &'a Inspection) -> Option<&'a ManifestInspection> {
+        if entry.request.matches(self.results()?) {
+            entry.result.as_ref()
+        } else {
+            None
+        }
+    }
+
+    fn hls_playlist<'a>(&self, entry: &'a Inspection) -> Option<&'a HlsPlaylist> {
+        match self.current_inspection(entry)? {
+            ManifestInspection::Hls(playlist) => Some(playlist),
+            ManifestInspection::Dash(_) => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::features::file_finder::ManifestCapture;
+
+    const URL: &str = "https://example.test/stream";
+    const DURATION: Duration = Duration::from_secs(30);
+
+    fn capture() -> ManifestCapture {
+        let mut capture = ManifestCapture::default();
+        capture.set_enabled(true);
+        capture.set_available(true);
+        capture.commit_document();
+        capture
+    }
+
+    #[test]
+    fn reserves_only_free_slots_and_does_not_repeat_attempts() {
+        let mut scan = FileScan::default();
+        let mut capture = capture();
+        let document = capture.document().unwrap();
+        for index in 0..5 {
+            capture.observe(document, &format!("{URL}/{index}.m3u8"), "");
+        }
+        scan.sync_manifests(&capture);
+
+        let first = scan.reserve_inspections(0);
+        assert_eq!(first.len(), 4);
+        assert!(scan.reserve_inspections(4).is_empty());
+        scan.complete_inspection(first.into_iter().next().unwrap(), None);
+        let next = scan.reserve_inspections(3);
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].url().path(), "/stream/4.m3u8");
+        assert!(scan.reserve_inspections(0).is_empty());
+    }
+
+    #[test]
+    fn changed_origin_invalidates_cached_metadata_and_rejects_old_completions() {
+        let mut scan = FileScan::default();
+        let mut capture = capture();
+        let document = capture.document().unwrap();
+        capture.observe(document, URL, "application/dash+xml");
+        scan.sync_manifests(&capture);
+        let old = scan.reserve_inspections(0).pop().unwrap();
+        scan.complete_inspection(old.clone(), Some(ManifestInspection::Dash(DURATION)));
+        assert_eq!(scan.video_duration(URL), Some(DURATION));
+
+        let origin = HttpOrigin::parse("https://player.example").unwrap();
+        capture.observe_with_origin(document, URL, "application/dash+xml", Some(origin.clone()));
+        scan.sync_manifests(&capture);
+        assert_eq!(scan.video_duration(URL), None);
+        let current = scan.reserve_inspections(0).pop().unwrap();
+        assert_eq!(current.origin(), Some(&origin));
+
+        scan.complete_inspection(old, Some(ManifestInspection::Dash(DURATION)));
+        assert_eq!(scan.video_duration(URL), None);
+        scan.complete_inspection(current, Some(ManifestInspection::Dash(DURATION)));
+        assert_eq!(scan.video_duration(URL), Some(DURATION));
+        assert_eq!(scan.video_source(URL).unwrap().origin, Some(origin));
+    }
+
+    #[test]
+    fn format_change_replaces_the_reservation_for_the_same_url() {
+        let mut scan = FileScan::default();
+        let mut capture = capture();
+        let document = capture.document().unwrap();
+        capture.observe(document, URL, "application/dash+xml");
+        scan.sync_manifests(&capture);
+        let old = scan.reserve_inspections(0).pop().unwrap();
+
+        capture.observe(document, URL, "application/vnd.apple.mpegurl");
+        scan.sync_manifests(&capture);
+        scan.complete_inspection(old, Some(ManifestInspection::Dash(DURATION)));
+
+        assert_eq!(scan.video_duration(URL), None);
+        assert_eq!(
+            scan.reserve_inspections(0).pop().unwrap().kind(),
+            ManifestKind::Hls
+        );
+    }
+}

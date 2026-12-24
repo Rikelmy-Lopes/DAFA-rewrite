@@ -191,10 +191,6 @@ fn show_result(
         .clicked()
 }
 
-fn is_downloadable(role: &HlsRole<'_>) -> bool {
-    !matches!(role, HlsRole::Subtitles)
-}
-
 fn hls_detail(view_model: &ViewModel, url: &str) -> (Option<String>, bool) {
     let role = view_model.hls_role(url);
     let key = match role {
@@ -209,21 +205,5 @@ fn hls_detail(view_model: &ViewModel, url: &str) -> (Option<String>, bool) {
     if let HlsRole::Master(Some(name)) = role {
         detail = detail.replace("{language}", name);
     }
-    (Some(detail), is_downloadable(&role))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn audio_only_hls_results_are_downloadable() {
-        assert!(is_downloadable(&HlsRole::Audio));
-        assert!(is_downloadable(&HlsRole::Media(None)));
-    }
-
-    #[test]
-    fn subtitles_only_hls_results_are_not_downloadable() {
-        assert!(!is_downloadable(&HlsRole::Subtitles));
-    }
+    (Some(detail), role.is_downloadable())
 }

@@ -1,16 +1,22 @@
 //! Headless scan scheduling and validation of candidates from browser documents.
 
 mod frame_targets;
+mod inspections;
 mod manifests;
 mod results;
 
 pub use crate::manifest_format::VideoFormat as ManifestKind;
 pub use frame_targets::FrameTargets;
+pub use inspections::{InspectionRequest, ManifestInspection};
 pub use manifests::{CaptureId, ManifestCapture, ManifestCaptureGap};
 pub use results::{DocumentFiles, ScanCoverage, ScanResults};
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
+use inspections::Inspection;
 use results::combine;
 
 const SCAN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -47,6 +53,8 @@ pub struct FileScan {
     results: Option<ScanResults>,
     merged: Option<ScanResults>,
     capture_version: Option<u64>,
+    inspections: BTreeMap<String, Inspection>,
+    inspection_sequence: u64,
 }
 
 impl FileScan {
@@ -55,6 +63,7 @@ impl FileScan {
         self.phase = None;
         self.scheduled = None;
         self.set_results(None);
+        self.inspections.clear();
     }
 
     /// Makes a scan due as soon as the adapter can dispatch it.

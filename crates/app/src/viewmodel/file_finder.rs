@@ -1,41 +1,28 @@
 //! File finder modal and preference intents.
 
 use std::{
-    collections::BTreeMap,
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use dafa_core::features::downloads::service::DownloadsService;
-use dafa_core::features::file_finder::{FileScan, ManifestKind, ScanResults};
+use dafa_core::features::file_finder::{
+    FileScan, InspectionRequest, ManifestInspection, ManifestKind, ScanResults,
+};
 use dafa_core::features::settings::commands::SetFileFinder;
 use dafa_core::features::settings::model::FileFinderSettings;
-use dafa_core::features::video_downloads::{HlsPlaylist, HlsRole, VideoFormat, VideoSource};
-use dafa_core::ports::net::HttpOrigin;
+use dafa_core::features::video_downloads::HlsRole;
 use tokio::{runtime::Handle, task::JoinSet};
-use url::Url;
 
 use super::ViewModel;
 
-type InspectionTask = (
-    String,
-    Option<HttpOrigin>,
-    Option<HlsPlaylist>,
-    Option<Duration>,
-);
+type InspectionTask = (InspectionRequest, Option<ManifestInspection>);
 
 pub(super) struct FileFinder {
     pub(super) settings: FileFinderSettings,
     pub(super) scan: FileScan,
     open: bool,
-    playlists: BTreeMap<String, Inspection>,
     inspections: JoinSet<InspectionTask>,
-}
-
-struct Inspection {
-    origin: Option<HttpOrigin>,
-    playlist: Option<HlsPlaylist>,
-    duration: Option<Duration>,
 }
 
 impl FileFinder {
@@ -44,7 +31,6 @@ impl FileFinder {
             settings,
             scan: FileScan::default(),
             open: false,
-            playlists: BTreeMap::new(),
             inspections: JoinSet::new(),
         }
     }
@@ -57,93 +43,54 @@ impl FileFinder {
 
     pub(super) fn reset(&mut self) {
         self.scan.reset();
-        self.playlists.clear();
         self.inspections = JoinSet::new();
     }
 
     fn poll_inspections(&mut self, service: &Arc<DownloadsService>, runtime: &Handle) {
-        const CONCURRENT_INSPECTIONS: usize = 4;
-
         while let Some(result) = self.inspections.try_join_next() {
             match result {
-                Ok((url, origin, playlist, duration)) => {
-                    if let Some(entry) = self.playlists.get_mut(&url).filter(|e| e.origin == origin)
-                    {
-                        entry.playlist = playlist;
-                        entry.duration = duration;
-                    }
+                Ok((request, result)) => {
+                    self.scan.complete_inspection(request, result);
                 }
                 Err(error) => tracing::warn!(%error, "manifest inspection task stopped"),
             }
         }
-        let Some(results) = self
-            .scan
-            .results()
-            .filter(|_| self.open && self.settings.videos)
-        else {
+        if !self.open || !self.settings.videos {
             return;
-        };
-        self.playlists.retain(|url, entry| {
-            matches!(
-                results.manifest_kind(url),
-                Some(ManifestKind::Hls | ManifestKind::Dash)
-            ) && results.manifest_origin(url) == entry.origin.as_ref()
-        });
-        for raw in &results.urls {
-            if self.inspections.len() >= CONCURRENT_INSPECTIONS {
-                break;
-            }
-            let Some(kind) = results.manifest_kind(raw) else {
-                continue;
-            };
-            if self.playlists.contains_key(raw) {
-                continue;
-            }
-            let Ok(url) = Url::parse(raw) else {
-                continue;
-            };
-            let origin = results.manifest_origin(raw).cloned();
-            self.playlists.insert(
-                raw.clone(),
-                Inspection {
-                    origin: origin.clone(),
-                    playlist: None,
-                    duration: None,
-                },
-            );
+        }
+        for request in self.scan.reserve_inspections(self.inspections.len()) {
             let service = Arc::clone(service);
-            let raw = raw.clone();
             self.inspections.spawn_on(
                 async move {
-                    let (playlist, duration) = match kind {
-                        ManifestKind::Hls => match service.inspect_hls(&url, origin.as_ref()).await
-                        {
-                            Ok(playlist) => {
-                                let duration = playlist.duration();
-                                (Some(playlist), duration)
-                            }
-                            Err(error) => {
-                                tracing::debug!(%error, "could not inspect HLS playlist");
-                                (None, None)
-                            }
-                        },
-                        ManifestKind::Dash => {
-                            let duration = service
-                                .inspect_dash(&url, origin.as_ref())
-                                .await
-                                .map_err(|error| {
-                                    tracing::debug!(%error, "could not inspect DASH manifest")
-                                })
-                                .ok()
-                                .flatten();
-                            (None, duration)
-                        }
-                    };
-                    (raw, origin, playlist, duration)
+                    let result = inspect_manifest(&service, &request).await;
+                    (request, result)
                 },
                 runtime,
             );
         }
+    }
+}
+
+async fn inspect_manifest(
+    service: &DownloadsService,
+    request: &InspectionRequest,
+) -> Option<ManifestInspection> {
+    let url = request.url();
+    let origin = request.origin();
+    match request.kind() {
+        ManifestKind::Hls => service
+            .inspect_hls(url, origin)
+            .await
+            .map_err(|error| tracing::debug!(%error, "could not inspect HLS playlist"))
+            .ok()
+            .map(ManifestInspection::Hls),
+        ManifestKind::Dash => service
+            .inspect_dash(url, origin)
+            .await
+            .map_err(|error| tracing::debug!(%error, "could not inspect DASH manifest"))
+            .ok()
+            .flatten()
+            .map(ManifestInspection::Dash),
     }
 }
 
@@ -212,35 +159,17 @@ impl ViewModel {
 
     /// Returns a manifest result's inspected media duration.
     pub fn video_duration(&self, url: &str) -> Option<Duration> {
-        self.browser
-            .finder
-            .playlists
-            .get(url)
-            .and_then(|entry| entry.duration)
+        self.browser.finder.scan.video_duration(url)
     }
 
     /// Returns an inspected HLS result's role and its verified master, when available.
     pub fn hls_role(&self, url: &str) -> HlsRole<'_> {
-        let playlists = &self.browser.finder.playlists;
-        HlsPlaylist::role(
-            url,
-            playlists.get(url).and_then(|entry| entry.playlist.as_ref()),
-            playlists
-                .iter()
-                .filter_map(|(url, entry)| Some((url.as_str(), entry.playlist.as_ref()?))),
-        )
+        self.browser.finder.scan.hls_role(url)
     }
 
     /// Opens the download dialog for the selected URL.
     pub fn download_found_file(&mut self, url: String) {
-        let source = self.file_scan_results().and_then(|results| {
-            let format = results.manifest_kind(&url)?;
-            Some(found_video_source(
-                format,
-                results.manifest_origin(&url).cloned(),
-                self.hls_role(&url),
-            ))
-        });
+        let source = self.browser.finder.scan.video_source(&url);
         self.close_file_finder();
         self.push_pending_with_title(url, source, self.browser.current_title.clone());
     }
@@ -253,38 +182,5 @@ impl ViewModel {
     /// Clears results when the native browser is removed.
     pub(crate) fn reset_file_finder(&mut self) {
         self.browser.finder.reset();
-    }
-}
-
-fn found_video_source(
-    format: VideoFormat,
-    origin: Option<HttpOrigin>,
-    role: HlsRole<'_>,
-) -> VideoSource {
-    VideoSource {
-        format,
-        resolution: None,
-        origin,
-        hls_variant: None,
-        audio_only: matches!(role, HlsRole::Audio),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn audio_rendition_results_are_marked_audio_only() {
-        let source = found_video_source(VideoFormat::Hls, None, HlsRole::Audio);
-
-        assert!(source.audio_only);
-    }
-
-    #[test]
-    fn video_results_are_not_marked_audio_only() {
-        let source = found_video_source(VideoFormat::Hls, None, HlsRole::Media(None));
-
-        assert!(!source.audio_only);
     }
 }
