@@ -33,6 +33,35 @@ use crate::logging::{format_error_chain, redact_url};
 use crate::ports::fs::{StorageError, StoragePort};
 use crate::ports::net::{HttpError, HttpPort};
 
+pub(super) type VideoFuture<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, VideoError>> + Send + 'a>>;
+
+pub(super) trait VideoTransfer: Send + Sync {
+    fn transfer<'a>(
+        &'a self,
+        request: &'a VideoRequest,
+        cancel: &'a Arc<AtomicBool>,
+        progress: &'a (dyn Fn(VideoProgress) + Send + Sync),
+    ) -> VideoFuture<'a, u64>;
+
+    fn remove_staging(&self, id: DownloadId) -> VideoFuture<'_, ()>;
+}
+
+impl VideoTransfer for VideoEngine {
+    fn transfer<'a>(
+        &'a self,
+        request: &'a VideoRequest,
+        cancel: &'a Arc<AtomicBool>,
+        progress: &'a (dyn Fn(VideoProgress) + Send + Sync),
+    ) -> VideoFuture<'a, u64> {
+        Box::pin(VideoEngine::transfer(self, request, cancel, progress))
+    }
+
+    fn remove_staging(&self, id: DownloadId) -> VideoFuture<'_, ()> {
+        Box::pin(VideoEngine::remove_staging(self, id))
+    }
+}
+
 pub(super) struct Shared {
     pub(super) queue: Mutex<Queue>,
     // Access under the queue lock to keep limit changes ordered with admission.
@@ -40,7 +69,8 @@ pub(super) struct Shared {
     pub(super) state: Arc<dyn DownloadStatePersistence>,
     pub(super) segments: Arc<dyn SegmentPersistence>,
     pub(super) engine: TransferEngine,
-    pub(super) video: VideoEngine,
+    pub(super) video: Arc<VideoEngine>,
+    pub(super) video_transfer: Arc<dyn VideoTransfer>,
     pub(super) http: Arc<dyn HttpPort>,
     pub(super) storage: Arc<dyn StoragePort>,
     pub(super) probe: Arc<dyn FileProbe>,
@@ -163,7 +193,7 @@ impl Shared {
     }
 
     pub(super) async fn remove_video_staging(&self, id: DownloadId) {
-        if let Err(error) = self.video.remove_staging(id).await {
+        if let Err(error) = self.video_transfer.remove_staging(id).await {
             tracing::warn!(id = %id, %error, "video staging could not be removed");
         }
     }
@@ -787,7 +817,7 @@ async fn run_video(
     let update = |value| progress.video_update(request.id, elapsed, value);
     let downloaded = progress
         .shared
-        .video
+        .video_transfer
         .transfer(request, cancel, &update)
         .await
         .map_err(video_transfer_error)?;
@@ -932,6 +962,7 @@ mod tests {
     use crate::features::downloads::commands::{
         CancelDownload, EnqueueMode, PauseDownload, SetDownloadBandwidthLimit,
     };
+    use crate::features::downloads::model::filename::part_path;
     use crate::features::downloads::service::test_support::*;
     use crate::ports::net::HttpError;
 
@@ -949,6 +980,62 @@ mod tests {
             "video transfer failed: could not read video segment at https://example.test/segment.m4s: unexpected status: 403"
         );
     }
+
+    #[tokio::test]
+    async fn video_completion_publishes_the_partial() {
+        let fixture = video_fixture();
+        let destination = PathBuf::from("downloads").join("watch.mp4");
+
+        fixture
+            .service
+            .apply(&enqueue_video())
+            .await
+            .expect("enqueue");
+        fixture.service.wait_for_idle().await;
+
+        assert_eq!(
+            fixture.service.downloads()[0].state,
+            DownloadState::Completed
+        );
+        assert_eq!(
+            fixture.storage.contents(&destination).as_deref(),
+            Some(VIDEO_BYTES)
+        );
+        assert!(fixture.storage.contents(&part_path(&destination)).is_none());
+    }
+
+    #[tokio::test]
+    async fn video_rename_failure_keeps_the_partial_and_existing_destination() {
+        let fixture = video_fixture();
+        let destination = PathBuf::from("downloads").join("watch.mp4");
+        fixture
+            .storage
+            .write_at(&destination, 0, b"existing")
+            .expect("write destination");
+
+        fixture
+            .service
+            .apply(&enqueue_video())
+            .await
+            .expect("enqueue");
+        fixture.service.wait_for_idle().await;
+
+        let view = &fixture.service.downloads()[0];
+        assert_eq!(view.state, DownloadState::Failed);
+        assert_eq!(view.last_error.as_deref(), Some("errors.download.storage"));
+        assert_eq!(
+            fixture.storage.contents(&destination).as_deref(),
+            Some(b"existing".as_slice())
+        );
+        assert_eq!(
+            fixture
+                .storage
+                .contents(&part_path(&destination))
+                .as_deref(),
+            Some(VIDEO_BYTES)
+        );
+    }
+
     #[tokio::test]
     async fn running_download_reports_live_progress() {
         let (signal, mut first_chunk) = mpsc::unbounded_channel();

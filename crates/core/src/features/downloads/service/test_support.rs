@@ -10,6 +10,7 @@ use time::OffsetDateTime;
 use tokio::sync::{mpsc, Semaphore};
 use url::Url;
 
+use super::runner::VideoFuture;
 use super::*;
 use crate::clock::Clock;
 use crate::features::downloads::model::filename::{filename_from_url, FALLBACK_FILENAME};
@@ -18,6 +19,7 @@ use crate::features::downloads::model::segment::Segment;
 use crate::features::downloads::ports::{DownloadStatePersistence, FileProbe, SegmentPersistence};
 use crate::features::downloads::segment_store::SegmentLoad;
 use crate::features::downloads::state_store::RestoredDownloads;
+use crate::features::video_downloads::{VideoFormat, VideoProgress, VideoRequest};
 use crate::ports::fs::StorageError;
 use crate::ports::net::{
     ByteRange, HeadResponse, HttpError, HttpFuture, HttpResponse, ResponseBody,
@@ -457,6 +459,55 @@ pub(super) fn fixture_with_segment_count(
     max_concurrent: u32,
     segment_count: u32,
 ) -> Fixture {
+    make_fixture(http, max_concurrent, segment_count, false)
+}
+
+pub(super) fn video_fixture() -> Fixture {
+    make_fixture(MemoryHttp::new(Vec::new()), 1, 1, true)
+}
+
+struct MemoryVideo(Arc<MemoryStorage>);
+
+pub(super) const VIDEO_BYTES: &[u8] = b"muxed video";
+
+impl VideoTransfer for MemoryVideo {
+    fn transfer<'a>(
+        &'a self,
+        request: &'a VideoRequest,
+        _cancel: &'a Arc<AtomicBool>,
+        _progress: &'a (dyn Fn(VideoProgress) + Send + Sync),
+    ) -> VideoFuture<'a, u64> {
+        Box::pin(async move {
+            self.0
+                .write_at(&request.output, 0, VIDEO_BYTES)
+                .expect("write video partial");
+            Ok(VIDEO_BYTES.len() as u64)
+        })
+    }
+
+    fn remove_staging(&self, _id: DownloadId) -> VideoFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+pub(super) fn enqueue_video() -> EnqueueDownload {
+    let mut command = enqueue("https://example.test/watch");
+    command.video = Some(VideoSource {
+        format: VideoFormat::Dash,
+        resolution: Some(720),
+        origin: None,
+        hls_variant: None,
+        audio_only: false,
+    });
+    command
+}
+
+fn make_fixture(
+    http: MemoryHttp,
+    max_concurrent: u32,
+    segment_count: u32,
+    fake_video: bool,
+) -> Fixture {
     let http = Arc::new(http);
     let state = Arc::new(MemoryState::default());
     let segments = Arc::new(MemorySegments::default());
@@ -464,7 +515,7 @@ pub(super) fn fixture_with_segment_count(
     let probe = Arc::new(MemoryProbe::default());
     let events = Arc::new(EventBus::new(256));
     let http_port: Arc<dyn HttpPort> = Arc::clone(&http) as Arc<dyn HttpPort>;
-    let service = DownloadsService::new(DownloadsPorts {
+    let ports = DownloadsPorts {
         state: Arc::clone(&state) as Arc<dyn DownloadStatePersistence>,
         segments: Arc::clone(&segments) as Arc<dyn SegmentPersistence>,
         video_segments_dir: PathBuf::from("video-segments"),
@@ -480,7 +531,12 @@ pub(super) fn fixture_with_segment_count(
         segment_count,
         max_concurrent,
         bandwidth: Arc::new(BandwidthGovernor::new(None)),
-    });
+    };
+    let service = if fake_video {
+        DownloadsService::with_video_transfer(ports, Some(Arc::new(MemoryVideo(storage.clone()))))
+    } else {
+        DownloadsService::new(ports)
+    };
     Fixture {
         service,
         state,

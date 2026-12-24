@@ -28,7 +28,7 @@ use crate::features::downloads::model::state::DownloadState;
 use crate::features::downloads::ports::DownloadStatePersistence;
 use crate::features::downloads::ports::{FileProbe, SegmentPersistence};
 use crate::features::downloads::service::checkpoint::StoreCheckpoint;
-use crate::features::downloads::service::runner::{counts_of, start_ready, Shared};
+use crate::features::downloads::service::runner::{counts_of, start_ready, Shared, VideoTransfer};
 use crate::features::downloads::transfer::{
     Pacing, ResumeSource, SegmentCheckpoint, TransferEngine,
 };
@@ -216,6 +216,13 @@ impl DownloadsService {
     /// Creates the service and wires the transfer engine to segment storage.
     #[must_use]
     pub fn new(ports: DownloadsPorts) -> Self {
+        Self::with_video_transfer(ports, None)
+    }
+
+    fn with_video_transfer(
+        ports: DownloadsPorts,
+        video_transfer: Option<Arc<dyn VideoTransfer>>,
+    ) -> Self {
         let checkpoint = Arc::new(StoreCheckpoint {
             segments: Arc::clone(&ports.segments),
             storage: Arc::clone(&ports.storage),
@@ -229,17 +236,18 @@ impl DownloadsService {
         .with_checkpoint(Arc::clone(&checkpoint) as Arc<dyn SegmentCheckpoint>)
         .with_resume(checkpoint as Arc<dyn ResumeSource>)
         .with_pacing(Arc::clone(&ports.bandwidth) as Arc<dyn Pacing>);
-        let video = VideoEngine::new(
+        let video = Arc::new(VideoEngine::new(
             ports.http.clone(),
             ports.bandwidth.clone(),
             ports.video_segments_dir,
-        );
+        ));
         let shared = Shared {
             queue: Mutex::new(Queue::new()),
             max_concurrent: AtomicU32::new(ports.max_concurrent.max(1)),
             state: ports.state,
             segments: ports.segments,
             engine,
+            video_transfer: video_transfer.unwrap_or_else(|| video.clone()),
             video,
             http: ports.http,
             storage: ports.storage,
