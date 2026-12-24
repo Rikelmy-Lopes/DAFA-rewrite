@@ -7,10 +7,6 @@ use dafa_core::clock::SystemClock;
 use dafa_core::dispatch::event_bus::DEFAULT_EVENT_CAPACITY;
 use dafa_core::dispatch::{Dispatcher, EventBus};
 use dafa_core::features::browser::history::{BrowserHistory, JsonHistoryStore};
-use dafa_core::features::browser::ports::DownloadSink;
-use dafa_core::features::browser::service::{
-    register_handlers as register_browser_handlers, BrowserService,
-};
 use dafa_core::features::downloads::bandwidth::BandwidthGovernor;
 use dafa_core::features::downloads::http_adapter::ReqwestHttp;
 use dafa_core::features::downloads::ports::FileProbe;
@@ -227,15 +223,6 @@ pub fn bootstrap() -> Result<Bootstrap, ComposeError> {
             "browser history could not be restored"
         );
     }
-
-    let sink: Arc<dyn DownloadSink> = Arc::clone(&downloads) as Arc<dyn DownloadSink>;
-    let browser = Arc::new(BrowserService::new(
-        sink,
-        Arc::clone(&events),
-        None,
-        Arc::new(SystemClock),
-    ));
-    register_browser_handlers(&dispatcher, browser);
 
     let view_model = ViewModelDeps {
         dispatcher,
