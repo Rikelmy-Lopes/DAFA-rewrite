@@ -10,7 +10,9 @@ use crate::features::settings::commands::{
     SetSegmentCount, SetShowLibraryLogs, SetTheme, SetWebviewEnabled,
 };
 use crate::features::settings::events::{ConfigWarning, SettingsChanged};
-use crate::features::settings::model::{Config, ConfigError, SettingsSnapshot};
+use crate::features::settings::model::{
+    valid_max_concurrent_downloads, valid_segment_count, Config, ConfigError, SettingsSnapshot,
+};
 use crate::features::settings::ports::{
     ConcurrencyLimitSink, ConfigLoad, ConfigStore, LogLevelSink, SegmentCountSink, SpeedLimitSink,
 };
@@ -194,7 +196,7 @@ fn apply_to_config(
         config.theme = command.theme;
         Ok(ConfigChanges::default())
     } else if let Some(command) = any.downcast_ref::<SetMaxConcurrentDownloads>() {
-        if command.value == 0 {
+        if !valid_max_concurrent_downloads(command.value) {
             return Err(rejected(
                 "max_concurrent_downloads",
                 "errors.config.invalid_value",
@@ -212,7 +214,7 @@ fn apply_to_config(
             ..ConfigChanges::default()
         })
     } else if let Some(command) = any.downcast_ref::<SetSegmentCount>() {
-        if command.value == 0 {
+        if !valid_segment_count(command.value) {
             return Err(rejected("segment_count", "errors.config.invalid_value"));
         }
         config.segment_count = command.value;

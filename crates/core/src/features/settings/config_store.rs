@@ -6,7 +6,9 @@ use std::sync::Arc;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
-use crate::features::settings::model::{Config, ConfigError, CONFIG_VERSION};
+use crate::features::settings::model::{
+    valid_max_concurrent_downloads, valid_segment_count, Config, ConfigError, CONFIG_VERSION,
+};
 use crate::features::settings::ports::{ConfigLoad, ConfigStore, ConfigWarningKind};
 use crate::ports::fs::FileSystem;
 
@@ -135,7 +137,7 @@ pub fn parse_config(text: &str) -> ConfigLoad {
             &mut warnings,
         ),
     };
-    let config = enforce_positive_fields(config, &defaults, &mut warnings);
+    let config = apply_field_constraints(config, &defaults, &mut warnings);
     ConfigLoad { config, warnings }
 }
 
@@ -163,7 +165,7 @@ fn take<T: DeserializeOwned + Clone>(
     }
 }
 
-fn enforce_positive_fields(
+fn apply_field_constraints(
     mut config: Config,
     defaults: &Config,
     warnings: &mut Vec<ConfigWarningKind>,
@@ -172,13 +174,13 @@ fn enforce_positive_fields(
         config.locale.clone_from(&defaults.locale);
         warnings.push(ConfigWarningKind::InvalidField("locale".to_owned()));
     }
-    if config.max_concurrent_downloads == 0 {
+    if !valid_max_concurrent_downloads(config.max_concurrent_downloads) {
         config.max_concurrent_downloads = defaults.max_concurrent_downloads;
         warnings.push(ConfigWarningKind::InvalidField(
             "max_concurrent_downloads".to_owned(),
         ));
     }
-    if config.segment_count == 0 {
+    if !valid_segment_count(config.segment_count) {
         config.segment_count = defaults.segment_count;
         warnings.push(ConfigWarningKind::InvalidField("segment_count".to_owned()));
     }
@@ -194,6 +196,34 @@ mod tests {
     use crate::features::settings::model::{FileFinderSettings, LogLevel, Theme};
     use crate::ports::fs::FsError;
     use std::num::NonZeroU32;
+
+    #[test]
+    fn counts_above_32_fall_back_to_defaults_with_warnings() {
+        let loaded =
+            parse_config(r#"{"version":1,"max_concurrent_downloads":33,"segment_count":33}"#);
+        let defaults = Config::default();
+
+        assert_eq!(
+            loaded.config.max_concurrent_downloads,
+            defaults.max_concurrent_downloads
+        );
+        assert_eq!(loaded.config.segment_count, defaults.segment_count);
+        assert!(loaded.warnings.contains(&ConfigWarningKind::InvalidField(
+            "max_concurrent_downloads".to_owned()
+        )));
+        assert!(loaded
+            .warnings
+            .contains(&ConfigWarningKind::InvalidField("segment_count".to_owned())));
+    }
+
+    #[test]
+    fn counts_of_32_are_preserved() {
+        let loaded =
+            parse_config(r#"{"version":1,"max_concurrent_downloads":32,"segment_count":32}"#);
+
+        assert_eq!(loaded.config.max_concurrent_downloads, 32);
+        assert_eq!(loaded.config.segment_count, 32);
+    }
 
     #[derive(Debug, Default)]
     struct RecordingFileSystem {

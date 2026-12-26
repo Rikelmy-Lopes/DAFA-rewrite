@@ -164,7 +164,7 @@ impl Config {
         if self.locale.is_empty() {
             return Err(invalid("locale", "errors.config.invalid_value"));
         }
-        if self.max_concurrent_downloads == 0 {
+        if !valid_max_concurrent_downloads(self.max_concurrent_downloads) {
             return Err(invalid(
                 "max_concurrent_downloads",
                 "errors.config.invalid_value",
@@ -188,6 +188,16 @@ impl Config {
             show_library_logs: self.show_library_logs,
         }
     }
+}
+
+/// Returns whether a concurrent download limit is within the supported range.
+pub(super) fn valid_max_concurrent_downloads(value: u32) -> bool {
+    (1..=32).contains(&value)
+}
+
+/// Returns whether a segment count is within the supported range.
+pub(super) fn valid_segment_count(value: u32) -> bool {
+    (1..=32).contains(&value)
 }
 
 /// Plain data view of the configuration for the UI.
@@ -291,6 +301,12 @@ mod tests {
         let decoded: Config = serde_json::from_str("{}").expect("deserializes");
 
         assert_eq!(decoded, Config::default());
+    }
+
+    #[test]
+    fn segment_count_must_be_positive() {
+        assert!(!valid_segment_count(0));
+        assert!(valid_segment_count(1));
     }
 
     #[test]
