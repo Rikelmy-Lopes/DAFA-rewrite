@@ -200,7 +200,7 @@ mod tests {
             Some(b"hel".to_vec())
         );
 
-        *fixture.storage.fail_writes.lock().expect("lock") = true;
+        *fixture.storage.hooks.fail_writes.lock().expect("lock") = true;
         gate.add_permits(1);
         fixture.service.wait_for_idle().await;
         assert_eq!(
@@ -209,7 +209,7 @@ mod tests {
         );
         assert!(fixture.storage.contents(&part_destination()).is_some());
 
-        *fixture.storage.fail_writes.lock().expect("lock") = false;
+        *fixture.storage.hooks.fail_writes.lock().expect("lock") = false;
         fixture.http.succeed();
         fixture
             .service
@@ -369,12 +369,7 @@ mod tests {
         let mut queue = Queue::new();
         queue.add(download);
         *fixture.state.queue.lock().expect("lock") = Some(queue);
-        fixture
-            .storage
-            .files
-            .lock()
-            .expect("lock")
-            .insert(part_destination(), b"hel".to_vec());
+        fixture.storage.seed(part_destination(), b"hel".to_vec());
 
         fixture.service.restore().expect("restore");
         fixture
@@ -416,12 +411,7 @@ mod tests {
         let mut queue = Queue::new();
         queue.add(download);
         *fixture.state.queue.lock().expect("lock") = Some(queue);
-        fixture
-            .storage
-            .files
-            .lock()
-            .expect("lock")
-            .insert(part_destination(), b"h".to_vec());
+        fixture.storage.seed(part_destination(), b"h".to_vec());
 
         fixture.service.restore().expect("restore");
         fixture
@@ -498,12 +488,7 @@ mod tests {
             .lock()
             .expect("lock")
             .insert(id, segments);
-        fixture
-            .storage
-            .files
-            .lock()
-            .expect("lock")
-            .insert(part_destination(), part);
+        fixture.storage.seed(part_destination(), part);
 
         let report = fixture.service.restore().expect("restore");
 
@@ -548,10 +533,7 @@ mod tests {
         *fixture.http.etag.lock().expect("lock") = Some("\"replacement\"");
         fixture
             .storage
-            .files
-            .lock()
-            .expect("lock")
-            .insert(part_destination(), vec![b'X'; RESTART_DATA.len()]);
+            .seed(part_destination(), vec![b'X'; RESTART_DATA.len()]);
 
         fixture
             .service
@@ -594,10 +576,7 @@ mod tests {
         *fixture.http.etag.lock().expect("lock") = None;
         fixture
             .storage
-            .files
-            .lock()
-            .expect("lock")
-            .insert(part_destination(), vec![b'X'; RESTART_DATA.len()]);
+            .seed(part_destination(), vec![b'X'; RESTART_DATA.len()]);
 
         fixture
             .service

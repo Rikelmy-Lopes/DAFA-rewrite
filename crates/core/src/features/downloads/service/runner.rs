@@ -1321,7 +1321,12 @@ mod tests {
     #[tokio::test]
     async fn unsupported_publication_fails_before_requesting_the_body() {
         let fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 1);
-        *fixture.storage.fail_publication_check.lock().expect("lock") = true;
+        *fixture
+            .storage
+            .hooks
+            .fail_publication_check
+            .lock()
+            .expect("lock") = true;
 
         fixture
             .service
@@ -1351,12 +1356,7 @@ mod tests {
             .await
             .expect("enqueue");
         first_chunk.recv().await.expect("first chunk");
-        fixture
-            .storage
-            .files
-            .lock()
-            .expect("lock")
-            .insert(destination(), b"final".to_vec());
+        fixture.storage.seed(destination(), b"final".to_vec());
 
         gate.add_permits(1);
         fixture.service.wait_for_idle().await;

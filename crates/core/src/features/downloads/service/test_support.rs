@@ -19,6 +19,7 @@ use crate::features::downloads::model::segment::Segment;
 use crate::features::downloads::ports::{DownloadStatePersistence, FileProbe, SegmentPersistence};
 use crate::features::downloads::segment_store::SegmentLoad;
 use crate::features::downloads::state_store::RestoredDownloads;
+use crate::features::downloads::test_storage::{self, StorageHooks, StorageOperation};
 use crate::features::video_downloads::{
     HlsPlaylist, VideoEngine, VideoError, VideoFormat, VideoFuture, VideoProgress, VideoRequest,
 };
@@ -99,114 +100,29 @@ impl SegmentPersistence for MemorySegments {
     }
 }
 
+pub(super) type MemoryStorage = test_storage::MemoryStorage<ServiceStorageHooks>;
+
 #[derive(Debug, Default)]
-pub(super) struct MemoryStorage {
-    pub(super) files: Mutex<HashMap<PathBuf, Vec<u8>>>,
+pub(super) struct ServiceStorageHooks {
     pub(super) fail_writes: Mutex<bool>,
     pub(super) fail_publication_check: Mutex<bool>,
 }
 
-impl MemoryStorage {
-    pub(super) fn contents(&self, path: &Path) -> Option<Vec<u8>> {
-        self.files.lock().expect("lock").get(path).cloned()
-    }
-}
-
-impl StoragePort for MemoryStorage {
-    fn check_publication(&self, _output: &Path) -> Result<(), StorageError> {
-        if *self.fail_publication_check.lock().expect("lock") {
-            return Err(StorageError::Io("publication unsupported".to_owned()));
+impl StorageHooks for ServiceStorageHooks {
+    fn before(&self, operation: StorageOperation) -> Result<(), StorageError> {
+        match operation {
+            StorageOperation::CheckPublication
+                if *self.fail_publication_check.lock().expect("lock") =>
+            {
+                Err(StorageError::Io("publication unsupported".to_owned()))
+            }
+            StorageOperation::WriteAt | StorageOperation::Append
+                if *self.fail_writes.lock().expect("lock") =>
+            {
+                Err(StorageError::Io("disk full".to_owned()))
+            }
+            _ => Ok(()),
         }
-        Ok(())
-    }
-
-    fn preallocate(&self, path: &Path, size: u64) -> Result<(), StorageError> {
-        let mut files = self.files.lock().expect("lock");
-        let buffer = files
-            .entry(path.to_path_buf())
-            .or_insert_with(|| vec![0; usize::try_from(size).expect("fits")]);
-        buffer.resize(usize::try_from(size).expect("fits"), 0);
-        Ok(())
-    }
-
-    fn writer(
-        &self,
-        path: &Path,
-    ) -> Result<Box<dyn crate::ports::fs::OffsetWriter + '_>, StorageError> {
-        Ok(Box::new(crate::ports::fs::PortWriter::new(self, path)))
-    }
-
-    fn write_at(&self, path: &Path, offset: u64, data: &[u8]) -> Result<(), StorageError> {
-        if *self.fail_writes.lock().expect("lock") {
-            return Err(StorageError::Io("disk full".to_owned()));
-        }
-        let mut files = self.files.lock().expect("lock");
-        let buffer = files.entry(path.to_path_buf()).or_default();
-        let start = usize::try_from(offset).expect("fits");
-        let end = start + data.len();
-        if buffer.len() < end {
-            buffer.resize(end, 0);
-        }
-        buffer[start..end].copy_from_slice(data);
-        Ok(())
-    }
-
-    fn append(&self, path: &Path, data: &[u8]) -> Result<(), StorageError> {
-        if *self.fail_writes.lock().expect("lock") {
-            return Err(StorageError::Io("disk full".to_owned()));
-        }
-        self.files
-            .lock()
-            .expect("lock")
-            .entry(path.to_path_buf())
-            .or_default()
-            .extend_from_slice(data);
-        Ok(())
-    }
-
-    fn sync(&self, _path: &Path) -> Result<(), StorageError> {
-        Ok(())
-    }
-
-    fn truncate(&self, path: &Path, size: u64) -> Result<(), StorageError> {
-        let mut files = self.files.lock().expect("lock");
-        let buffer = files.entry(path.to_path_buf()).or_default();
-        buffer.resize(usize::try_from(size).expect("fits"), 0);
-        Ok(())
-    }
-
-    fn rename_no_replace(&self, from: &Path, to: &Path) -> Result<(), StorageError> {
-        let mut files = self.files.lock().expect("lock");
-        if files.contains_key(to) {
-            return Err(StorageError::AlreadyExists(format!(
-                "rename {} to {} fails because the target exists",
-                from.display(),
-                to.display()
-            )));
-        }
-        let contents = files.remove(from).ok_or_else(|| {
-            StorageError::NotFound(format!(
-                "rename source {} to target {}",
-                from.display(),
-                to.display()
-            ))
-        })?;
-        files.insert(to.to_path_buf(), contents);
-        Ok(())
-    }
-
-    fn delete(&self, path: &Path) -> Result<(), StorageError> {
-        self.files.lock().expect("lock").remove(path);
-        Ok(())
-    }
-
-    fn len(&self, path: &Path) -> Result<u64, StorageError> {
-        self.files
-            .lock()
-            .expect("lock")
-            .get(path)
-            .map(|data| u64::try_from(data.len()).expect("fits"))
-            .ok_or_else(|| StorageError::NotFound(path.display().to_string()))
     }
 }
 

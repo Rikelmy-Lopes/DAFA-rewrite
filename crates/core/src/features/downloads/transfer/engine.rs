@@ -523,6 +523,7 @@ mod tests {
     use super::*;
     use crate::clock::Clock;
     use crate::features::downloads::model::segment::SegmentStatus;
+    use crate::features::downloads::test_storage::{self, StorageHooks, StorageOperation};
     use crate::features::downloads::transfer::ResumeState;
     use crate::ports::fs::StorageError;
     use crate::ports::net::{
@@ -538,116 +539,31 @@ mod tests {
         }
     }
 
+    type MemoryStorage = test_storage::MemoryStorage<EngineStorageHooks>;
+
     #[derive(Debug, Default)]
-    struct MemoryStorage {
-        files: Mutex<std::collections::HashMap<PathBuf, Vec<u8>>>,
+    struct EngineStorageHooks {
         ops: Mutex<Vec<String>>,
         fail_writes: Mutex<bool>,
     }
 
-    impl MemoryStorage {
-        fn contents(&self, path: &Path) -> Option<Vec<u8>> {
-            self.files.lock().expect("lock").get(path).cloned()
-        }
-    }
-
-    impl StoragePort for MemoryStorage {
-        fn preallocate(&self, path: &Path, size: u64) -> Result<(), StorageError> {
-            self.ops
-                .lock()
-                .expect("lock")
-                .push(format!("preallocate:{size}"));
-            let mut files = self.files.lock().expect("lock");
-            let buffer = files
-                .entry(path.to_path_buf())
-                .or_insert_with(|| vec![0; usize::try_from(size).unwrap_or(usize::MAX)]);
-            buffer.resize(usize::try_from(size).unwrap_or(usize::MAX), 0);
-            Ok(())
-        }
-
-        fn writer(
-            &self,
-            path: &Path,
-        ) -> Result<Box<dyn crate::ports::fs::OffsetWriter + '_>, StorageError> {
-            Ok(Box::new(crate::ports::fs::PortWriter::new(self, path)))
-        }
-
-        fn write_at(&self, path: &Path, offset: u64, data: &[u8]) -> Result<(), StorageError> {
-            if *self.fail_writes.lock().expect("lock") {
+    impl StorageHooks for EngineStorageHooks {
+        fn before(&self, operation: StorageOperation) -> Result<(), StorageError> {
+            if matches!(
+                operation,
+                StorageOperation::WriteAt | StorageOperation::Append
+            ) && *self.fail_writes.lock().expect("lock")
+            {
                 return Err(StorageError::Io("disk full".to_owned()));
             }
-            self.ops.lock().expect("lock").push("write_at".to_owned());
-            let mut files = self.files.lock().expect("lock");
-            let buffer = files.entry(path.to_path_buf()).or_default();
-            let start = usize::try_from(offset).unwrap_or(usize::MAX);
-            let end = start.saturating_add(data.len());
-            if buffer.len() < end {
-                buffer.resize(end, 0);
-            }
-            buffer[start..end].copy_from_slice(data);
+            let entry = match operation {
+                StorageOperation::CheckPublication => return Ok(()),
+                StorageOperation::Preallocate(size) => format!("preallocate:{size}"),
+                StorageOperation::WriteAt => "write_at".to_owned(),
+                StorageOperation::Append => "append".to_owned(),
+            };
+            self.ops.lock().expect("lock").push(entry);
             Ok(())
-        }
-
-        fn append(&self, path: &Path, data: &[u8]) -> Result<(), StorageError> {
-            if *self.fail_writes.lock().expect("lock") {
-                return Err(StorageError::Io("disk full".to_owned()));
-            }
-            self.ops.lock().expect("lock").push("append".to_owned());
-            self.files
-                .lock()
-                .expect("lock")
-                .entry(path.to_path_buf())
-                .or_default()
-                .extend_from_slice(data);
-            Ok(())
-        }
-
-        fn sync(&self, _path: &Path) -> Result<(), StorageError> {
-            Ok(())
-        }
-
-        fn truncate(&self, path: &Path, size: u64) -> Result<(), StorageError> {
-            self.files
-                .lock()
-                .expect("lock")
-                .entry(path.to_path_buf())
-                .or_default()
-                .resize(usize::try_from(size).unwrap_or(0), 0);
-            Ok(())
-        }
-
-        fn rename_no_replace(&self, from: &Path, to: &Path) -> Result<(), StorageError> {
-            let mut files = self.files.lock().expect("lock");
-            if files.contains_key(to) {
-                return Err(StorageError::AlreadyExists(format!(
-                    "rename {} to {} fails because the target exists",
-                    from.display(),
-                    to.display()
-                )));
-            }
-            let contents = files.remove(from).ok_or_else(|| {
-                StorageError::NotFound(format!(
-                    "rename source {} to target {}",
-                    from.display(),
-                    to.display()
-                ))
-            })?;
-            files.insert(to.to_path_buf(), contents);
-            Ok(())
-        }
-
-        fn delete(&self, path: &Path) -> Result<(), StorageError> {
-            self.files.lock().expect("lock").remove(path);
-            Ok(())
-        }
-
-        fn len(&self, path: &Path) -> Result<u64, StorageError> {
-            self.files
-                .lock()
-                .expect("lock")
-                .get(path)
-                .map(|data| u64::try_from(data.len()).unwrap_or(u64::MAX))
-                .ok_or_else(|| StorageError::NotFound(path.display().to_string()))
         }
     }
 
@@ -900,11 +816,7 @@ mod tests {
             part[start..start + offset].copy_from_slice(&data[start..start + offset]);
             saved.push(segment);
         }
-        storage
-            .files
-            .lock()
-            .expect("lock")
-            .insert(PathBuf::from("file.bin"), part);
+        storage.seed(PathBuf::from("file.bin"), part);
         let cancel = Arc::new(AtomicBool::new(false));
         let request = TransferRequest {
             saved_segments: saved,
@@ -950,6 +862,7 @@ mod tests {
             .expect("transfer");
 
         assert!(storage
+            .hooks
             .ops
             .lock()
             .expect("lock")
@@ -973,7 +886,7 @@ mod tests {
             .await
             .expect("transfer");
 
-        let ops = storage.ops.lock().expect("lock");
+        let ops = storage.hooks.ops.lock().expect("lock");
         let expected = format!("preallocate:{size}");
         assert_eq!(ops.first().map(String::as_str), Some(expected.as_str()));
     }
@@ -982,11 +895,7 @@ mod tests {
     async fn resume_continues_from_the_saved_offset() {
         let http = Arc::new(RangeHttp::new(b"abcdef".to_vec(), true));
         let storage = Arc::new(MemoryStorage::default());
-        storage
-            .files
-            .lock()
-            .expect("lock")
-            .insert(PathBuf::from("file.bin"), b"abc".to_vec());
+        storage.seed(PathBuf::from("file.bin"), b"abc".to_vec());
         let cancel = Arc::new(AtomicBool::new(false));
         let request = TransferRequest {
             resume_from: 3,
@@ -1369,11 +1278,7 @@ mod tests {
         let data = b"abcdefghijklmnopqrstuvwxyz".to_vec();
         let http: Arc<dyn HttpPort> = Arc::new(RangeHttp::new(data.clone(), true));
         let storage_concrete = Arc::new(MemoryStorage::default());
-        storage_concrete
-            .files
-            .lock()
-            .expect("lock")
-            .insert(PathBuf::from("file.bin"), b"abcdefghijklmnop".to_vec());
+        storage_concrete.seed(PathBuf::from("file.bin"), b"abcdefghijklmnop".to_vec());
         let storage: Arc<dyn crate::ports::fs::StoragePort> =
             storage_concrete as Arc<dyn crate::ports::fs::StoragePort>;
         let bus = Arc::new(EventBus::new(16));
@@ -1418,7 +1323,7 @@ mod tests {
     async fn storage_failure_is_typed() {
         let http = Arc::new(RangeHttp::new(b"hello".to_vec(), false));
         let storage = Arc::new(MemoryStorage::default());
-        *storage.fail_writes.lock().expect("lock") = true;
+        *storage.hooks.fail_writes.lock().expect("lock") = true;
         let cancel = Arc::new(AtomicBool::new(false));
 
         let result = engine(http, storage)

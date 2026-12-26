@@ -130,6 +130,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::features::downloads::test_storage::{self, StorageHooks, StorageOperation};
     use crate::ports::fs::StorageError;
     use crate::ports::net::{HttpFuture, HttpResponse, ResponseBody};
     use bytes::Bytes;
@@ -154,106 +155,24 @@ mod tests {
         }
     }
 
+    type MemoryStorage = test_storage::MemoryStorage<SingleStreamStorageHooks>;
+
     #[derive(Debug, Default)]
-    struct MemoryStorage {
-        files: std::sync::Mutex<std::collections::HashMap<PathBuf, Vec<u8>>>,
+    struct SingleStreamStorageHooks {
         appends: std::sync::Mutex<usize>,
         fail_writes: AtomicBool,
     }
 
-    impl MemoryStorage {
-        fn contents(&self, path: &Path) -> Option<Vec<u8>> {
-            self.files.lock().expect("lock").get(path).cloned()
-        }
-    }
-
-    impl StoragePort for MemoryStorage {
-        fn preallocate(&self, path: &Path, size: u64) -> Result<(), StorageError> {
-            self.files.lock().expect("lock").insert(
-                path.to_path_buf(),
-                vec![0; usize::try_from(size).unwrap_or(usize::MAX)],
-            );
-            Ok(())
-        }
-
-        fn writer(
-            &self,
-            path: &Path,
-        ) -> Result<Box<dyn crate::ports::fs::OffsetWriter + '_>, StorageError> {
-            Ok(Box::new(crate::ports::fs::PortWriter::new(self, path)))
-        }
-
-        fn write_at(&self, path: &Path, offset: u64, data: &[u8]) -> Result<(), StorageError> {
-            if self.fail_writes.load(Ordering::SeqCst) {
-                return Err(StorageError::Io("write failed".to_owned()));
+    impl StorageHooks for SingleStreamStorageHooks {
+        fn before(&self, operation: StorageOperation) -> Result<(), StorageError> {
+            match operation {
+                StorageOperation::WriteAt if self.fail_writes.load(Ordering::SeqCst) => {
+                    return Err(StorageError::Io("write failed".to_owned()));
+                }
+                StorageOperation::Append => *self.appends.lock().expect("lock") += 1,
+                _ => {}
             }
-            let mut files = self.files.lock().expect("lock");
-            let buffer = files.entry(path.to_path_buf()).or_default();
-            let start = usize::try_from(offset).unwrap_or(usize::MAX);
-            if buffer.len() < start + data.len() {
-                buffer.resize(start + data.len(), 0);
-            }
-            buffer[start..start + data.len()].copy_from_slice(data);
             Ok(())
-        }
-
-        fn append(&self, path: &Path, data: &[u8]) -> Result<(), StorageError> {
-            *self.appends.lock().expect("lock") += 1;
-            self.files
-                .lock()
-                .expect("lock")
-                .entry(path.to_path_buf())
-                .or_default()
-                .extend_from_slice(data);
-            Ok(())
-        }
-
-        fn sync(&self, _path: &Path) -> Result<(), StorageError> {
-            Ok(())
-        }
-
-        fn truncate(&self, path: &Path, size: u64) -> Result<(), StorageError> {
-            self.files
-                .lock()
-                .expect("lock")
-                .entry(path.to_path_buf())
-                .or_default()
-                .resize(usize::try_from(size).unwrap_or(0), 0);
-            Ok(())
-        }
-
-        fn rename_no_replace(&self, from: &Path, to: &Path) -> Result<(), StorageError> {
-            let mut files = self.files.lock().expect("lock");
-            if files.contains_key(to) {
-                return Err(StorageError::AlreadyExists(format!(
-                    "rename {} to {} fails because the target exists",
-                    from.display(),
-                    to.display()
-                )));
-            }
-            let contents = files.remove(from).ok_or_else(|| {
-                StorageError::NotFound(format!(
-                    "rename source {} to target {}",
-                    from.display(),
-                    to.display()
-                ))
-            })?;
-            files.insert(to.to_path_buf(), contents);
-            Ok(())
-        }
-
-        fn delete(&self, path: &Path) -> Result<(), StorageError> {
-            self.files.lock().expect("lock").remove(path);
-            Ok(())
-        }
-
-        fn len(&self, path: &Path) -> Result<u64, StorageError> {
-            self.files
-                .lock()
-                .expect("lock")
-                .get(path)
-                .map(|data| u64::try_from(data.len()).unwrap_or(u64::MAX))
-                .ok_or_else(|| StorageError::NotFound(path.display().to_string()))
         }
     }
 
@@ -457,7 +376,7 @@ mod tests {
             result = &mut run => panic!("transfer finished prematurely: {result:?}"),
             _ = tokio::task::yield_now() => {}
         }
-        storage.fail_writes.store(true, Ordering::SeqCst);
+        storage.hooks.fail_writes.store(true, Ordering::SeqCst);
         pacing.gate.add_permits(1);
 
         assert!(matches!(run.await, Err(TransferError::Storage(_))));
@@ -503,11 +422,7 @@ mod tests {
     #[tokio::test]
     async fn ignored_range_restarts_from_zero() {
         let storage = Arc::new(MemoryStorage::default());
-        storage
-            .files
-            .lock()
-            .expect("lock")
-            .insert(PathBuf::from("file.bin"), b"old".to_vec());
+        storage.seed(PathBuf::from("file.bin"), b"old".to_vec());
         let http = FakeHttp {
             status: 200,
             total_size: Some(3),
@@ -537,11 +452,7 @@ mod tests {
     #[tokio::test]
     async fn response_from_zero_clears_existing_partial_file() {
         let storage = Arc::new(MemoryStorage::default());
-        storage
-            .files
-            .lock()
-            .expect("lock")
-            .insert(PathBuf::from("file.bin"), b"old".to_vec());
+        storage.seed(PathBuf::from("file.bin"), b"old".to_vec());
         let http = FakeHttp {
             status: 200,
             total_size: Some(3),
