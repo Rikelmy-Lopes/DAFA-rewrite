@@ -13,9 +13,6 @@ use crate::ports::fs::FileSystem;
 /// Maximum number of visited pages kept on disk.
 pub const MAX_HISTORY_ENTRIES: usize = 500;
 
-/// Schema version of the history file.
-pub const HISTORY_VERSION: u32 = 1;
-
 /// One page visited in the embedded browser.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryEntry {
@@ -57,7 +54,6 @@ pub trait HistoryStore: Send + Sync {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct HistoryFile {
-    version: u32,
     entries: Vec<HistoryRecord>,
 }
 
@@ -113,12 +109,6 @@ impl<F: FileSystem> HistoryStore for JsonHistoryStore<F> {
         };
         let file = serde_json::from_str::<HistoryFile>(&text)
             .map_err(|error| HistoryError::Read(error.to_string()))?;
-        if file.version != HISTORY_VERSION {
-            return Err(HistoryError::Read(format!(
-                "unsupported history version: {}",
-                file.version
-            )));
-        }
         Ok(file
             .entries
             .into_iter()
@@ -128,7 +118,6 @@ impl<F: FileSystem> HistoryStore for JsonHistoryStore<F> {
 
     fn save(&self, entries: &[HistoryEntry]) -> Result<(), HistoryError> {
         let file = HistoryFile {
-            version: HISTORY_VERSION,
             entries: entries.iter().map(HistoryRecord::from_entry).collect(),
         };
         let encoded = serde_json::to_vec_pretty(&file)

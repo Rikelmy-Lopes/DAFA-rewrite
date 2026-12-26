@@ -5,9 +5,6 @@ use std::num::NonZeroU32;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Current configuration schema version.
-pub const CONFIG_VERSION: u32 = 1;
-
 /// Colour theme preference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -75,9 +72,6 @@ pub enum ConfigError {
         /// Catalog key that describes the problem.
         message_key: String,
     },
-    /// The schema version is not supported.
-    #[error("unsupported configuration version: {0}")]
-    UnsupportedVersion(u32),
 }
 
 /// Filters and frame depth for the browser file finder.
@@ -109,8 +103,6 @@ impl Default for FileFinderSettings {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// Schema version.
-    pub version: u32,
     /// Interface language.
     pub locale: String,
     /// Colour theme.
@@ -136,7 +128,6 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            version: CONFIG_VERSION,
             locale: default_locale(),
             theme: Theme::default(),
             max_concurrent_downloads: default_max_concurrent_downloads(),
@@ -155,12 +146,8 @@ impl Config {
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigError::InvalidValue`] for the first invalid field, or
-    /// [`ConfigError::UnsupportedVersion`] for an unknown schema version.
+    /// Returns [`ConfigError::InvalidValue`] for the first invalid field.
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if self.version != CONFIG_VERSION {
-            return Err(ConfigError::UnsupportedVersion(self.version));
-        }
         if self.locale.is_empty() {
             return Err(invalid("locale", "errors.config.invalid_value"));
         }
@@ -273,7 +260,6 @@ mod tests {
     #[test]
     fn round_trip_preserves_every_field() {
         let config = Config {
-            version: CONFIG_VERSION,
             locale: "en".to_owned(),
             theme: Theme::Dark,
             max_concurrent_downloads: 3,
@@ -332,19 +318,6 @@ mod tests {
         assert!(matches!(
             config.validate(),
             Err(ConfigError::InvalidValue { field, .. }) if field == "locale"
-        ));
-    }
-
-    #[test]
-    fn unsupported_version_is_rejected() {
-        let config = Config {
-            version: CONFIG_VERSION + 1,
-            ..Config::default()
-        };
-
-        assert!(matches!(
-            config.validate(),
-            Err(ConfigError::UnsupportedVersion(_))
         ));
     }
 

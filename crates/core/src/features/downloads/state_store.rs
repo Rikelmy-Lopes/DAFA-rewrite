@@ -17,9 +17,6 @@ use crate::features::video_downloads::VideoSource;
 use crate::ids::DownloadId;
 use crate::ports::fs::FileSystem;
 
-/// Schema version of the download state file.
-pub const STATE_VERSION: u32 = 1;
-
 /// Result of restoring the queue from disk.
 #[derive(Debug, Clone)]
 pub struct RestoredDownloads {
@@ -31,7 +28,6 @@ pub struct RestoredDownloads {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct StateFile {
-    version: u32,
     downloads: Vec<DownloadRecord>,
 }
 
@@ -39,7 +35,7 @@ struct StateFile {
 struct DownloadRecord {
     id: DownloadId,
     source_url: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     video: Option<VideoSource>,
     destination: String,
     filename: String,
@@ -47,22 +43,16 @@ struct DownloadRecord {
     state: DownloadState,
     downloaded: u64,
     total: Option<u64>,
-    #[serde(default)]
     total_estimated: bool,
-    #[serde(default)]
     completed_parts: u32,
-    #[serde(default)]
     total_parts: u32,
-    #[serde(default)]
     elapsed_seconds: i64,
     segment_count: u32,
-    #[serde(default)]
     supports_ranges: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     representation: Option<crate::ports::net::Representation>,
     last_error: Option<String>,
-    #[serde(default)]
-    retry_action: Option<RetryAction>,
+    retry_action: RetryAction,
     created_at: i64,
     updated_at: i64,
 }
@@ -87,7 +77,7 @@ impl DownloadRecord {
             supports_ranges: download.supports_ranges,
             representation: download.representation.clone(),
             last_error: download.last_error.clone(),
-            retry_action: Some(download.retry_action),
+            retry_action: download.retry_action,
             created_at: download.created_at.unix_timestamp(),
             updated_at: download.updated_at.unix_timestamp(),
         }
@@ -123,16 +113,7 @@ impl DownloadRecord {
         download
             .progress
             .set_parts(self.completed_parts, self.total_parts);
-        // Older queues recorded this retry action only as an error key.
-        download.retry_action = self.retry_action.unwrap_or_else(|| {
-            if download.video.is_some()
-                && self.last_error.as_deref() == Some("errors.video.resolution_unavailable")
-            {
-                RetryAction::ChooseResolution
-            } else {
-                RetryAction::Retry
-            }
-        });
+        download.retry_action = self.retry_action;
         download.last_error = self.last_error;
         download.updated_at = updated_at;
         Some(download)
@@ -191,18 +172,6 @@ impl<F: FileSystem> DownloadStateStore<F> {
                 });
             }
         };
-        if file.version != STATE_VERSION {
-            tracing::warn!(
-                path = %self.path.display(),
-                version = file.version,
-                expected = STATE_VERSION,
-                "download state version is unsupported; starting an empty queue"
-            );
-            return Ok(RestoredDownloads {
-                queue: Queue::new(),
-                warning: Some("downloads.warning.corrupt_state"),
-            });
-        }
         let mut queue = Queue::new();
         for record in file.downloads {
             let id = record.id;
@@ -229,7 +198,6 @@ impl<F: FileSystem> DownloadStateStore<F> {
     /// Returns [`DownloadError::Storage`] when serialization or the write fails.
     pub fn save(&self, queue: &Queue) -> Result<(), DownloadError> {
         let file = StateFile {
-            version: STATE_VERSION,
             downloads: queue
                 .ordered()
                 .iter()
@@ -375,29 +343,13 @@ mod tests {
     }
 
     #[test]
-    fn legacy_video_failure_restores_the_resolution_picker_action() {
-        let mut item = download(1, DownloadState::Failed, 10);
-        item.video = Some(serde_json::from_str(r#"{"format":"hls","resolution":720}"#).unwrap());
-        item.last_error = Some("errors.video.resolution_unavailable".to_owned());
-        let mut record = serde_json::to_value(DownloadRecord::from_download(&item)).unwrap();
-        record.as_object_mut().unwrap().remove("retry_action");
-
-        let restored: DownloadRecord = serde_json::from_value(record).unwrap();
-
-        assert_eq!(
-            restored.into_download().unwrap().retry_action,
-            RetryAction::ChooseResolution
-        );
-    }
-
-    #[test]
-    fn video_record_without_an_origin_still_loads() {
+    fn video_record_can_omit_origin_and_variant() {
         let source: VideoSource =
-            serde_json::from_str(r#"{"format":"hls","resolution":720}"#).unwrap();
+            serde_json::from_str(r#"{"format":"hls","resolution":720,"audio_only":false}"#)
+                .unwrap();
 
         assert_eq!(source.origin, None);
         assert_eq!(source.hls_variant, None);
-        assert!(!source.audio_only);
     }
 
     #[test]
@@ -443,46 +395,37 @@ mod tests {
     }
 
     #[test]
-    fn legacy_record_without_range_support_loads_false() {
+    fn missing_required_record_field_reports_corrupt_state() {
         let (directory, store) = store();
         let mut queue = Queue::new();
         queue.add(download(1, DownloadState::Paused, 10));
         store.save(&queue).expect("save");
         let path = directory.path().join("downloads.json");
         let text = std::fs::read_to_string(&path).expect("read");
-        let mut file: serde_json::Value = serde_json::from_str(&text).expect("json");
-        file["downloads"][0]
-            .as_object_mut()
-            .expect("record")
-            .remove("supports_ranges");
-        std::fs::write(&path, serde_json::to_vec(&file).expect("encode")).expect("write");
+        let file: serde_json::Value = serde_json::from_str(&text).expect("json");
 
-        let restored = store.load().expect("load");
+        for field in [
+            "total_estimated",
+            "completed_parts",
+            "total_parts",
+            "elapsed_seconds",
+            "supports_ranges",
+            "retry_action",
+        ] {
+            let mut incomplete = file.clone();
+            let record = incomplete["downloads"][0].as_object_mut().expect("record");
+            assert!(record.remove(field).is_some(), "{field}");
+            std::fs::write(&path, serde_json::to_vec(&incomplete).expect("encode")).expect("write");
 
-        assert!(!restored.queue.ordered()[0].supports_ranges);
-    }
+            let restored = store.load().expect("load");
 
-    #[test]
-    fn legacy_record_without_elapsed_loads_zero() {
-        let (directory, store) = store();
-        let mut queue = Queue::new();
-        queue.add(download(1, DownloadState::Paused, 10));
-        store.save(&queue).expect("save");
-        let path = directory.path().join("downloads.json");
-        let text = std::fs::read_to_string(&path).expect("read");
-        let mut file: serde_json::Value = serde_json::from_str(&text).expect("json");
-        file["downloads"][0]
-            .as_object_mut()
-            .expect("record")
-            .remove("elapsed_seconds");
-        std::fs::write(&path, serde_json::to_vec(&file).expect("encode")).expect("write");
-
-        let restored = store.load().expect("load");
-
-        assert_eq!(
-            restored.queue.ordered()[0].progress.elapsed(),
-            time::Duration::ZERO
-        );
+            assert!(restored.queue.is_empty(), "{field}");
+            assert_eq!(
+                restored.warning,
+                Some("downloads.warning.corrupt_state"),
+                "{field}"
+            );
+        }
     }
 
     #[test]

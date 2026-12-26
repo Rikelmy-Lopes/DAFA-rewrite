@@ -18,7 +18,7 @@ pub use commands::{
 pub use config_store::JsonConfigStore;
 pub use events::{ConfigWarning, SettingsChanged};
 pub use logging::{LogDestination, LoggingController, LoggingError, RetentionTask};
-pub use model::{Config, ConfigError, LogLevel, SettingsSnapshot, Theme, CONFIG_VERSION};
+pub use model::{Config, ConfigError, LogLevel, SettingsSnapshot, Theme};
 pub use ports::{
     ConcurrencyLimitSink, ConfigLoad, ConfigStore, ConfigWarningKind, LogLevelSink,
     SegmentCountSink, SpeedLimitSink,

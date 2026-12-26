@@ -7,7 +7,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
 use crate::features::settings::model::{
-    valid_max_concurrent_downloads, valid_segment_count, Config, ConfigError, CONFIG_VERSION,
+    valid_max_concurrent_downloads, valid_segment_count, Config, ConfigError,
 };
 use crate::features::settings::ports::{ConfigLoad, ConfigStore, ConfigWarningKind};
 use crate::ports::fs::FileSystem;
@@ -81,22 +81,9 @@ pub fn parse_config(text: &str) -> ConfigLoad {
             return malformed_config();
         }
     };
-    let version = map
-        .get("version")
-        .and_then(Value::as_u64)
-        .map_or(CONFIG_VERSION, |value| {
-            u32::try_from(value).unwrap_or(u32::MAX)
-        });
-    if version != CONFIG_VERSION {
-        return ConfigLoad {
-            config: Config::default(),
-            warnings: vec![ConfigWarningKind::UnsupportedVersion],
-        };
-    }
     let defaults = Config::default();
     let mut warnings = Vec::new();
     let config = Config {
-        version: CONFIG_VERSION,
         locale: take(&mut map, "locale", &defaults.locale, &mut warnings),
         theme: take(&mut map, "theme", &defaults.theme, &mut warnings),
         max_concurrent_downloads: take(
@@ -199,8 +186,7 @@ mod tests {
 
     #[test]
     fn counts_above_32_fall_back_to_defaults_with_warnings() {
-        let loaded =
-            parse_config(r#"{"version":1,"max_concurrent_downloads":33,"segment_count":33}"#);
+        let loaded = parse_config(r#"{"max_concurrent_downloads":33,"segment_count":33}"#);
         let defaults = Config::default();
 
         assert_eq!(
@@ -218,8 +204,7 @@ mod tests {
 
     #[test]
     fn counts_of_32_are_preserved() {
-        let loaded =
-            parse_config(r#"{"version":1,"max_concurrent_downloads":32,"segment_count":32}"#);
+        let loaded = parse_config(r#"{"max_concurrent_downloads":32,"segment_count":32}"#);
 
         assert_eq!(loaded.config.max_concurrent_downloads, 32);
         assert_eq!(loaded.config.segment_count, 32);
@@ -328,40 +313,21 @@ mod tests {
     }
 
     #[test]
-    fn library_visibility_round_trips_and_legacy_config_defaults_to_false() {
-        let file_system = Arc::new(RecordingFileSystem::default());
-        file_system.files.lock().expect("lock").insert(
-            PathBuf::from("config.json"),
-            r#"{"log_level":"debug"}"#.to_owned(),
-        );
-        let store = store(file_system);
-        let legacy = store.load().expect("legacy config");
-        assert!(!legacy.config.show_library_logs);
-        assert!(legacy.warnings.is_empty());
+    fn library_visibility_round_trips() {
+        let store = store(Arc::new(RecordingFileSystem::default()));
         let config = Config {
             show_library_logs: true,
-            ..legacy.config
+            ..Config::default()
         };
+
         store.save(&config).expect("save");
+
         assert_eq!(store.load().expect("reload").config, config);
     }
 
     #[test]
-    fn file_finder_preferences_round_trip_and_default_for_legacy_config() {
-        let file_system = Arc::new(RecordingFileSystem::default());
-        file_system
-            .files
-            .lock()
-            .expect("lock")
-            .insert(PathBuf::from("config.json"), r#"{"version":1}"#.to_owned());
-        let store = store(file_system);
-        let legacy = store.load().expect("legacy config");
-        assert!(legacy.config.file_finder.images);
-        assert!(legacy.config.file_finder.files);
-        assert!(legacy.config.file_finder.videos);
-        assert_eq!(legacy.config.file_finder.depth.get(), 2);
-        assert!(legacy.warnings.is_empty());
-
+    fn file_finder_preferences_round_trip() {
+        let store = store(Arc::new(RecordingFileSystem::default()));
         let preferences = FileFinderSettings {
             images: false,
             files: false,
@@ -370,7 +336,7 @@ mod tests {
         };
         let config = Config {
             file_finder: preferences,
-            ..legacy.config
+            ..Config::default()
         };
         store.save(&config).expect("save");
 
@@ -415,17 +381,29 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_version_falls_back_to_defaults() {
+    fn omitted_preferences_use_defaults_without_warnings() {
+        let defaults = Config::default();
+
+        let load = parse_config(r#"{"log_level":"debug"}"#);
+
+        assert_eq!(load.config.file_finder, defaults.file_finder);
+        assert_eq!(load.config.show_library_logs, defaults.show_library_logs);
+        assert!(load.warnings.is_empty());
+    }
+
+    #[test]
+    fn save_omits_schema_version() {
         let file_system = Arc::new(RecordingFileSystem::default());
-        file_system.files.lock().expect("lock").insert(
-            PathBuf::from("config.json"),
-            r#"{"version":99,"theme":"dark"}"#.to_owned(),
-        );
+        let store = store(Arc::clone(&file_system));
 
-        let load = store(file_system).load().expect("load succeeds");
+        store.save(&Config::default()).expect("save");
+        let text = file_system
+            .read_to_string(&store.path)
+            .expect("read")
+            .expect("config file");
+        let saved: Value = serde_json::from_str(&text).expect("config JSON");
 
-        assert_eq!(load.config, Config::default());
-        assert_eq!(load.warnings, vec![ConfigWarningKind::UnsupportedVersion]);
+        assert!(saved.get("version").is_none());
     }
 
     #[test]

@@ -29,13 +29,12 @@ pub struct VideoSource {
     /// Selected vertical resolution, or no declared resolution.
     pub resolution: Option<u32>,
     /// Browser origin observed by File Finder, if available.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub origin: Option<HttpOrigin>,
     /// Exact child playlist required when downloading a matched HLS variant with audio.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub hls_variant: Option<Url>,
     /// Whether the selected source contains only an audio track.
-    #[serde(default)]
     pub audio_only: bool,
 }
 
@@ -201,7 +200,7 @@ struct Resource {
 struct MediaSegment {
     resource: Resource,
     duration: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     key: Option<SegmentKey>,
 }
 

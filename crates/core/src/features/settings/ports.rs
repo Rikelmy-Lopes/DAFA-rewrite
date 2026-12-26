@@ -7,8 +7,6 @@ use crate::features::settings::model::{Config, ConfigError, LogLevel};
 pub enum ConfigWarningKind {
     /// The file was not valid JSON or not a JSON object.
     Malformed,
-    /// The file declared an unsupported schema version.
-    UnsupportedVersion,
     /// A single known field was invalid and its default was used.
     InvalidField(String),
 }
@@ -19,7 +17,6 @@ impl ConfigWarningKind {
     pub fn message_key(&self) -> &'static str {
         match self {
             Self::Malformed => "config.warning.malformed",
-            Self::UnsupportedVersion => "config.warning.unsupported_version",
             Self::InvalidField(_) => "config.warning.invalid_field",
         }
     }

@@ -190,7 +190,7 @@ Apply the dependency rule; do not impose a fixed folder layout. Keep feature-fir
 | Browser profile | `%LOCALAPPDATA%\DAFA\webview\` | `$XDG_STATE_HOME/dafa/webview/` |
 | Downloads | `%USERPROFILE%\Downloads` | `~/Downloads` |
 
-Initial config schema:
+Config fields:
 
 | Field | Type | Default | Purpose |
 |-------|------|---------|---------|
@@ -204,7 +204,7 @@ Initial config schema:
 | `file_finder` | Object with booleans `images`, `files` and `videos` and positive integer `depth` | `{"images":true,"files":true,"videos":true,"depth":2}` | File filters and frame depth, configurable in Find files |
 | `show_library_logs` | boolean | `false` | Include dependency logs at the configured level |
 
-The config adapter owns defaults, validation and migration. A missing file is created with defaults. A malformed file falls back to defaults, logs a warning and informs the user. An invalid known field falls back to that field's default; unknown fields are ignored. Unsupported versions are logged and fall back to defaults. Saves are atomic: write a temporary file in the same directory, flush it, then rename it into place. The logging settings, global download speed limit and concurrency limit apply changes made in Settings immediately. The segment count applies to downloads enqueued after the save; existing downloads keep the count assigned when they were enqueued.
+The config adapter owns defaults and validation. A missing file is created with defaults. A malformed file falls back to defaults, logs a warning and informs the user. An invalid known field falls back to that field's default; unknown fields are ignored. Saves are atomic: write a temporary file in the same directory, flush it, then rename it into place. The logging settings, global download speed limit and concurrency limit apply changes made in Settings immediately. The segment count applies to downloads enqueued after the save; existing downloads keep the count assigned when they were enqueued.
 
 The transport uses segments when the server supports ranges and reports the total file size, or when multiple saved segments exist from an earlier run; otherwise it falls back to a single stream. There is no separate segment-worker limit. A running download may use up to its stored `segment_count` segments, set when it was enqueued. Changing the setting affects new downloads only; `max_concurrent_downloads` limits running downloads. Transfers without an individual limit share the global bandwidth budget, scheduled fairly by download rather than by segment; an idle download does not reserve bandwidth. Each download with an individual limit uses that limit instead. Per-download bandwidth limits are optional settings on a download, not global config fields. The global limit is applied at runtime, so a change takes effect on running transfers immediately.
 
@@ -214,7 +214,7 @@ Downloads survive restarts through JSON state files, written atomically (tempora
 
 ### Download state
 
-`downloads.json` stores the queue and every download: id, source URL, destination, resolved filename, optional per-download bandwidth limit, state, progress, elapsed time, segment count, range-support flag, error and timestamps. For videos, it also stores the manifest format, selected resolution, and browser origin, when known. It is written on state changes and periodically, and flushed on shutdown. The app loads it before the scheduler starts.
+`downloads.json` stores the queue and every download: id, source URL, destination, resolved filename, optional per-download bandwidth limit, state, progress, elapsed time, segment count, range-support flag, error, retry action and timestamps. For videos, it also stores the manifest format, selected resolution, and browser origin, when known. It is written on state changes and periodically, and flushed on shutdown. The app loads it before the scheduler starts.
 
 - `Added` is saved before the add command succeeds and restores as `Added`. The download waits for the user to start it.
 - `Queued` restores as `Paused`; the scheduler does not start it.

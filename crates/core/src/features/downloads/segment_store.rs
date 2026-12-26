@@ -1,4 +1,4 @@
-//! Per-download segment state files and resume compatibility.
+//! Per-download segment state files and resume validation.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -11,9 +11,6 @@ use crate::features::downloads::ports::SegmentPersistence;
 use crate::ids::DownloadId;
 use crate::ports::fs::FileSystem;
 use crate::ports::net::ByteRange;
-
-/// Schema version of a segment state file.
-pub const SEGMENT_STATE_VERSION: u32 = 1;
 
 /// Outcome of reading a segment state file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,7 +34,6 @@ pub struct ResumePlan {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct SegmentFile {
-    version: u32,
     segments: Vec<SegmentRecord>,
 }
 
@@ -130,16 +126,6 @@ impl<F: FileSystem> SegmentStateStore<F> {
                 return Ok(SegmentLoad::Corrupt);
             }
         };
-        if file.version != SEGMENT_STATE_VERSION {
-            tracing::warn!(
-                id = %id,
-                path = %path.display(),
-                version = file.version,
-                expected = SEGMENT_STATE_VERSION,
-                "segment state version is unsupported; restarting the download"
-            );
-            return Ok(SegmentLoad::Corrupt);
-        }
         let mut segments = Vec::new();
         for record in file.segments {
             let Some(segment) = record.into_segment() else {
@@ -163,7 +149,6 @@ impl<F: FileSystem> SegmentStateStore<F> {
     /// Returns [`DownloadError::Storage`] when serialization or the write fails.
     pub fn save(&self, id: DownloadId, segments: &[Segment]) -> Result<(), DownloadError> {
         let file = SegmentFile {
-            version: SEGMENT_STATE_VERSION,
             segments: segments.iter().map(SegmentRecord::from).collect(),
         };
         let path = self.path_for(id);
