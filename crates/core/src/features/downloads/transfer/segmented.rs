@@ -23,17 +23,6 @@ pub const DEFAULT_RATE_LIMIT_BACKOFF: Duration = Duration::from_millis(250);
 /// Default retries allowed for one segment while the limit is already one.
 pub const DEFAULT_RATE_LIMIT_RETRIES_AT_MIN: u32 = 3;
 
-/// Shared endpoint of every segment request.
-struct Endpoint<'a> {
-    id: DownloadId,
-    http: &'a dyn HttpPort,
-    storage: &'a dyn StoragePort,
-    url: &'a Url,
-    representation: Option<&'a Representation>,
-    destination: &'a Path,
-    total: u64,
-}
-
 #[derive(Debug)]
 struct CheckpointState {
     segments: Vec<Segment>,
@@ -170,6 +159,38 @@ struct Context {
     pacing: Option<Arc<dyn Pacing>>,
 }
 
+impl Context {
+    async fn run_segment(self: Arc<Self>, segment: Segment) -> SegmentOutcome {
+        match self.download_segment(segment).await {
+            Ok(outcome) => outcome,
+            Err(error) => SegmentOutcome::Failed(error),
+        }
+    }
+}
+
+fn rate_limit_retry(
+    concurrency: &SharedConcurrency,
+    retries_at_min: &mut HashMap<u32, (u64, u32)>,
+    segment: &Segment,
+    max_retries: u32,
+) -> Result<u32, TransferError> {
+    let previous = concurrency.current();
+    let next = concurrency.reduce();
+    if previous <= 1 {
+        let count = retries_at_min
+            .entry(segment.index)
+            .or_insert((segment.offset, 0));
+        if count.0 != segment.offset {
+            *count = (segment.offset, 0);
+        }
+        count.1 = count.1.saturating_add(1);
+        if count.1 > max_retries {
+            return Err(TransferError::Http(HttpError::Status(429)));
+        }
+    }
+    Ok(next)
+}
+
 /// Downloads segments with a dynamic concurrency limit and writes each chunk
 /// at its offset.
 ///
@@ -268,32 +289,8 @@ pub async fn run(
                 let Some(segment) = pending.pop_front() else {
                     break;
                 };
-                let task = Arc::clone(&context);
                 concurrency.segment_started();
-                active.spawn(async move {
-                    let endpoint = Endpoint {
-                        id: task.id,
-                        http: task.http.as_ref(),
-                        storage: task.storage.as_ref(),
-                        url: &task.url,
-                        representation: task.representation.as_ref(),
-                        destination: &task.destination,
-                        total: task.total,
-                    };
-                    match download_segment(
-                        &endpoint,
-                        segment,
-                        task.cancel.as_ref(),
-                        &task.progress,
-                        &task.checkpoint,
-                        task.pacing.as_deref(),
-                    )
-                    .await
-                    {
-                        Ok(outcome) => outcome,
-                        Err(error) => SegmentOutcome::Failed(error),
-                    }
-                });
+                active.spawn(Arc::clone(&context).run_segment(segment));
             }
         }
         if active.is_empty() && pending.is_empty() {
@@ -329,28 +326,25 @@ pub async fn run(
                     }
                     Some(Ok(SegmentOutcome::RateLimited(segment))) => {
                         checkpoint.record(&segment);
-                        let previous = concurrency.current();
-                        let next = concurrency.reduce();
-                        if previous <= 1 {
-                            let count = retries_at_min
-                                .entry(segment.index)
-                                .or_insert((segment.offset, 0));
-                            if count.0 != segment.offset {
-                                *count = (segment.offset, 0);
-                            }
-                            count.1 = count.1.saturating_add(1);
-                            if count.1 > max_rate_limit_retries_at_min {
-                                failure = Some(TransferError::Http(HttpError::Status(429)));
+                        let next = match rate_limit_retry(
+                            &concurrency,
+                            &mut retries_at_min,
+                            &segment,
+                            max_rate_limit_retries_at_min,
+                        ) {
+                            Ok(next) => next,
+                            Err(error) => {
+                                failure = Some(error);
                                 break;
                             }
-                        }
+                        };
                         pending.push_back(segment);
                         hold_new_launches = true;
                         launch_after =
                             Some(tokio::time::Instant::now() + rate_limit_backoff);
                         tracing::warn!(
                             id = %context.id,
-                            segment = %pending.back().map_or(0, |item| item.index),
+                            segment = %segment.index,
                             limit = next,
                             "rate limited; reducing transfer concurrency"
                         );
@@ -388,98 +382,95 @@ fn rate_limited(mut segment: Segment, checkpoint: &Checkpoint) -> SegmentOutcome
     SegmentOutcome::RateLimited(segment)
 }
 
-async fn download_segment(
-    endpoint: &Endpoint<'_>,
-    mut segment: Segment,
-    cancel: &AtomicBool,
-    progress: &UnboundedSender<u64>,
-    checkpoint: &Checkpoint,
-    pacing: Option<&dyn Pacing>,
-) -> Result<SegmentOutcome, TransferError> {
-    let mut writer = endpoint.storage.writer(endpoint.destination)?;
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(TransferError::Cancelled);
-        }
-        if segment.remaining() == 0 {
-            segment.status = SegmentStatus::Complete;
-            checkpoint.record(&segment);
-            endpoint.storage.sync(endpoint.destination)?;
-            return Ok(SegmentOutcome::Done(segment));
-        }
-        let range = ByteRange::new(segment.file_offset(), segment.range.end);
-        let fetch = match endpoint.representation {
-            Some(expected) => endpoint
-                .http
-                .get_matching(endpoint.url, Some(range), expected),
-            None => endpoint.http.get(endpoint.url, Some(range)),
-        };
-        let mut response = match cancellable(fetch, cancel).await {
-            Ok(Ok(response)) => response,
-            Ok(Err(HttpError::Status(429))) => return Ok(rate_limited(segment, checkpoint)),
-            Ok(Err(error)) => return Err(TransferError::Http(error)),
-            Err(error) => return Err(error),
-        };
-        match response.status {
-            206 if response
-                .total_size
-                .is_some_and(|total| total != endpoint.total) =>
-            {
-                return Err(HttpError::Status(412).into());
-            }
-            206 => {}
-            200 => return Err(HttpError::Status(412).into()),
-            416 => {
-                if segment.offset == segment.range.len() {
-                    segment.status = SegmentStatus::Complete;
-                    checkpoint.record(&segment);
-                    return Ok(SegmentOutcome::Done(segment));
-                }
-                if segment.offset == 0 {
-                    return Err(TransferError::Http(HttpError::Status(416)));
-                }
-                segment.offset = 0;
-                segment.status = SegmentStatus::Pending;
-                checkpoint.record(&segment);
-                continue;
-            }
-            429 => return Ok(rate_limited(segment, checkpoint)),
-            status => return Err(TransferError::Http(HttpError::Status(status))),
-        }
-        let before = segment.offset;
-        while let Some(chunk) = cancellable(response.body.next_chunk(), cancel).await?? {
+impl Context {
+    async fn download_segment(
+        &self,
+        mut segment: Segment,
+    ) -> Result<SegmentOutcome, TransferError> {
+        let cancel = self.cancel.as_ref();
+        let progress = &self.progress;
+        let checkpoint = &self.checkpoint;
+        let pacing = self.pacing.as_deref();
+        let mut writer = self.storage.writer(&self.destination)?;
+        loop {
             if cancel.load(Ordering::Relaxed) {
                 return Err(TransferError::Cancelled);
             }
-            if chunk.is_empty() {
-                continue;
+            if segment.remaining() == 0 {
+                segment.status = SegmentStatus::Complete;
+                checkpoint.record(&segment);
+                self.storage.sync(&self.destination)?;
+                return Ok(SegmentOutcome::Done(segment));
             }
-            let length = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
-            if length > segment.remaining() {
-                return Err(TransferError::Http(HttpError::Body(
-                    "segment write exceeded its range".to_owned(),
-                )));
+            let range = ByteRange::new(segment.file_offset(), segment.range.end);
+            let fetch = match self.representation.as_ref() {
+                Some(expected) => self.http.get_matching(&self.url, Some(range), expected),
+                None => self.http.get(&self.url, Some(range)),
+            };
+            let mut response = match cancellable(fetch, cancel).await {
+                Ok(Ok(response)) => response,
+                Ok(Err(HttpError::Status(429))) => return Ok(rate_limited(segment, checkpoint)),
+                Ok(Err(error)) => return Err(TransferError::Http(error)),
+                Err(error) => return Err(error),
+            };
+            match response.status {
+                206 if response.total_size.is_some_and(|total| total != self.total) => {
+                    return Err(HttpError::Status(412).into());
+                }
+                206 => {}
+                200 => return Err(HttpError::Status(412).into()),
+                416 => {
+                    if segment.offset == segment.range.len() {
+                        segment.status = SegmentStatus::Complete;
+                        checkpoint.record(&segment);
+                        return Ok(SegmentOutcome::Done(segment));
+                    }
+                    if segment.offset == 0 {
+                        return Err(TransferError::Http(HttpError::Status(416)));
+                    }
+                    segment.offset = 0;
+                    segment.status = SegmentStatus::Pending;
+                    checkpoint.record(&segment);
+                    continue;
+                }
+                429 => return Ok(rate_limited(segment, checkpoint)),
+                status => return Err(TransferError::Http(HttpError::Status(status))),
             }
-            let mut remaining = chunk.as_ref();
-            while let Some(length) = std::num::NonZeroUsize::new(remaining.len()) {
-                let granted = super::granted_length(pacing, endpoint.id, length, cancel).await?;
-                let (part, rest) = remaining.split_at(granted);
-                writer.write_at(segment.file_offset(), part)?;
-                let length = u64::try_from(granted).unwrap_or(u64::MAX);
-                if !segment.advance(length) {
+            let before = segment.offset;
+            while let Some(chunk) = cancellable(response.body.next_chunk(), cancel).await?? {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(TransferError::Cancelled);
+                }
+                if chunk.is_empty() {
+                    continue;
+                }
+                let length = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+                if length > segment.remaining() {
                     return Err(TransferError::Http(HttpError::Body(
                         "segment write exceeded its range".to_owned(),
                     )));
                 }
-                checkpoint.record(&segment);
-                let _ = progress.send(length);
-                remaining = rest;
+                let mut remaining = chunk.as_ref();
+                while let Some(length) = std::num::NonZeroUsize::new(remaining.len()) {
+                    let granted = super::granted_length(pacing, self.id, length, cancel).await?;
+                    let (part, rest) = remaining.split_at(granted);
+                    writer.write_at(segment.file_offset(), part)?;
+                    let length = u64::try_from(granted).unwrap_or(u64::MAX);
+                    if !segment.advance(length) {
+                        return Err(TransferError::Http(HttpError::Body(
+                            "segment write exceeded its range".to_owned(),
+                        )));
+                    }
+                    checkpoint.record(&segment);
+                    let _ = progress.send(length);
+                    remaining = rest;
+                }
             }
-        }
-        if segment.offset == before {
-            return Err(TransferError::Http(HttpError::Body(
-                "server returned an empty segment body".to_owned(),
-            )));
+            if segment.offset == before {
+                return Err(TransferError::Http(HttpError::Body(
+                    "server returned an empty segment body".to_owned(),
+                )));
+            }
         }
     }
 }
@@ -487,6 +478,35 @@ async fn download_segment(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reducing_to_one_does_not_spend_a_retry() {
+        let concurrency = SharedConcurrency::new(2);
+        let mut retries = HashMap::new();
+        let segment = Segment::new(0, ByteRange::new(0, 10));
+
+        assert_eq!(
+            rate_limit_retry(&concurrency, &mut retries, &segment, 0).unwrap(),
+            1
+        );
+        assert!(retries.is_empty());
+    }
+
+    #[test]
+    fn rate_limit_retry_budget_resets_when_offset_changes() {
+        let concurrency = SharedConcurrency::new(1);
+        let mut retries = HashMap::new();
+        let mut segment = Segment::new(0, ByteRange::new(0, 10));
+
+        rate_limit_retry(&concurrency, &mut retries, &segment, 1).unwrap();
+        assert!(matches!(
+            rate_limit_retry(&concurrency, &mut retries, &segment, 1),
+            Err(TransferError::Http(HttpError::Status(429)))
+        ));
+
+        segment.offset += 1;
+        assert!(rate_limit_retry(&concurrency, &mut retries, &segment, 1).is_ok());
+    }
 
     #[derive(Default)]
     struct RecordingSink {
@@ -749,37 +769,34 @@ mod tests {
         let segment = Segment::new(0, ByteRange::new(0, 8));
         let http = LimitedOnceHttp::new(b"abcdefgh".to_vec());
         http.limited.store(true, Ordering::SeqCst);
-        let storage = VecStorage::default();
+        let storage = Arc::new(VecStorage::default());
         let destination = PathBuf::from("file.bin");
         let url = Url::parse("https://example.test/file.bin").expect("url");
-        let endpoint = Endpoint {
-            id,
-            http: &http,
-            storage: &storage,
-            url: &url,
-            representation: None,
-            destination: &destination,
-            total: 12,
-        };
-        let checkpoint = Checkpoint {
+        let checkpoint = Arc::new(Checkpoint {
             id,
             sink: None,
             state: Mutex::new(CheckpointState {
                 segments: vec![segment],
                 dirty: false,
             }),
-        };
+        });
         let pacing = FirstSlicePacing(AtomicUsize::new(0));
-        let cancel = AtomicBool::new(false);
+        let cancel = Arc::new(AtomicBool::new(false));
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-        let future = download_segment(
-            &endpoint,
-            segment,
-            &cancel,
-            &sender,
-            &checkpoint,
-            Some(&pacing),
-        );
+        let context = Context {
+            id,
+            http: Arc::new(http),
+            storage: storage.clone(),
+            url,
+            representation: None,
+            destination,
+            total: 12,
+            cancel: Arc::clone(&cancel),
+            progress: sender,
+            checkpoint: Arc::clone(&checkpoint),
+            pacing: Some(Arc::new(pacing)),
+        };
+        let future = context.download_segment(segment);
         tokio::pin!(future);
         tokio::select! {
             biased;
@@ -851,18 +868,9 @@ mod tests {
     async fn rejected_segment(http: PartialHttp) -> Result<SegmentOutcome, TransferError> {
         let id = DownloadId::from_uuid(uuid::Uuid::from_u128(1));
         let segment = Segment::new(0, ByteRange::new(0, 4));
-        let storage = VecStorage::default();
+        let storage = Arc::new(VecStorage::default());
         let destination = PathBuf::from("file.bin");
         let url = Url::parse("https://example.test/file.bin").expect("url");
-        let endpoint = Endpoint {
-            id,
-            http: &http,
-            storage: &storage,
-            url: &url,
-            representation: None,
-            destination: &destination,
-            total: 4,
-        };
         let checkpoint = Checkpoint {
             id,
             sink: None,
@@ -872,15 +880,20 @@ mod tests {
             }),
         };
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-        let result = download_segment(
-            &endpoint,
-            segment,
-            &AtomicBool::new(false),
-            &sender,
-            &checkpoint,
-            None,
-        )
-        .await;
+        let context = Context {
+            id,
+            http: Arc::new(http),
+            storage: storage.clone(),
+            url,
+            representation: None,
+            destination,
+            total: 4,
+            cancel: Arc::new(AtomicBool::new(false)),
+            progress: sender,
+            checkpoint: Arc::new(checkpoint),
+            pacing: None,
+        };
+        let result = context.download_segment(segment).await;
         assert!(storage.data.lock().expect("lock").is_empty());
         assert!(receiver.try_recv().is_err());
         result
