@@ -62,7 +62,8 @@ The Settings screen holds user preferences. **Save** applies the draft. **Cancel
 ## Embedded browser
 
 - **Address bar.** The address bar accepts HTTP and HTTPS URLs with a host. It prepends `https://` when the scheme is omitted.
-- **History column.** The History toggle shows the visited pages vertically beside the webview, newest first. Each row shows the visit hour (`HH:MM`), the title and the domain. Selecting an entry navigates to it and closes the column. Core records web URLs only, ignores consecutive repeats, moves revisits to the front and keeps the newest 500 entries in `history.json`. The webview profile keeps cookies and cache across restarts. The browser opens its default page on launch; it does not restore the previous navigation stack.
+- **Startup.** The app opens on Downloads. If the embedded browser is enabled, the webview loads its default page when the user first opens the Browser tab. The webview profile keeps cookies and cache across restarts, but the browser does not restore the previous navigation stack.
+- **History column.** The History toggle shows the visited pages vertically beside the webview, newest first. Each row shows the visit hour (`HH:MM`), the title and the domain. Selecting an entry navigates to it and closes the column. Core records web URLs only, ignores consecutive repeats, moves revisits to the front and keeps the newest 500 entries in `history.json`.
 - **Find files.** The browser samples the current page and frames for images, links to downloadable files (including installers, archives and disk images) and links to video files while the Browser tab is open. The toolbar button and modal title show the number of results. The modal lets users change image, file and video filters and frame depth. Each result has its own full-width row with the URL in small text above the filename. Video results show `Duration: ` and their elapsed time below the filename, with an empty time when unavailable. Other file types keep two lines. Hover shows the full URL. Depth 1 scans the main page, depth 2 includes direct frames, and higher values include nested frames. Windows scans same-origin and cross-origin frames when the WebView2 runtime exposes them. Linux scans the main page and same-origin frames it can reach. The modal marks results as incomplete when a frame is inaccessible or the scan reaches a work limit.
 - **Stream manifests.** With Videos enabled, Find files lists direct HLS and DASH manifest links and manifests from network responses the browser can attribute to the current page. On Windows, network capture also follows cross-origin iframes when WebView2 exposes them. Results update as playback makes requests. Frame depth applies to the page scan; network coverage depends on the webview runtime. If Videos was off when playback began, replay or reload to capture earlier requests. Selecting a manifest opens confirmation for the video.
 - **HLS playlist labels.** Find files checks playlists in the background. A master shows its default audio name when known. A media playlist warns that it may omit separate audio. Results labeled **Audio only** or **Subtitles only** identify separate renditions.
@@ -73,14 +74,14 @@ The Settings screen holds user preferences. **Save** applies the draft. **Cancel
 
 ## Visual language
 
-- **Semantic colours only.** Screens consume named roles from the theme (`accent`, `success`, `warning`, `danger`, `surface`, `text`). No screen defines a colour, and no palette value appears in widget code.
+- **Semantic colours only.** Use named roles from the theme (`accent`, `success`, `warning`, `danger`, `surface`, `text`).
 - **Light and dark palettes.** The theme module provides both and follows the system preference by default. Both themes carry the same roles, so a screen never branches on light or dark.
-- **One source for design tokens.** The theme module is the only place that defines colours, sizes, spacing, typography, corner radii and borders. Every screen and widget consumes these named tokens; no literal visual value appears anywhere else.
-- **Change once, apply everywhere.** Editing a token updates every screen that uses it. No screen keeps a private copy of a colour, size or spacing value.
-- **Theme-owned scales.** Spacing, typography, corners and borders come from named theme scales. Widgets do not hardcode visual values.
+- **One source for design tokens.** Define colours, sizes, spacing, typography, corner radii and borders in the theme module. Widgets use named tokens so a change applies everywhere the token is used.
 - **Modern appearance.** The interface looks current: flat surfaces, restrained depth and a clean type hierarchy. No widget falls back to default egui styling.
 - **Aligned components.** Widgets align to the theme grid, share consistent edges and gaps, and line up along common rows and columns. No screen ships with misaligned or drifting controls.
 - **Consistent icons.** Every icon has a tooltip built from the catalog.
+
+Known deviations from theme-owned styling include a locally defined hover tint on download rows and a hardcoded width for the download row menu.
 
 ### Palettes
 

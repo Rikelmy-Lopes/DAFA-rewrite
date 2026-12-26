@@ -58,7 +58,7 @@ Add a folder under `crates/core/src/features/` for a new concern. A feature owns
 3. The feature use case loads or updates its model, enforces invariants and calls the interfaces it needs.
 4. The feature's adapters perform network, filesystem, config, logging or i18n work.
 5. The feature emits events. The dispatcher publishes them to the GUI.
-6. The view model applies events and repaints. The UI thread polls results; it never blocks on network or disk.
+6. The view model applies events and repaints. During normal operation, the UI thread polls results without waiting for network or disk I/O.
 
 Reads use queries; writes use commands. The webview is a GUI adapter: it reports links and messages to the composition root, and the app enqueues captures through a feature use case. `core` never sees `wry`.
 
@@ -107,7 +107,7 @@ Feature events include `DownloadQueued`, `DownloadStarted`, `DownloadProgress`, 
 Downloads must support the following transfer modes and bandwidth control:
 
 - **Single stream.** A download can complete over one HTTP connection. Segmentation is optional; a download does not need parts to finish.
-- **Segments (parts).** A download can be split into segments. Each segment owns an index, byte range and progress. A download owns its segments and segment metadata. Segments run concurrently within the download. The storage adapter creates the `.part` file at full size before transfer and writes each segment at its byte offset. There are no per-segment files. Range requests, resume offsets and cancellation apply per segment. Segmentation requires a known size and either advertised range support or saved segments with a strong ETag. The download state persists the range-support flag and any strong ETag scoped to the final response URL. Range requests verify the returned range and use `If-Match` when a strong ETag is known. Without an ETag, a server that supports ranges can still resume, but DAFA cannot detect a same-size replacement. If a range is rejected or the known ETag no longer matches, the transfer restarts from zero in a single stream.
+- **Segments (parts).** A download can be split into segments. Each segment owns an index, byte range and progress. A download owns its segments and segment metadata. Segments run concurrently within the download. The storage adapter creates the `.part` file at full size before transfer and writes each segment at its byte offset. There are no per-segment files. Range requests, resume offsets and cancellation apply per segment. Segmentation requires a known size and either advertised range support or saved segments with a strong ETag. The download state persists the range-support flag and any strong ETag scoped to the final response URL. Range requests verify the returned range and use `If-Match` when a strong ETag is known. Without an ETag, a server that supports ranges can still resume, but DAFA cannot detect a same-size replacement.
 - **Global bandwidth.** One global limit is shared by every running download that has no individual limit. Those downloads draw from a single token bucket, so their combined rate never exceeds `max_download_speed`. A download with its own limit uses a separate bucket and keeps that limit. More segments or more concurrent downloads do not raise total speed; every chunk is paced before it is written.
 
 The global bandwidth budget is separate from [queue concurrency](#queue-scheduler).
@@ -141,9 +141,10 @@ The global bandwidth budget is separate from [queue concurrency](#queue-schedule
 - Segment size is an equal split of the total across `segment_count`, with the last segment shorter. `segment_count` is a target, not a guarantee. Use fewer segments when `total / segment_count` is below the `1 MiB` (1,048,576-byte) minimum.
 - Segments are owned by their download. A running download may use up to `segment_count` segments. There is no separate global segment-worker limit; total segments can exceed `max_concurrent_downloads`.
 - The storage adapter writes at segment offsets and syncs segment data before marking the segment complete. It also syncs the `.part` before publishing the destination.
+- If the server ignores a segment range and returns `200`, the segmented transfer treats it as `412`. A failed ETag precondition also returns `412`. These failures do not trigger an automatic single-stream restart.
 - On `416`, an incomplete segment with a nonzero checkpoint restarts at its range start. A segment already at its full length is complete. A `416` at offset zero fails the segment.
 - Chunked or unknown-total responses use a single sequential stream on the `.part`. They are not segmented and do not preallocate the `.part`.
-- An interrupted response body is retried from the last checkpoint: the single stream resumes at the `.part` length and each segment resumes at its saved offset. A restarted stream truncates the `.part` only when the server ignores the range.
+- An interrupted response body can be retried from a usable checkpoint. Segments resume at their saved offsets. A single stream resumes at the `.part` length when the saved offset is usable; if it receives a full `200` response, it clears the partial file and writes from byte zero.
 - Cancel stops workers at checkpoints and keeps the `.part` and segment state. A cancelled download cannot be resumed.
 
 ### Video downloads
@@ -223,7 +224,7 @@ Downloads survive restarts through JSON state files, written atomically (tempora
 - `Failed` stays failed for a user retry.
 - `Cancelled` stays cancelled.
 
-A missing or corrupt `downloads.json` starts an empty queue with a warning. A record missing a required field makes the file corrupt; older records receive no migration defaults. A filesystem read error aborts startup.
+A missing `downloads.json` starts an empty queue with a warning. The same applies if the file cannot be decoded as the expected schema, including when a record lacks a required field. Older records receive no migration defaults. After decoding, the loader logs and skips individual records with an invalid source URL or timestamp and restores the remaining records. A filesystem read error aborts startup.
 
 ### Segment state
 
@@ -254,9 +255,9 @@ Never log secrets, credentials or a full URL with a query string. Log a redacted
 
 ## Concurrency and lifecycle
 
-The egui thread owns UI state. The webview owns its platform UI-thread lifecycle and communicates only by messages. Download and filesystem work runs on background tokio tasks; results cross back through channels or messages. Only the UI thread touches egui state.
+The egui thread owns UI state. The webview owns its platform UI-thread lifecycle and communicates only by messages. During normal operation, download and filesystem work runs on background Tokio tasks; results cross back through channels or messages. Only the UI thread touches egui state.
 
-Transfers follow the [download limits](#download-requirements) and [scheduler rules](#queue-scheduler). Shutdown stops new downloads from starting, cancels active transfers, waits for the workers, and flushes the queue.
+Transfers follow the [download limits](#download-requirements) and [scheduler rules](#queue-scheduler). At shutdown, the app's exit callback prevents new transfers from starting, requests cancellation of active transfers, and waits for the workers. It then flushes the queue synchronously before returning.
 
 There is no global mutable state. The composition root owns the object graph and injects it.
 
@@ -266,7 +267,7 @@ A scheduler owns queue order and the running-download limit. It exists only whil
 
 ## Async runtime
 
-The program uses [tokio](https://tokio.rs) as its async runtime. All asynchronous application tasks run on tokio, including command dispatch, use-case execution, event delivery, downloads, segment transfers, network requests, filesystem I/O and queue scheduling. The egui thread never blocks on async work; it polls completed results and repaints.
+The program uses [Tokio](https://tokio.rs) as its async runtime. All asynchronous application tasks run on Tokio, including command dispatch, use-case execution, event delivery, downloads, segment transfers, network requests, filesystem I/O and queue scheduling. During the frame loop, egui polls completed results and repaints. See [Concurrency and lifecycle](#concurrency-and-lifecycle) for shutdown.
 
 Use one runtime per process, created and owned by the composition root. Run application tasks on that runtime. Offload blocking work, such as synchronous file writes, with `spawn_blocking` instead of blocking an async worker. Share state with tokio channels and synchronization primitives; do not add global mutable state. Do not run application tasks on a second async runtime.
 
