@@ -50,7 +50,8 @@ pub fn download_row_actions(state: DownloadState, id: DownloadId) -> DownloadRow
 
     let availability = |action, enabled| ActionAvailability { action, enabled };
     let pausing = state == Pausing;
-    let completed = state == Completed;
+    let can_open = state.can_open();
+    let can_remove = state.can_remove();
     let toggle = match state {
         Added | Paused => Some(availability(Resume(id), true)),
         Queued | Running | Pausing => Some(availability(Pause(id), !pausing)),
@@ -61,14 +62,14 @@ pub fn download_row_actions(state: DownloadState, id: DownloadId) -> DownloadRow
     DownloadRowActions {
         toggle,
         menu: [
-            availability(OpenFile(id), completed),
-            availability(OpenFolder(id), completed),
+            availability(OpenFile(id), can_open),
+            availability(OpenFolder(id), can_open),
             availability(
                 Cancel(id),
                 !matches!(state, Pausing | Completed | Cancelled),
             ),
-            availability(Remove(id), !pausing),
-            availability(DeleteFiles(id), !pausing),
+            availability(Remove(id), can_remove),
+            availability(DeleteFiles(id), can_remove),
         ],
     }
 }

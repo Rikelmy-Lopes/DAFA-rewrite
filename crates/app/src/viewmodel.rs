@@ -53,7 +53,7 @@ fn selectable_ids(
     downloads: impl Iterator<Item = (DownloadId, DownloadState)>,
 ) -> HashSet<DownloadId> {
     downloads
-        .filter(|(_, state)| *state != DownloadState::Pausing)
+        .filter(|(_, state)| state.can_remove())
         .map(|(id, _)| id)
         .collect()
 }

@@ -86,7 +86,7 @@ fn show_row(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme, downlo
         egui::vec2(ui.available_width(), row_height),
         egui::Sense::click(),
     );
-    let openable = download.state == DownloadState::Completed;
+    let openable = download.state.can_open();
 
     let mut row_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
     let hovered = response.contains_pointer();
@@ -188,7 +188,7 @@ fn show_row_columns(
             }
         }
         let mut selected = view_model.is_selected(id);
-        let selectable = download.state != DownloadState::Pausing;
+        let selectable = download.state.can_remove();
         let response = ui.add_enabled(selectable, egui::Checkbox::new(&mut selected, ""));
         if response.changed() {
             view_model.toggle_selection(id);

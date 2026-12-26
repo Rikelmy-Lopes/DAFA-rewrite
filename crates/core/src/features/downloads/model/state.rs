@@ -36,6 +36,18 @@ pub struct TransitionError {
 }
 
 impl DownloadState {
+    /// Returns whether the downloaded file or its folder can be opened.
+    #[must_use]
+    pub const fn can_open(&self) -> bool {
+        matches!(self, Self::Completed)
+    }
+
+    /// Returns whether the download can be removed or selected for bulk removal.
+    #[must_use]
+    pub const fn can_remove(&self) -> bool {
+        !matches!(self, Self::Pausing)
+    }
+
     /// Returns the catalog key for the state label.
     #[must_use]
     pub const fn label_key(&self) -> &'static str {
@@ -116,6 +128,23 @@ mod tests {
         DownloadState::Failed,
         DownloadState::Cancelled,
     ];
+
+    #[test]
+    fn opening_requires_a_completed_download() {
+        let eligible: Vec<_> = ALL.into_iter().filter(DownloadState::can_open).collect();
+
+        assert_eq!(eligible, [DownloadState::Completed]);
+    }
+
+    #[test]
+    fn only_pausing_downloads_block_removal() {
+        let blocked: Vec<_> = ALL
+            .into_iter()
+            .filter(|state| !state.can_remove())
+            .collect();
+
+        assert_eq!(blocked, [DownloadState::Pausing]);
+    }
 
     #[test]
     fn every_allowed_transition_succeeds() {

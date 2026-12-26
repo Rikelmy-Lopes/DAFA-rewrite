@@ -490,9 +490,9 @@ impl DownloadsService {
             let Some(download) = queue.get(id) else {
                 return Err(DownloadError::NotFound(id));
             };
-            if download.state == DownloadState::Pausing {
+            if !download.state.can_remove() {
                 return Err(DownloadError::InvalidTransition(TransitionError {
-                    from: DownloadState::Pausing,
+                    from: download.state,
                     to: DownloadState::Cancelled,
                 }));
             }
