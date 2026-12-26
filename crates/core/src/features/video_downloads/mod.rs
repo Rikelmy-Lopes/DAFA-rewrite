@@ -40,6 +40,18 @@ pub struct VideoSource {
 }
 
 impl VideoSource {
+    /// Creates a source without an explicit variant or resolution selection.
+    #[must_use]
+    pub const fn new(format: VideoFormat) -> Self {
+        Self {
+            format,
+            resolution: None,
+            origin: None,
+            hls_variant: None,
+            audio_only: false,
+        }
+    }
+
     /// Returns the extension matching the output container's content.
     #[must_use]
     pub const fn file_extension(&self) -> &'static str {
@@ -60,6 +72,13 @@ pub struct VideoOption {
     pub estimated_bytes: Option<u64>,
     /// Media duration, when the manifest provides enough data.
     pub duration: Option<std::time::Duration>,
+}
+
+impl VideoOption {
+    /// Selects the highest declared resolution, falling back to an undeclared one.
+    pub(crate) fn preferred(options: &[Self]) -> Option<&Self> {
+        options.iter().max_by_key(|option| option.resolution)
+    }
 }
 
 /// Returns whether a URL path has a recognized video file or manifest extension.

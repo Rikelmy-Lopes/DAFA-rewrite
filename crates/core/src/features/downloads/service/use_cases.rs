@@ -23,7 +23,9 @@ use crate::features::downloads::model::state::{DownloadState, TransitionError};
 use crate::features::downloads::service::runner::{checkpoint_bytes, start_ready, Shared};
 use crate::features::downloads::service::{DownloadPreview, DownloadPreviewKind, DownloadsService};
 use crate::features::downloads::url::parse_source;
-use crate::features::video_downloads::{HlsPlaylist, VideoError, VideoFormat, VideoSource};
+use crate::features::video_downloads::{
+    HlsPlaylist, VideoError, VideoFormat, VideoOption, VideoSource,
+};
 use crate::ids::DownloadId;
 use crate::logging::{format_error_chain, redact_url};
 use crate::ports::net::{HeadResponse, HttpOrigin};
@@ -118,13 +120,11 @@ impl DownloadsService {
                 )
                 .await
                 .map_err(video_error)?;
-            let source = source.cloned().unwrap_or(VideoSource {
-                format,
-                resolution: None,
-                origin: None,
-                hls_variant: None,
-                audio_only: false,
-            });
+            let mut source = source.cloned().unwrap_or_else(|| VideoSource::new(format));
+            if source.resolution.is_none() {
+                source.resolution =
+                    VideoOption::preferred(&options).and_then(|option| option.resolution);
+            }
             let filename = resolve_available_filename(
                 &video_filename(&url, source.file_extension()),
                 directory,
@@ -330,14 +330,9 @@ impl DownloadsService {
             .options(url, format, None, None)
             .await
             .map_err(video_error)?;
-        Ok(options.last().map(|option| {
-            let source = VideoSource {
-                format,
-                resolution: option.resolution,
-                origin: None,
-                hls_variant: None,
-                audio_only: false,
-            };
+        Ok(VideoOption::preferred(&options).map(|option| {
+            let mut source = VideoSource::new(format);
+            source.resolution = option.resolution;
             (source, option.estimated_bytes)
         }))
     }
@@ -686,7 +681,6 @@ mod tests {
     use crate::features::downloads::ports::SegmentPersistence;
     use crate::features::downloads::segment_store::SegmentLoad;
     use crate::features::downloads::service::test_support::*;
-    use crate::features::video_downloads::VideoOption;
     use crate::ports::fs::StoragePort;
 
     #[tokio::test]
@@ -933,6 +927,62 @@ mod tests {
                 },
             }
         );
+    }
+
+    #[tokio::test]
+    async fn video_preview_selects_the_same_default_as_discovery() {
+        let fixture = fixture(MemoryHttp::new(vec![DASH_CHOICES.to_vec()]), 1);
+        let url = "https://example.test/stream.mpd";
+        let preview = fixture
+            .service
+            .preview(url, Path::new("chosen"))
+            .await
+            .unwrap();
+        let (discovered, _) = fixture
+            .service
+            .discover_video(&Url::parse(url).unwrap(), VideoFormat::Dash)
+            .await
+            .unwrap()
+            .unwrap();
+        let DownloadPreviewKind::Video { source, .. } = preview.kind else {
+            panic!("expected video preview");
+        };
+        assert_eq!(source.resolution, Some(1080));
+        assert_eq!(source, discovered);
+    }
+
+    const DASH_CHOICES: &[u8] = br#"<MPD mediaPresentationDuration="PT6S">
+      <Period><AdaptationSet mimeType="video/mp4">
+        <SegmentTemplate duration="2" initialization="$RepresentationID$/init.mp4"
+          media="$RepresentationID$/$Number$.m4s"/>
+        <Representation id="high" height="1080" bandwidth="2000"/>
+        <Representation id="low" height="480" bandwidth="1000"/>
+      </AdaptationSet></Period>
+    </MPD>"#;
+
+    #[tokio::test]
+    async fn video_preview_preserves_an_explicit_resolution() {
+        let fixture = fixture(MemoryHttp::new(vec![DASH_CHOICES.to_vec()]), 1);
+        let source = VideoSource {
+            resolution: Some(480),
+            ..VideoSource::new(VideoFormat::Dash)
+        };
+        let preview = fixture
+            .service
+            .preview_with_source(
+                "https://example.test/stream.mpd",
+                Path::new("chosen"),
+                Some(&source),
+            )
+            .await
+            .unwrap();
+        let DownloadPreviewKind::Video {
+            source: selected, ..
+        } = preview.kind
+        else {
+            panic!("expected video preview");
+        };
+        assert_eq!(selected, source);
     }
 
     #[tokio::test]

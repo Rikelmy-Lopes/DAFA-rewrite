@@ -271,10 +271,7 @@ impl PendingDownload {
                 }
                 file.size_bytes = total_size;
             }
-            DownloadPreviewKind::Video {
-                mut source,
-                options,
-            } => {
+            DownloadPreviewKind::Video { source, options } => {
                 let retry = self.video_retry().map(|(id, _)| id);
                 if retry.is_none() {
                     if let Some(title) = &self.title_name {
@@ -283,7 +280,6 @@ impl PendingDownload {
                         self.file_name = file_name;
                     }
                 }
-                source.resolution = options.last().and_then(|option| option.resolution);
                 let mut video = PendingVideo::new(source, retry);
                 video.options = options;
                 self.kind = PendingKind::Video(video);
@@ -355,13 +351,7 @@ impl ViewModel {
                 .ok()
                 .as_ref()
                 .and_then(VideoFormat::from_url)
-                .map(|format| VideoSource {
-                    format,
-                    resolution: None,
-                    origin: None,
-                    hls_variant: None,
-                    audio_only: false,
-                })
+                .map(VideoSource::new)
         });
         self.pending.push_back(PendingDownload::from_url_with_title(
             url,
@@ -443,7 +433,7 @@ mod tests {
         );
         let source = VideoSource {
             format: VideoFormat::Hls,
-            resolution: None,
+            resolution: Some(480),
             origin: None,
             hls_variant: None,
             audio_only: false,
@@ -468,11 +458,11 @@ mod tests {
         assert_eq!(pending.filename(), "1.mp4");
         assert_eq!(
             pending.video().and_then(|source| source.resolution),
-            Some(720)
+            Some(480)
         );
         assert_eq!(
             pending.duration(),
-            Some(std::time::Duration::from_secs(720))
+            Some(std::time::Duration::from_secs(480))
         );
     }
 
