@@ -8,7 +8,7 @@ use time::OffsetDateTime;
 use url::Url;
 
 use crate::features::downloads::error::DownloadError;
-use crate::features::downloads::model::download::Download;
+use crate::features::downloads::model::download::{Download, RetryAction};
 use crate::features::downloads::model::progress::Progress;
 use crate::features::downloads::model::queue::Queue;
 use crate::features::downloads::model::state::DownloadState;
@@ -61,6 +61,8 @@ struct DownloadRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     representation: Option<crate::ports::net::Representation>,
     last_error: Option<String>,
+    #[serde(default)]
+    retry_action: Option<RetryAction>,
     created_at: i64,
     updated_at: i64,
 }
@@ -85,6 +87,7 @@ impl DownloadRecord {
             supports_ranges: download.supports_ranges,
             representation: download.representation.clone(),
             last_error: download.last_error.clone(),
+            retry_action: Some(download.retry_action),
             created_at: download.created_at.unix_timestamp(),
             updated_at: download.updated_at.unix_timestamp(),
         }
@@ -120,6 +123,16 @@ impl DownloadRecord {
         download
             .progress
             .set_parts(self.completed_parts, self.total_parts);
+        // Older queues recorded this retry action only as an error key.
+        download.retry_action = self.retry_action.unwrap_or_else(|| {
+            if download.video.is_some()
+                && self.last_error.as_deref() == Some("errors.video.resolution_unavailable")
+            {
+                RetryAction::ChooseResolution
+            } else {
+                RetryAction::Retry
+            }
+        });
         download.last_error = self.last_error;
         download.updated_at = updated_at;
         Some(download)
@@ -344,6 +357,37 @@ mod tests {
         let restored = store.load().expect("load");
 
         assert_eq!(restored.queue.ordered()[0].video, Some(source));
+    }
+
+    #[test]
+    fn typed_retry_action_survives_a_display_key_change() {
+        let mut item = download(1, DownloadState::Failed, 10);
+        item.retry_action = RetryAction::ChooseResolution;
+        item.last_error = Some("replacement.display.key".to_owned());
+
+        let record = serde_json::to_value(DownloadRecord::from_download(&item)).unwrap();
+        let restored: DownloadRecord = serde_json::from_value(record).unwrap();
+
+        assert_eq!(
+            restored.into_download().unwrap().retry_action,
+            RetryAction::ChooseResolution
+        );
+    }
+
+    #[test]
+    fn legacy_video_failure_restores_the_resolution_picker_action() {
+        let mut item = download(1, DownloadState::Failed, 10);
+        item.video = Some(serde_json::from_str(r#"{"format":"hls","resolution":720}"#).unwrap());
+        item.last_error = Some("errors.video.resolution_unavailable".to_owned());
+        let mut record = serde_json::to_value(DownloadRecord::from_download(&item)).unwrap();
+        record.as_object_mut().unwrap().remove("retry_action");
+
+        let restored: DownloadRecord = serde_json::from_value(record).unwrap();
+
+        assert_eq!(
+            restored.into_download().unwrap().retry_action,
+            RetryAction::ChooseResolution
+        );
     }
 
     #[test]

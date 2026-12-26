@@ -6,13 +6,13 @@ use time::OffsetDateTime;
 
 use crate::dispatch::Event;
 use crate::features::downloads::events::{DownloadCompleted, DownloadFailed, DownloadPaused};
-use crate::features::downloads::model::download::Download;
+use crate::features::downloads::model::download::{Download, RetryAction};
 use crate::features::downloads::model::state::DownloadState;
 
 pub(super) enum CompletionOutcome {
     Published,
     Cancelled,
-    Failed(&'static str),
+    Failed(&'static str, RetryAction),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,18 +49,20 @@ pub(super) fn apply(
                 cleanup,
             });
         }
-        (Running | Pausing, Cancelled) | (Pausing, Failed(_)) => {
+        (Running | Pausing, Cancelled) | (Pausing, Failed(..)) => {
             // Running must pass through Pausing, even for a cancelled transfer.
             if download.state == Running {
                 download.transition_to(Pausing, now).ok()?;
             }
             download.transition_to(DownloadState::Paused, now).ok()?;
             download.last_error = None;
+            download.retry_action = RetryAction::Retry;
             Arc::new(DownloadPaused { id })
         }
-        (Running, Failed(key)) => {
+        (Running, Failed(key, retry_action)) => {
             download.transition_to(DownloadState::Failed, now).ok()?;
             download.last_error = Some(key.to_owned());
+            download.retry_action = retry_action;
             Arc::new(DownloadFailed {
                 id,
                 message_key: key.to_owned(),
@@ -137,8 +139,14 @@ mod tests {
         for (state, outcome) in [
             (DownloadState::Running, CompletionOutcome::Cancelled),
             (DownloadState::Pausing, CompletionOutcome::Cancelled),
-            (DownloadState::Pausing, CompletionOutcome::Failed(TRANSFER)),
-            (DownloadState::Pausing, CompletionOutcome::Failed(STORAGE)),
+            (
+                DownloadState::Pausing,
+                CompletionOutcome::Failed(TRANSFER, RetryAction::Retry),
+            ),
+            (
+                DownloadState::Pausing,
+                CompletionOutcome::Failed(STORAGE, RetryAction::Retry),
+            ),
         ] {
             let mut download = download(state);
 
@@ -159,8 +167,12 @@ mod tests {
         for key in [TRANSFER, STORAGE] {
             let mut download = download(DownloadState::Running);
 
-            let completion =
-                apply(&mut download, CompletionOutcome::Failed(key), NOW).expect("completion");
+            let completion = apply(
+                &mut download,
+                CompletionOutcome::Failed(key, RetryAction::Retry),
+                NOW,
+            )
+            .expect("completion");
 
             assert_eq!(download.state, DownloadState::Failed);
             assert_eq!(download.last_error.as_deref(), Some(key));
@@ -189,7 +201,7 @@ mod tests {
             for outcome in [
                 CompletionOutcome::Published,
                 CompletionOutcome::Cancelled,
-                CompletionOutcome::Failed(TRANSFER),
+                CompletionOutcome::Failed(TRANSFER, RetryAction::Retry),
             ] {
                 assert!(apply(&mut download, outcome, NOW).is_none());
                 assert_eq!(download.state, state);

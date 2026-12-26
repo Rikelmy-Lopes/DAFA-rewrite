@@ -12,7 +12,7 @@ use crate::dispatch::{Event, EventBus};
 use crate::features::downloads::bandwidth::BandwidthGovernor;
 use crate::features::downloads::error::DownloadError;
 use crate::features::downloads::events::{DownloadStarted, QueueChanged};
-use crate::features::downloads::model::download::Download;
+use crate::features::downloads::model::download::{Download, RetryAction};
 use crate::features::downloads::model::progress::Progress;
 use crate::features::downloads::model::queue::Queue;
 use crate::features::downloads::model::segment::{split, uses_segmented_mode};
@@ -488,7 +488,10 @@ impl Shared {
                     error = %format_error_chain(&error),
                     "completed download could not be renamed from its temporary path"
                 );
-                Some(CompletionOutcome::Failed("errors.download.storage"))
+                Some(CompletionOutcome::Failed(
+                    "errors.download.storage",
+                    RetryAction::Retry,
+                ))
             }
         }
     }
@@ -522,7 +525,11 @@ impl Shared {
             return CompletionOutcome::Cancelled;
         }
         log_transfer_failure(download, error);
-        CompletionOutcome::Failed(transfer_error_key(error))
+        let retry_action = match error {
+            TransferError::Video { retry_action, .. } => *retry_action,
+            _ => RetryAction::Retry,
+        };
+        CompletionOutcome::Failed(transfer_error_key(error), retry_action)
     }
 }
 
@@ -767,6 +774,10 @@ fn video_transfer_error(error: VideoError) -> TransferError {
     }
     TransferError::Video {
         message_key: error.message_key(),
+        retry_action: match error {
+            VideoError::ResolutionUnavailable => RetryAction::ChooseResolution,
+            _ => RetryAction::Retry,
+        },
         diagnostic: format_error_chain(&error),
     }
 }
@@ -871,6 +882,19 @@ mod tests {
     use tokio::sync::{mpsc, Semaphore};
 
     use super::*;
+
+    #[test]
+    fn unavailable_video_resolution_requires_a_new_selection() {
+        let error = video_transfer_error(VideoError::ResolutionUnavailable);
+
+        assert!(matches!(
+            error,
+            TransferError::Video {
+                retry_action: RetryAction::ChooseResolution,
+                ..
+            }
+        ));
+    }
     use crate::features::downloads::commands::{
         CancelDownload, EnqueueMode, PauseDownload, SetDownloadBandwidthLimit,
     };

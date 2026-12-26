@@ -22,6 +22,7 @@ use crate::features::downloads::commands::{
 use crate::features::downloads::error::DownloadError;
 use crate::features::downloads::events::QueueChanged;
 use crate::features::downloads::model::download::Download;
+pub use crate::features::downloads::model::download::RetryAction;
 use crate::features::downloads::model::filename::part_path;
 use crate::features::downloads::model::queue::Queue;
 use crate::features::downloads::model::state::DownloadState;
@@ -114,6 +115,8 @@ pub struct DownloadView {
     pub bandwidth_limit: Option<u64>,
     /// Last failure detail, when failed.
     pub last_error: Option<String>,
+    /// Action to offer when retrying this download.
+    pub retry_action: RetryAction,
     /// Creation time.
     pub created_at: OffsetDateTime,
     /// Last modification time.
@@ -156,6 +159,7 @@ impl From<&Download> for DownloadView {
             elapsed: download.progress.elapsed(),
             bandwidth_limit: download.bandwidth_limit,
             last_error: download.last_error.clone(),
+            retry_action: download.retry_action,
             created_at: download.created_at,
             updated_at: download.updated_at,
             segments_running: 0,

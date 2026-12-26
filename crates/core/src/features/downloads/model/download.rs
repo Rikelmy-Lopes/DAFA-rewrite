@@ -38,6 +38,8 @@ pub struct Download {
     pub representation: Option<crate::ports::net::Representation>,
     /// Last failure message, when failed.
     pub last_error: Option<String>,
+    /// Action to offer when retrying this download.
+    pub retry_action: RetryAction,
     /// Creation time; queue order is oldest first.
     pub created_at: OffsetDateTime,
     /// Last modification time.
@@ -68,6 +70,7 @@ impl Download {
             supports_ranges: false,
             representation: None,
             last_error: None,
+            retry_action: RetryAction::Retry,
             created_at: now,
             updated_at: now,
         }
@@ -104,6 +107,17 @@ impl Download {
     pub fn effective_bandwidth_limit(&self, global_limit: Option<u64>) -> Option<u64> {
         self.bandwidth_limit.or(global_limit)
     }
+}
+
+/// Next action when a user retries a download.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetryAction {
+    /// Retry using the existing download settings.
+    #[default]
+    Retry,
+    /// Ask the user to select an available video resolution.
+    ChooseResolution,
 }
 
 #[cfg(test)]

@@ -207,6 +207,8 @@ pub enum TransferError {
     Video {
         /// Localized message shown in the Downloads tab.
         message_key: &'static str,
+        /// Action to offer when this failure reaches the queue.
+        retry_action: super::model::download::RetryAction,
         /// Technical cause rendered in the log.
         diagnostic: String,
     },

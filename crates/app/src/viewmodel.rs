@@ -15,7 +15,9 @@ use dafa_core::features::downloads::commands::{
 };
 use dafa_core::features::downloads::model::filename::{filename_from_url, FALLBACK_FILENAME};
 use dafa_core::features::downloads::model::state::DownloadState;
-use dafa_core::features::downloads::service::{DownloadPreview, DownloadView, DownloadsService};
+use dafa_core::features::downloads::service::{
+    DownloadPreview, DownloadView, DownloadsService, RetryAction,
+};
 use dafa_core::features::downloads::url::parse_source;
 use dafa_core::features::settings::model::SettingsSnapshot;
 use dafa_core::i18n::Catalog;
@@ -582,9 +584,7 @@ impl ViewModel {
             .rows
             .iter()
             .find(|download| {
-                download.id == id
-                    && download.video.is_some()
-                    && download.last_error.as_deref() == Some("errors.video.resolution_unavailable")
+                download.id == id && download.retry_action == RetryAction::ChooseResolution
             })
             .cloned();
         if let Some(download) = reselect {

@@ -16,7 +16,7 @@ use crate::features::downloads::events::{
 use crate::features::downloads::filename_resolver::{
     resolve_available_filename, resolve_target_with_metadata, ResolvedTarget,
 };
-use crate::features::downloads::model::download::Download;
+use crate::features::downloads::model::download::{Download, RetryAction};
 use crate::features::downloads::model::filename::{filename_from_url, is_valid_explicit_filename};
 use crate::features::downloads::model::progress::Progress;
 use crate::features::downloads::model::state::{DownloadState, TransitionError};
@@ -405,6 +405,7 @@ impl DownloadsService {
                     );
                 }
                 download.last_error = None;
+                download.retry_action = RetryAction::Retry;
                 shared.forget_cancel(id);
                 shared.publish(Arc::new(DownloadQueued { id }));
             },
@@ -440,6 +441,7 @@ impl DownloadsService {
             download.video = Some(video);
             download.progress = Progress::estimated(command.estimated_bytes);
             download.last_error = None;
+            download.retry_action = RetryAction::Retry;
             if let Err(error) = self.shared.save_queue(&queue) {
                 if let Some(download) = queue.get_mut(id) {
                     *download = previous;
