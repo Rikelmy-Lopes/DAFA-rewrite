@@ -2,7 +2,7 @@
 
 **Download Anything From Anywhere.**
 
-Desktop download manager with a built-in browser. Browse in an embedded webview, and send any link straight to the download queue.
+Desktop download manager with a built-in browser. Find downloads in the webview or paste a URL into the download queue.
 
 Written in Rust with [eframe](https://github.com/emilk/egui) / [egui](https://github.com/emilk/egui) for the UI and wry for the embedded webview.
 
@@ -11,16 +11,18 @@ Written in Rust with [eframe](https://github.com/emilk/egui) / [egui](https://gi
 - Embedded browser (webview) to find and capture downloads.
 - Download queue with pause, resume, retry, cancel and remove.
 - Segmented (multi-connection) transfers with resume support.
+- On-demand HLS and DASH video downloads.
 - Command Pattern action layer.
 - JSON configuration and rotating log files.
 
 ## Status
 
-Early scaffolding. The documents describe the target design; code follows them. The headless `dafa-core` crate is implemented; see [docs/status.md](docs/status.md) for exact state.
+The workspace includes the headless download engine and the desktop app. See [docs/status.md](docs/status.md) for implementation and verification status.
 
 ## Requirements
 
-- Rust stable (edition 2021 toolchain).
+- Stable Rust 1.96 or later.
+- Embedded browser: WebView2 on Windows; GTK 3 and WebKitGTK on Linux.
 
 ## Build and run
 

@@ -13,58 +13,56 @@ Interface principles for the egui front end. Every screen in the app crate follo
 
 The UI has exactly three tabs: Downloads, Browser and Settings. The tab bar is persistent and one tab is active at a time. The active tab shows its screen and no other screen's content.
 
-- **Downloads** — the queue, each download's state and the actions available on it: pause, resume, retry, cancel and remove. Cancel keeps the partial `.part` and segment state for resume; remove deletes them but keeps completed files. Remove is destructive and requires confirmation. Each row has a selection checkbox; selecting downloads shows a Delete button left of Add download. Its confirmation lists every selected destination path and offers Remove from list and Delete files. Remove from list keeps completed destination files and deletes temporary data of incomplete downloads; Delete files also deletes destination files in any state. A `Pausing` download disables its pause, resume, cancel and remove actions until it becomes `Paused` or `Completed`.
+- **Downloads** — the queue, each download's state, and its available actions. **Add download** accepts an absolute HTTP or HTTPS URL and opens the same confirmation dialog as a browser capture. On a completed row, double-click opens the file; the row menu can also open its folder.
 - **Browser** — navigation controls, URL input and link capture for the download queue.
 - **Settings** — user preferences, with save as the only primary action.
 
 Each screen owns one purpose. Tabs are top-level navigation; no screen embeds another screen.
 
+Each removable row has a selection checkbox. Selecting rows shows **Delete** left of **Add download**. The batch confirmation lists every selected destination path. Both the row menu and the batch confirmation offer **Remove from list** and **Delete files**; see the [removal policies](architecture.md#download-identity-and-filenames). Both actions require confirmation. A `Pausing` download cannot be paused again, resumed, cancelled, or removed until its active transfer stops.
+
 ## Download progress
 
 Every download in the Downloads screen shows a progress bar with a percentage.
 
-- For direct-file downloads, the percentage is completed bytes divided by total size, shown as a whole number beside the bar. A completed download shows `100%`; its total size is the destination file size on disk.
+- For direct-file downloads with a known, positive total size, the percentage is completed bytes divided by total size, shown as a whole number on the bar.
 - For video downloads, the percentage is completed parts divided by total parts, where parts are the manifest's init and media segments across tracks. The list omits the estimated total size and shows the downloaded byte amount. The confirmation dialog shows the estimated file size.
-- A newly queued download shows `0%` until it starts. A resumed download keeps its last progress and percentage while queued. An added download shows `0%` and stays in the `Added` state until started. Pausing, paused, failed and cancelled downloads keep their last progress and percentage. A `Pausing` download shows the `Pausing` label while the active transfer stops. Remove deletes the download and its partial data. Remove is an action, not a displayed state.
-- While running, when the server does not report a total size, the bar is indeterminate and the percentage shows `?`.
-- The bar updates from coalesced progress events, not every transport chunk.
-- Progress is monotonic within a run. Retry resumes from the last checkpoint and keeps the recorded progress.
+- Newly added or queued downloads with a known, positive total start at `0%`. Resumed downloads display the latest saved progress while queued. A `Pausing` download shows the `Pausing` label while the active transfer stops.
+- Without a positive total size or part count, the bar stays empty and shows **Unknown size** alongside the downloaded byte count.
+- Progress is monotonic within a run. Retry resumes from the last usable checkpoint and can reset progress if the transfer must restart.
 
 ## Download metrics
 
 Each download in the Downloads screen shows its elapsed time and current download speed beside the progress bar.
 
-- Elapsed time is the time since the download started, excluding time while paused. It stops while the download is paused and resumes from the same value. A newly queued download shows `--` until it starts; a resumed download keeps its elapsed time while queued. An added download shows `--` until it starts. It does not reset on retry, which resumes from the last checkpoint.
-- Speed is the current transfer rate, shown with the same size formatter as the downloaded amount, followed by `/s`. It shows `--` while no data is transferred, such as when queued, paused or between chunks.
+- Elapsed time records active transfer time and carries over through pause and retry. Queued downloads hide the elapsed-time column value. Added downloads show `00:00` before starting.
+- Speed is the current transfer rate, shown with the same size formatter as the downloaded amount, followed by `/s`. The display shows `--` outside `Running` or when the recorded rate is zero.
 - Segment activity shows `running/max`, the number of segment tasks downloading now over the download's configured maximum segments. The maximum stays at the configured value when HTTP 429 responses lower the active concurrency limit.
-- Values update from the same coalesced progress events as the bar. They are GUI views of core data; build them when the GUI is created, not before.
 
 ## Update cadence and formatting
 
-The progress bar, percentage, downloaded amount, total size and speed refresh every one second while a transfer is active or pausing, using the latest coalesced snapshot. Values in one refresh stay consistent. The UI uses the latest coalesced core snapshot and does not redraw from every transport chunk. Paused, failed, cancelled and completed downloads show their final snapshot without a one-second refresh loop. Queued downloads show their last snapshot until they start.
+While the Downloads tab is open and a transfer is `Running` or `Pausing`, the view model queries the current download snapshots once per second. Queue changes, failures, and completions trigger an immediate refresh.
 
 Downloaded amount is the transfer's completed byte count. Segmented downloads preallocate the `.part` to full size; unknown-total single-stream downloads grow as data arrives.
 
-Format sizes and speeds with binary units: `B`, `KB`, `MB`, `GB`, `TB`, `PB`. `1 KB = 1024 B`, `1 MB = 1024 KB`, and so on. Bytes are integers with no decimal; KB and above use one decimal place, trimming a trailing `.0`. Examples: `512 B`, `1.5 KB`, `12 MB`, `1.5 GB/s`. Use the same formatter for total size, downloaded amount and speed; speed appends `/s`.
-
-When the total size is unknown before completion, the bar is indeterminate, the percentage shows `?`, and the total size shows `?`. A completed download uses the destination file size as its total. The downloaded amount still shows its formatted value. Speed shows `--` when no data is transferred.
+Sizes and speeds use binary units: `B`, `KB`, `MB`, `GB`, `TB`, `PB`. `1 KB = 1024 B`, `1 MB = 1024 KB`, and so on. Bytes are integers. Larger units show up to two decimal places, with trailing zeros removed. Examples: `512 B`, `1.25 KB`, `12 MB`, `1.5 GB/s`.
 
 Rounding is to the nearest displayed precision. If rounding reaches 1024 in a unit, render the value in the next unit.
 
 ## Settings
 
-The Settings screen holds user preferences. Its only primary action is save.
+The Settings screen holds user preferences. **Save** applies the draft. **Cancel** resets the draft to the last saved settings.
 
 - **Log level:** choose `error`, `warn`, `info`, `debug` or `trace`. The choice saves to config and applies to the logger immediately.
 - **Show library logs:** an unchecked-by-default checkbox includes dependency logs at the selected level when saved.
 - **Theme and browser:** choose the theme and whether the embedded browser is shown.
-- **Concurrency and segments:** edit the running-download limit and the segment count. The concurrency limit applies immediately. The segment count applies to new downloads; existing downloads keep the count assigned when they were enqueued.
-- **Download speed:** drag the speed range control between `Unlimited` and `100 MB/s`, with fixed steps from `128 KB/s` to `100 MB/s`. The selected value is shown in the control, saves to config and applies to running downloads immediately.
+- **Concurrency and segments:** edit the download limit and the segment count. The [configuration](architecture.md#configuration) defines their ranges and when changes apply.
+- **Download speed:** the control offers fixed steps from `128 KB/s` to `100 MB/s`, followed by `Unlimited`. Saving applies the selected limit immediately.
 
 ## Embedded browser
 
-- **Any URL loads.** The embedded webview navigates to any URL the user enters. No allowlist blocks navigation.
-- **History column.** The History toggle shows the visited pages vertically beside the webview, newest first. Each row shows the visit hour (`HH:MM`), the title and the domain. Selecting an entry navigates to it and closes the column. Core records web URLs only, ignores consecutive repeats, moves revisits to the front and keeps the newest 500 entries in `history.json`. The webview profile under the app-data directory keeps cookies, cache and session navigation across restarts.
+- **Address bar.** The address bar accepts HTTP and HTTPS URLs with a host. It prepends `https://` when the scheme is omitted.
+- **History column.** The History toggle shows the visited pages vertically beside the webview, newest first. Each row shows the visit hour (`HH:MM`), the title and the domain. Selecting an entry navigates to it and closes the column. Core records web URLs only, ignores consecutive repeats, moves revisits to the front and keeps the newest 500 entries in `history.json`. The webview profile keeps cookies and cache across restarts. The browser opens its default page on launch; it does not restore the previous navigation stack.
 - **Find files.** The browser samples the current page and frames for images, links to downloadable files (including installers, archives and disk images) and links to video files while the Browser tab is open. The toolbar button and modal title show the number of results. The modal lets users change image, file and video filters and frame depth. Each result has its own full-width row with the URL in small text above the filename. Video results show `Duration: ` and their elapsed time below the filename, with an empty time when unavailable. Other file types keep two lines. Hover shows the full URL. Depth 1 scans the main page, depth 2 includes direct frames, and higher values include nested frames. Windows scans same-origin and cross-origin frames when the WebView2 runtime exposes them. Linux scans the main page and same-origin frames it can reach. The modal marks results as incomplete when a frame is inaccessible or the scan reaches a work limit.
 - **Stream manifests.** With Videos enabled, Find files lists direct HLS and DASH manifest links and manifests from network responses the browser can attribute to the current page. On Windows, network capture also follows cross-origin iframes when WebView2 exposes them. Results update as playback makes requests. Frame depth applies to the page scan; network coverage depends on the webview runtime. If Videos was off when playback began, replay or reload to capture earlier requests. Selecting a manifest opens confirmation for the video.
 - **HLS playlist labels.** Find files checks playlists in the background. A master shows its default audio name when known. A media playlist warns that it may omit separate audio. Results labeled **Audio only** or **Subtitles only** identify separate renditions.
@@ -112,7 +110,7 @@ Every screen accounts for loading, empty, error, partial and success. Empty and 
 ## Accessibility
 
 - Text and controls meet contrast requirements in both themes.
-- Every interactive element is reachable and usable without a mouse, with a visible focus state.
+- Provide visible focus and keyboard access for all controls. The download row menu currently opens only on right-click.
 - Animated progress respects the OS reduced-motion setting.
 
 ## Language and formatting

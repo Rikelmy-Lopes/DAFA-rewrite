@@ -40,7 +40,8 @@ dafa/
 │   │           ├── browser/
 │   │           ├── downloads/
 │   │           ├── file_finder/
-│   │           └── settings/
+│   │           ├── settings/
+│   │           └── video_downloads/
 │   └── app/
 │       └── src/
 ├── locales/
@@ -97,7 +98,7 @@ Added/Queued/Running/Paused/Failed -> Cancelled
 
 See [Download state persistence](#download-state) for startup behavior.
 
-`Completed` and `Cancelled` are terminal. Remove is a queue operation, not a state. Cancel keeps the partial `.part` and segment state for resume. Remove deletes the `.part` and segment state; removing a completed download deletes the final file. Batch remove from list keeps completed destinations and deletes incomplete temporary data; batch delete files deletes the destination in every state plus all temporary data. Progress is monotonic within a run and bounded by the total size.
+`Completed` and `Cancelled` are terminal. Removal is a queue operation, not a state. Progress is monotonic within a run and bounded by the total size.
 
 Feature events include `DownloadQueued`, `DownloadStarted`, `DownloadProgress`, `DownloadPaused`, `DownloadResumed`, `DownloadCompleted`, `DownloadFailed`, `DownloadCancelled` and `QueueChanged`. `DownloadProgress` carries progress, elapsed time and current speed. These values are coalesced before they reach the UI; the UI does not need every transport chunk.
 
@@ -106,10 +107,10 @@ Feature events include `DownloadQueued`, `DownloadStarted`, `DownloadProgress`, 
 Downloads must support the following transfer modes and bandwidth control:
 
 - **Single stream.** A download can complete over one HTTP connection. Segmentation is optional; a download does not need parts to finish.
-- **Segments (parts).** A download can be split into segments. Each segment owns an index, byte range and progress. A download owns its segments and segment metadata. Segments run concurrently within the download. The storage adapter creates the `.part` file at full size before transfer and writes each segment at its byte offset with `pwrite`; there are no per-segment files. Range requests, resume offsets and cancellation apply per segment. Segmentation requires a known size and either advertised range support or saved segments with a strong ETag. The download state persists the range-support flag and any strong ETag scoped to the final response URL. Range requests verify the returned range and use `If-Match` when a strong ETag is known. Without an ETag, a server that supports ranges can still resume, but DAFA cannot detect a same-size replacement. If a range is rejected or the known ETag no longer matches, the transfer restarts from zero in a single stream.
+- **Segments (parts).** A download can be split into segments. Each segment owns an index, byte range and progress. A download owns its segments and segment metadata. Segments run concurrently within the download. The storage adapter creates the `.part` file at full size before transfer and writes each segment at its byte offset. There are no per-segment files. Range requests, resume offsets and cancellation apply per segment. Segmentation requires a known size and either advertised range support or saved segments with a strong ETag. The download state persists the range-support flag and any strong ETag scoped to the final response URL. Range requests verify the returned range and use `If-Match` when a strong ETag is known. Without an ETag, a server that supports ranges can still resume, but DAFA cannot detect a same-size replacement. If a range is rejected or the known ETag no longer matches, the transfer restarts from zero in a single stream.
 - **Global bandwidth.** One global limit is shared by every running download that has no individual limit. Those downloads draw from a single token bucket, so their combined rate never exceeds `max_download_speed`. A download with its own limit uses a separate bucket and keeps that limit. More segments or more concurrent downloads do not raise total speed; every chunk is paced before it is written.
 
-The global bandwidth budget is separate from concurrency. More segments or more concurrent downloads do not raise total speed. `max_concurrent_downloads` counts running downloads only, not segments; a running download is bounded by `segment_count` segments.
+The global bandwidth budget is separate from [queue concurrency](#queue-scheduler).
 
 ### Per-download bandwidth
 
@@ -132,18 +133,18 @@ The global bandwidth budget is separate from concurrency. More segments or more 
 - The app resolves both the final filename and its `.part` path before queueing. Either name being present forces a suffix.
 - A download that is not `Completed` writes to `<resolved filename>.part`. The final name appears only after a successful no-replace rename.
 - Completion syncs the file, renames `.part` to the final name and only then marks the download `Completed`. A failed rename keeps the `.part` and marks the download `Failed`.
-- Removing a completed download deletes the final name. Removing any other state deletes its `.part` and segment state. Retry keeps the `.part` and segment state and resumes from the last checkpoint.
+- The desktop app uses the same removal policies for individual rows and batches. **Remove from list** deletes temporary data and keeps destination files. **Delete files** also deletes destination files. The separate core `RemoveDownload` command deletes the destination for a completed download or the `.part` for an incomplete download.
 
 ### Direct-file segment implementation
 
-- The destination is created at full size before transfer with preallocation (`set_len`/`fallocate`) on the `.part` path; it is sparse where the filesystem supports it.
+- The storage adapter sets the `.part` file to its full length before transfer using `set_len`.
 - Segment size is an equal split of the total across `segment_count`, with the last segment shorter. `segment_count` is a target, not a guarantee. Use fewer segments when `total / segment_count` is below the `1 MiB` (1,048,576-byte) minimum.
 - Segments are owned by their download. A running download may use up to `segment_count` segments. There is no separate global segment-worker limit; total segments can exceed `max_concurrent_downloads`.
-- Writes use `pwrite` at segment offsets on the `.part` path. Per-download coordination prevents overlapping writes; the preallocated file prevents gaps. The storage adapter fsyncs segment data before marking it complete and fsyncs the `.part` before completion.
-- On `416`, if the requested range is already covered by the `.part`, advance past it; otherwise fail or restart that segment.
+- The storage adapter writes at segment offsets and syncs segment data before marking the segment complete. It also syncs the `.part` before publishing the destination.
+- On `416`, an incomplete segment with a nonzero checkpoint restarts at its range start. A segment already at its full length is complete. A `416` at offset zero fails the segment.
 - Chunked or unknown-total responses use a single sequential stream on the `.part`. They are not segmented and do not preallocate the `.part`.
 - An interrupted response body is retried from the last checkpoint: the single stream resumes at the `.part` length and each segment resumes at its saved offset. A restarted stream truncates the `.part` only when the server ignores the range.
-- Cancel stops workers at checkpoints and keeps the partial `.part` and segment state for resume. Remove deletes the `.part`. Completion renames the `.part` to the final name.
+- Cancel stops workers at checkpoints and keeps the `.part` and segment state. A cancelled download cannot be resumed.
 
 ### Video downloads
 
@@ -194,19 +195,17 @@ Config fields:
 
 | Field | Type | Default | Purpose |
 |-------|------|---------|---------|
-| `locale` | string | `en` | Interface language |
+| `locale` | string | `en` | Stored interface language preference; see [i18n](#i18n) |
 | `theme` | `system` \| `light` \| `dark` | `system` | Colour theme |
-| `max_concurrent_downloads` | positive integer | `2` | Limit on running downloads; paused, queued and segments do not count |
-| `max_download_speed` | non-negative integer | `0` | Global bandwidth cap in bytes per second across all running downloads and segments; `0` means unlimited |
-| `segment_count` | positive integer | `4` | Segments per download when segmentation is available |
+| `max_concurrent_downloads` | integer `1–32` | `2` | [Queue concurrency limit](#queue-scheduler) |
+| `max_download_speed` | non-negative integer | `0` | Shared bandwidth cap in bytes per second for downloads without an individual limit; `0` means unlimited |
+| `segment_count` | integer `1–32` | `4` | Target segments per new download when segmentation is available |
 | `webview_enabled` | boolean | `true` | Embedded browser visibility |
 | `log_level` | `error` \| `warn` \| `info` \| `debug` \| `trace` | `info` | Minimum log level, configurable in Settings |
 | `file_finder` | Object with booleans `images`, `files` and `videos` and positive integer `depth` | `{"images":true,"files":true,"videos":true,"depth":2}` | File filters and frame depth, configurable in Find files |
 | `show_library_logs` | boolean | `false` | Include dependency logs at the configured level |
 
 The config adapter owns defaults and validation. A missing file is created with defaults. A malformed file falls back to defaults, logs a warning and informs the user. An invalid known field falls back to that field's default; unknown fields are ignored. Saves are atomic: write a temporary file in the same directory, flush it, then rename it into place. The logging settings, global download speed limit and concurrency limit apply changes made in Settings immediately. The segment count applies to downloads enqueued after the save; existing downloads keep the count assigned when they were enqueued.
-
-The transport uses segments when the server supports ranges and reports the total file size, or when multiple saved segments exist from an earlier run; otherwise it falls back to a single stream. There is no separate segment-worker limit. A running download may use up to its stored `segment_count` segments, set when it was enqueued. Changing the setting affects new downloads only; `max_concurrent_downloads` limits running downloads. Transfers without an individual limit share the global bandwidth budget, scheduled fairly by download rather than by segment; an idle download does not reserve bandwidth. Each download with an individual limit uses that limit instead. Per-download bandwidth limits are optional settings on a download, not global config fields. The global limit is applied at runtime, so a change takes effect on running transfers immediately.
 
 ## Persistence
 
@@ -224,17 +223,19 @@ Downloads survive restarts through JSON state files, written atomically (tempora
 - `Failed` stays failed for a user retry.
 - `Cancelled` stays cancelled.
 
-A direct-file resume requires the `.part` file and segment state to match the saved ranges. If they are missing or incompatible, the download restarts from the beginning. A missing or unreadable `downloads.json` starts an empty queue and logs a warning.
+A missing or corrupt `downloads.json` starts an empty queue with a warning. A record missing a required field makes the file corrupt; older records receive no migration defaults. A filesystem read error aborts startup.
 
 ### Segment state
 
-A segmented download writes one JSON state file per download. The file holds every segment: index, byte range, persisted offset and status. It is named by download ID and stored in the segment state directory. It is updated at most once per second while the parts advance, and immediately on failure, cancellation, shutdown or completion. One writer flushes dirty snapshots atomically, so concurrent segments never race on the temporary file. The state is read on startup, and the storage uses it to resume each part without re-downloading completed bytes. A missing or corrupt file restarts the download from the beginning; an incompatible entry restarts that segment from its byte range. Single-stream downloads resume from the download state offset and do not use segment files.
+A segmented download writes one JSON state file per download, named by download ID. The file holds each segment's index, byte range, persisted offset and status. One writer flushes dirty checkpoints every two seconds by default and attempts a final flush when the transfer stops.
+
+The storage validates saved ranges against the `.part` file before resuming. Missing or corrupt segment state cannot recover segment offsets. Single-stream downloads do not use segment files. With a known total and range support or a strong ETag, the resume offset comes from the `.part` file length if it is below the total size.
 
 A video saves its selected track layout with individually synced resources in its staging directory. Pause, cancellation and retry keep this staging. A retry reuses complete resources only when the selected layout still matches. Publishing the MP4 or removing the queue entry clears staging.
 
 ## Logging
 
-Release builds write daily files under the logs directory and create the directory when it is missing. Debug builds write only to the terminal and create no application log files. If the log directory or file writer cannot be prepared, the release logger falls back to the terminal and the application keeps working. Log files use daily rotation and retain a bounded number of files; the oldest are deleted.
+Release builds create the logs directory if needed and write daily log files there. If directory creation fails, they log to the terminal. Debug builds always log to the terminal. The desktop app rotates release logs daily but does not run automatic retention.
 
 The configured logging settings start the logger and apply immediately when changed in Settings. A reload layer updates the running subscriber; the logger is never reinitialized and no second subscriber is installed. The same filter applies to the release file and the debug terminal.
 
@@ -247,15 +248,15 @@ Never log secrets, credentials or a full URL with a query string. Log a redacted
 ## i18n
 
 - English is the only shipped language and the fixed fallback. The catalog is `locales/en.json`, embedded at build time; no catalog is read from disk at runtime.
-- Additional languages can be added as catalog files. A key missing from the selected language resolves in English. Lookup never falls back to the OS locale or another language.
-- Date and time formatting follow the selected language, not the OS locale.
+- The app loads the embedded English catalog regardless of the `locale` setting. Adding a language requires wiring its catalog into the app.
+- Core uses a fixed English date and time format. The browser history uses a separate `HH:MM` display.
 - All user-visible text comes from the catalog. See [AGENTS.md](../AGENTS.md) rule 8.
 
 ## Concurrency and lifecycle
 
 The egui thread owns UI state. The webview owns its platform UI-thread lifecycle and communicates only by messages. Download and filesystem work runs on background tokio tasks; results cross back through channels or messages. Only the UI thread touches egui state.
 
-Segment transfers are bounded by per-download `segment_count`; the global download limit bounds running downloads, not segments. All transfers share the global bandwidth budget. Each download also obeys its optional per-download limit. The storage adapter coordinates byte writes so segments do not corrupt the `.part`. Cancellation is cooperative: workers stop at checkpoints, and the partial `.part` and segment state are kept for resume. Remove deletes them; completion renames the `.part` to the final file. Shutdown stops new work, waits for or cancels active work, flushes logs and saves configuration atomically.
+Transfers follow the [download limits](#download-requirements) and [scheduler rules](#queue-scheduler). Shutdown stops new downloads from starting, cancels active transfers, waits for the workers, and flushes the queue.
 
 There is no global mutable state. The composition root owns the object graph and injects it.
 
@@ -286,7 +287,7 @@ Cancellation is not a failure. The feature maps adapter errors to user-facing ca
 - **New protocol or transport:** add it inside the feature that owns downloads. Add a concept or variant only when the protocol introduces a new one.
 - **New storage backend:** add it inside the feature that needs it.
 - **New screen:** add a GUI screen, view model and commands. Add a feature use case only when a new rule or workflow needs it.
-- **New language:** add a catalog file. No code change.
+- **New language:** see [i18n](#i18n).
 - **New platform:** add an adapter inside the feature. The UI crate should not change.
 - **New feature:** add a folder under `crates/core/src/features/`, implement it and wire it in the composition root.
 
