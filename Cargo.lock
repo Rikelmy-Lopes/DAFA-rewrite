@@ -1034,6 +1034,7 @@ dependencies = [
  "webkit2gtk",
  "webview2-com",
  "windows-core",
+ "winit",
  "wry",
 ]
 

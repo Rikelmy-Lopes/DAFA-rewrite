@@ -33,6 +33,7 @@ windows-core = "0.62"
 gtk = "0.19"
 javascriptcore-rs = "2.1"
 webkit2gtk = { version = "3", features = ["v2_40"] }
+winit = { version = "0.30", default-features = false, features = ["x11"] }
 
 [lints]
 workspace = true
