@@ -229,10 +229,7 @@ impl Shared {
 
     pub(super) fn running_count(&self) -> usize {
         match self.queue.lock() {
-            Ok(queue) => {
-                queue.count_in_state(DownloadState::Running)
-                    + queue.count_in_state(DownloadState::Pausing)
-            }
+            Ok(queue) => queue.occupied_slots(),
             Err(_) => {
                 tracing::warn!("running count is unavailable because the queue lock is poisoned");
                 0
@@ -917,7 +914,7 @@ pub(super) fn checkpoint_bytes(shared: &Shared, download: &Download) -> u64 {
 pub(super) fn counts_of(queue: &Queue) -> (usize, usize) {
     (
         queue.count_in_state(DownloadState::Queued),
-        queue.count_in_state(DownloadState::Running) + queue.count_in_state(DownloadState::Pausing),
+        queue.occupied_slots(),
     )
 }
 

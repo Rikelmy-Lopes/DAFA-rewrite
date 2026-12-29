@@ -68,6 +68,15 @@ impl Queue {
             .count()
     }
 
+    /// Returns the number of downloads that occupy a concurrency slot.
+    #[must_use]
+    pub fn occupied_slots(&self) -> usize {
+        self.downloads
+            .iter()
+            .filter(|item| matches!(item.state, DownloadState::Running | DownloadState::Pausing))
+            .count()
+    }
+
     /// Returns the oldest queued download.
     #[must_use]
     pub fn oldest_queued(&self) -> Option<&Download> {
@@ -161,5 +170,23 @@ mod tests {
 
         assert_eq!(queue.count_in_state(DownloadState::Running), 1);
         assert_eq!(queue.count_in_state(DownloadState::Added), 1);
+    }
+
+    #[test]
+    fn occupied_slots_counts_running_and_pausing_only() {
+        let mut queue = Queue::new();
+        for (seed, state) in [
+            (1, DownloadState::Running),
+            (2, DownloadState::Pausing),
+            (3, DownloadState::Queued),
+            (4, DownloadState::Paused),
+            (5, DownloadState::Completed),
+        ] {
+            let mut item = download(seed, seed as i64);
+            item.state = state;
+            queue.add(item);
+        }
+
+        assert_eq!(queue.occupied_slots(), 2);
     }
 }

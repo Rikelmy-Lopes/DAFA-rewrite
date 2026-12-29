@@ -35,9 +35,7 @@ impl Scheduler {
     /// after a resume moves them to `Queued`.
     #[must_use]
     pub fn next_to_start<'a>(&self, queue: &'a Queue) -> Option<&'a Download> {
-        let running = queue.count_in_state(DownloadState::Running)
-            + queue.count_in_state(DownloadState::Pausing);
-        if running >= self.max_concurrent as usize {
+        if queue.occupied_slots() >= self.max_concurrent as usize {
             return None;
         }
         queue.oldest_queued()
