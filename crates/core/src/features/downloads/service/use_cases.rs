@@ -31,6 +31,15 @@ use crate::logging::{format_error_chain, redact_url};
 use crate::ports::net::{HeadResponse, HttpOrigin};
 use url::Url;
 
+/// Resolved source payload for a new download.
+enum DownloadSource {
+    File(ResolvedTarget),
+    Video {
+        source: VideoSource,
+        estimated_bytes: Option<u64>,
+    },
+}
+
 /// File cleanup selected for one removal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RemovalPolicy {
@@ -137,29 +146,41 @@ impl DownloadsService {
                 kind: DownloadPreviewKind::Video { source, options },
             });
         }
-        let target = resolve_target_with_metadata(
-            self.shared.http.as_ref(),
-            &url,
-            directory,
-            self.shared.probe.as_ref(),
-            &occupied,
-            head,
-        )
-        .await
-        .map_err(|error| {
-            tracing::warn!(
-                url = %redact_url(&url),
-                directory = %directory.display(),
-                error = %format_error_chain(&error),
-                "download preview could not be resolved"
-            );
-            CommandError::rejected(error.message_key(), error.to_string())
-        })?;
+        let target = self
+            .resolve_direct_file(&url, directory, &occupied, head)
+            .await?;
         Ok(DownloadPreview {
             filename: target.filename,
             kind: DownloadPreviewKind::File {
                 total_size: target.total_size,
             },
+        })
+    }
+
+    async fn resolve_direct_file(
+        &self,
+        url: &Url,
+        directory: &Path,
+        occupied: &HashSet<PathBuf>,
+        head: Option<HeadResponse>,
+    ) -> Result<ResolvedTarget, CommandError> {
+        resolve_target_with_metadata(
+            self.shared.http.as_ref(),
+            url,
+            directory,
+            self.shared.probe.as_ref(),
+            occupied,
+            head,
+        )
+        .await
+        .map_err(|error| {
+            tracing::warn!(
+                url = %redact_url(url),
+                directory = %directory.display(),
+                error = %format_error_chain(&error),
+                "download destination could not be resolved"
+            );
+            CommandError::rejected(error.message_key(), error.to_string())
         })
     }
 
@@ -199,24 +220,8 @@ impl DownloadsService {
                 representation: None,
             }
         } else {
-            resolve_target_with_metadata(
-                self.shared.http.as_ref(),
-                &url,
-                &directory,
-                self.shared.probe.as_ref(),
-                &occupied,
-                head,
-            )
-            .await
-            .map_err(|error| {
-                tracing::warn!(
-                    url = %redact_url(&url),
-                    directory = %directory.display(),
-                    error = %format_error_chain(&error),
-                    "download was rejected because its destination could not be resolved"
-                );
-                CommandError::rejected(error.message_key(), error.to_string())
-            })?
+            self.resolve_direct_file(&url, &directory, &occupied, head)
+                .await?
         };
         let _enqueue = self.shared.enqueue_gate.lock().await;
         // Re-read the queue because another enqueue may have finished while the
@@ -234,44 +239,20 @@ impl DownloadsService {
         {
             return Err(DownloadError::InvalidFilename.into());
         }
-        let filename = match video_name.as_deref().or(command.filename.as_deref()) {
-            Some(requested) => {
-                resolve_available_filename(requested, &directory, &*self.shared.probe, &occupied)?
-            }
-            None => resolve_available_filename(
-                &target.filename,
-                &directory,
-                &*self.shared.probe,
-                &occupied,
-            )?,
+        let filename = self.resolve_queue_filename(
+            video_name.as_deref().or(command.filename.as_deref()),
+            &target.filename,
+            &directory,
+            &occupied,
+        )?;
+        let source = match video {
+            Some(source) => DownloadSource::Video {
+                source,
+                estimated_bytes,
+            },
+            None => DownloadSource::File(target),
         };
-        let destination = directory.join(&filename);
-        let mut download = Download::new(
-            id,
-            url,
-            destination,
-            filename,
-            command
-                .segment_count
-                .unwrap_or_else(|| self.shared.segment_count.load(Ordering::Relaxed))
-                .max(1),
-            self.shared.clock.now(),
-        );
-        download.progress = if video.is_some() {
-            Progress::estimated(estimated_bytes)
-        } else {
-            Progress::new(target.total_size)
-        };
-        download.video = video;
-        download.supports_ranges = target.supports_ranges;
-        download.representation = target.representation;
-        if command.mode == EnqueueMode::Start {
-            if let Err(error) =
-                download.transition_to(DownloadState::Queued, self.shared.clock.now())
-            {
-                return Err(command_error(DownloadError::InvalidTransition(error)));
-            }
-        }
+        let download = self.create_download(id, url, &directory, filename, command, source)?;
         tracing::info!(
             id = %id,
             url = %redact_url(&download.source_url),
@@ -296,6 +277,67 @@ impl DownloadsService {
             start_ready(&self.shared);
         }
         Ok(())
+    }
+
+    fn resolve_queue_filename(
+        &self,
+        requested: Option<&str>,
+        suggested: &str,
+        directory: &Path,
+        occupied: &HashSet<PathBuf>,
+    ) -> Result<String, CommandError> {
+        let base = requested.unwrap_or(suggested);
+        Ok(resolve_available_filename(
+            base,
+            directory,
+            &*self.shared.probe,
+            occupied,
+        )?)
+    }
+
+    fn create_download(
+        &self,
+        id: DownloadId,
+        url: Url,
+        directory: &Path,
+        filename: String,
+        command: &EnqueueDownload,
+        source: DownloadSource,
+    ) -> Result<Download, CommandError> {
+        let destination = directory.join(&filename);
+        let mut download = Download::new(
+            id,
+            url,
+            destination,
+            filename,
+            command
+                .segment_count
+                .unwrap_or_else(|| self.shared.segment_count.load(Ordering::Relaxed))
+                .max(1),
+            self.shared.clock.now(),
+        );
+        match source {
+            DownloadSource::File(target) => {
+                download.progress = Progress::new(target.total_size);
+                download.supports_ranges = target.supports_ranges;
+                download.representation = target.representation;
+            }
+            DownloadSource::Video {
+                source,
+                estimated_bytes,
+            } => {
+                download.progress = Progress::estimated(estimated_bytes);
+                download.video = Some(source);
+            }
+        }
+        if command.mode == EnqueueMode::Start {
+            if let Err(error) =
+                download.transition_to(DownloadState::Queued, self.shared.clock.now())
+            {
+                return Err(command_error(DownloadError::InvalidTransition(error)));
+            }
+        }
+        Ok(download)
     }
 
     async fn classify_source(
