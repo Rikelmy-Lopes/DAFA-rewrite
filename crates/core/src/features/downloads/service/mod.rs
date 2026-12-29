@@ -5,9 +5,8 @@
 //! enqueue resolves the target with one `HEAD` request and every transfer runs
 //! in a background task.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use time::OffsetDateTime;
@@ -250,13 +249,7 @@ impl DownloadsService {
             directory: ports.directory,
             segment_count: AtomicU32::new(ports.segment_count.max(1)),
             bandwidth: ports.bandwidth,
-            activities: Mutex::new(HashMap::new()),
-            finalizing: Mutex::new(std::collections::HashSet::new()),
-            cancels: Mutex::new(HashMap::new()),
-            removing_video: Mutex::new(std::collections::HashSet::new()),
-            next_run: AtomicU64::new(0),
-            shutting_down: AtomicBool::new(false),
-            tasks: Mutex::new(Vec::new()),
+            runs: Default::default(),
             enqueue_gate: tokio::sync::Mutex::new(()),
         };
         Self {
@@ -411,21 +404,7 @@ impl DownloadsService {
 
     /// Stops every transfer, waits for the workers and persists the queue.
     pub async fn shutdown(&self) {
-        self.shared.shutting_down.store(true, Ordering::SeqCst);
-        let cancels: Vec<Arc<AtomicBool>> = self
-            .shared
-            .cancels
-            .lock()
-            .map(|cancels| {
-                cancels
-                    .values()
-                    .map(|handle| Arc::clone(&handle.cancel))
-                    .collect()
-            })
-            .unwrap_or_default();
-        for cancel in cancels {
-            cancel.store(true, Ordering::Relaxed);
-        }
+        self.shared.request_shutdown();
         self.wait_for_idle().await;
         if let Err(error) = self.flush() {
             tracing::error!(
@@ -438,12 +417,7 @@ impl DownloadsService {
     /// Waits until no transfer is running and no queued download can start.
     pub async fn wait_for_idle(&self) {
         loop {
-            let handles: Vec<tokio::task::JoinHandle<()>> = self
-                .shared
-                .tasks
-                .lock()
-                .map(|mut tasks| std::mem::take(&mut *tasks))
-                .unwrap_or_default();
+            let handles = self.shared.take_tasks();
             if handles.is_empty() {
                 if self.shared.running_count() == 0 {
                     return;

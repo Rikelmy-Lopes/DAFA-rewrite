@@ -480,7 +480,7 @@ impl DownloadsService {
     ) -> Result<(), DownloadError> {
         // Keep enqueue from reusing the destination until its files are cleaned up.
         let _enqueue = self.shared.enqueue_gate.lock().await;
-        let (download, active) = {
+        let (download, finished) = {
             let Ok(mut queue) = self.shared.queue.lock() else {
                 return Err(DownloadError::Storage("queue lock poisoned".to_owned()));
             };
@@ -494,25 +494,20 @@ impl DownloadsService {
                 }));
             }
             // Preparation registers the worker under this same queue lock.
-            let Ok(mut cancels) = self.shared.cancels.lock() else {
-                return Err(DownloadError::Storage("cancel lock poisoned".to_owned()));
-            };
             let download = queue.remove(id).ok_or(DownloadError::NotFound(id))?;
-            if let Err(error) = self.shared.save_queue(&queue) {
-                queue.add(download);
-                return Err(error);
-            }
-            let active = cancels.remove(&id);
-            if download.video.is_some() && active.is_some() {
-                if let Ok(mut runs) = self.shared.removing_video.lock() {
-                    runs.insert(id);
+            let finished = match self.shared.detach_run(id, download.video.is_some(), || {
+                self.shared.save_queue(&queue)
+            }) {
+                Ok(finished) => finished,
+                Err(error) => {
+                    queue.add(download);
+                    return Err(error);
                 }
-            }
-            (download, active)
+            };
+            (download, finished)
         };
-        if let Some(active) = active {
-            active.cancel.store(true, Ordering::Relaxed);
-            if let Err(error) = active.finished.await {
+        if let Some(finished) = finished {
+            if let Err(error) = finished.await {
                 tracing::warn!(id = %id, %error, "download task ended without reporting completion");
             }
         }
@@ -520,7 +515,6 @@ impl DownloadsService {
         if download.video.is_some() {
             self.shared.remove_video_staging(id).await;
         }
-        self.shared.forget_activity(id);
         self.shared.bandwidth.unregister(id);
         tracing::info!(id = %id, "download removed");
         self.shared.publish(Arc::new(DownloadRemoved { id }));
@@ -1627,6 +1621,39 @@ mod tests {
         assert!(fixture.storage.contents(&part_destination()).is_none());
         assert!(fixture.segments.deletes.load(Ordering::SeqCst) >= 1);
         assert!(drain(&mut events).contains(&"DownloadRemoved".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn failed_removal_save_leaves_the_transfer_running() {
+        let (signal, mut first_chunk) = mpsc::unbounded_channel();
+        let gate = Arc::new(Semaphore::new(0));
+        let fixture = fixture(
+            MemoryHttp::new(vec![b"hello".to_vec()]).gated(signal, Arc::clone(&gate)),
+            1,
+        );
+        fixture
+            .service
+            .apply(&enqueue("https://example.test/file.bin"))
+            .await
+            .expect("enqueue");
+        first_chunk.recv().await.expect("first chunk");
+        let id = fixture.service.downloads()[0].id;
+        fixture.state.fail_save.store(true, Ordering::SeqCst);
+
+        let result = fixture.service.apply(&RemoveDownload { id }).await;
+        assert!(result.is_err());
+        fixture.state.fail_save.store(false, Ordering::SeqCst);
+        gate.add_permits(1);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            fixture.service.wait_for_idle(),
+        )
+        .await
+        .expect("transfer still finishes after failed removal");
+        assert_eq!(
+            fixture.service.download(id).map(|view| view.state),
+            Some(DownloadState::Completed)
+        );
     }
 
     #[tokio::test]

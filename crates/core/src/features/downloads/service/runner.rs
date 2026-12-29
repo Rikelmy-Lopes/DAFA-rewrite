@@ -51,14 +51,19 @@ pub(super) struct Shared {
     pub(super) directory: PathBuf,
     pub(super) segment_count: AtomicU32,
     pub(super) bandwidth: Arc<BandwidthGovernor>,
-    pub(super) activities: Mutex<HashMap<DownloadId, Arc<SharedConcurrency>>>,
-    pub(super) finalizing: Mutex<HashSet<DownloadId>>,
-    pub(super) cancels: Mutex<HashMap<DownloadId, CancelHandle>>,
-    pub(super) removing_video: Mutex<HashSet<DownloadId>>,
-    pub(super) next_run: AtomicU64,
-    pub(super) shutting_down: AtomicBool,
-    pub(super) tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    pub(super) runs: RunBookkeeping,
     pub(super) enqueue_gate: tokio::sync::Mutex<()>,
+}
+
+#[derive(Default)]
+pub(super) struct RunBookkeeping {
+    activities: Mutex<HashMap<DownloadId, Arc<SharedConcurrency>>>,
+    finalizing: Mutex<HashSet<DownloadId>>,
+    cancels: Mutex<HashMap<DownloadId, CancelHandle>>,
+    removing_video: Mutex<HashSet<DownloadId>>,
+    next_run: AtomicU64,
+    shutting_down: AtomicBool,
+    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 /// Identity of one transfer execution for a download.
@@ -66,10 +71,10 @@ pub(super) struct Shared {
 pub(super) struct RunId(pub(super) u64);
 
 /// Controls cancellation and observes completion of one transfer execution.
-pub(super) struct CancelHandle {
-    pub(super) run: RunId,
-    pub(super) cancel: Arc<AtomicBool>,
-    pub(super) finished: oneshot::Receiver<()>,
+struct CancelHandle {
+    run: RunId,
+    cancel: Arc<AtomicBool>,
+    finished: oneshot::Receiver<()>,
 }
 
 /// Transfer parameters registered with the service before work starts.
@@ -140,7 +145,7 @@ impl Shared {
 
     pub(super) fn view(&self, download: &Download) -> DownloadView {
         let mut view = DownloadView::from(download);
-        if let Ok(activities) = self.activities.lock() {
+        if let Ok(activities) = self.runs.activities.lock() {
             if let Some(activity) = activities.get(&download.id) {
                 view.segments_running = activity.running();
                 view.segments_max = activity.configured();
@@ -148,17 +153,18 @@ impl Shared {
         }
         view.finalizing = download.state == DownloadState::Running
             && self
+                .runs
                 .finalizing
                 .lock()
                 .is_ok_and(|active| active.contains(&download.id));
         view
     }
 
-    pub(super) fn forget_activity(&self, id: DownloadId) {
-        if let Ok(mut activities) = self.activities.lock() {
+    fn forget_activity(&self, id: DownloadId) {
+        if let Ok(mut activities) = self.runs.activities.lock() {
             activities.remove(&id);
         }
-        if let Ok(mut active) = self.finalizing.lock() {
+        if let Ok(mut active) = self.runs.finalizing.lock() {
             active.remove(&id);
         }
     }
@@ -235,21 +241,65 @@ impl Shared {
     }
 
     pub(super) fn request_cancel(&self, id: DownloadId) {
-        if let Ok(cancels) = self.cancels.lock() {
+        if let Ok(cancels) = self.runs.cancels.lock() {
             if let Some(handle) = cancels.get(&id) {
                 handle.cancel.store(true, Ordering::Relaxed);
             }
         }
     }
 
+    // The caller holds the queue lock so preparation and completion cannot race removal.
+    pub(super) fn detach_run(
+        &self,
+        id: DownloadId,
+        video: bool,
+        commit_removal: impl FnOnce() -> Result<(), DownloadError>,
+    ) -> Result<Option<oneshot::Receiver<()>>, DownloadError> {
+        let mut cancels = self
+            .runs
+            .cancels
+            .lock()
+            .map_err(|_| DownloadError::Storage("cancel lock poisoned".to_owned()))?;
+        commit_removal()?;
+        let active = cancels.remove(&id);
+        if video && active.is_some() {
+            if let Ok(mut removing) = self.runs.removing_video.lock() {
+                removing.insert(id);
+            }
+        }
+        drop(cancels);
+        self.forget_activity(id);
+        Ok(active.map(|handle| {
+            handle.cancel.store(true, Ordering::Relaxed);
+            handle.finished
+        }))
+    }
+
+    pub(super) fn request_shutdown(&self) {
+        self.runs.shutting_down.store(true, Ordering::SeqCst);
+        if let Ok(cancels) = self.runs.cancels.lock() {
+            for handle in cancels.values() {
+                handle.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub(super) fn take_tasks(&self) -> Vec<tokio::task::JoinHandle<()>> {
+        self.runs
+            .tasks
+            .lock()
+            .map(|mut tasks| std::mem::take(&mut *tasks))
+            .unwrap_or_default()
+    }
+
     pub(super) fn forget_cancel(&self, id: DownloadId) {
-        if let Ok(mut cancels) = self.cancels.lock() {
+        if let Ok(mut cancels) = self.runs.cancels.lock() {
             cancels.remove(&id);
         }
     }
 
     pub(super) fn forget_run(&self, id: DownloadId, run: RunId) {
-        if let Ok(mut cancels) = self.cancels.lock() {
+        if let Ok(mut cancels) = self.runs.cancels.lock() {
             if cancels.get(&id).is_some_and(|handle| handle.run == run) {
                 cancels.remove(&id);
             }
@@ -257,7 +307,8 @@ impl Shared {
     }
 
     pub(super) fn is_current_run(&self, id: DownloadId, run: RunId) -> bool {
-        self.cancels
+        self.runs
+            .cancels
             .lock()
             .map(|cancels| cancels.get(&id).is_some_and(|handle| handle.run == run))
             .unwrap_or(false)
@@ -275,8 +326,8 @@ impl Shared {
             tracing::warn!(id = %id, "download could not start: it is no longer queued");
             return None;
         };
-        let cancel_flag = match download.state {
-            DownloadState::Running => self.shutting_down.load(Ordering::SeqCst),
+        let pausing = match download.state {
+            DownloadState::Running => false,
             DownloadState::Pausing => true,
             state => {
                 tracing::debug!(
@@ -301,15 +352,18 @@ impl Shared {
             ),
             None => RunRequest::File(self.prepare_file(download, concurrency.clone())),
         };
-        let run = RunId(self.next_run.fetch_add(1, Ordering::Relaxed) + 1);
-        let cancel = Arc::new(AtomicBool::new(cancel_flag));
+        let run = RunId(self.runs.next_run.fetch_add(1, Ordering::Relaxed) + 1);
         let (completion, finished) = oneshot::channel();
         self.bandwidth.register(id, download.bandwidth_limit);
-        let Ok(mut cancels) = self.cancels.lock() else {
+        let Ok(mut cancels) = self.runs.cancels.lock() else {
             tracing::warn!(id = %id, "download could not start: cancel lock is poisoned");
             self.bandwidth.unregister(id);
             return None;
         };
+        // Shutdown either sees this registration or makes it start cancelled.
+        let cancel = Arc::new(AtomicBool::new(
+            pausing || self.runs.shutting_down.load(Ordering::SeqCst),
+        ));
         cancels.insert(
             id,
             CancelHandle {
@@ -319,7 +373,7 @@ impl Shared {
             },
         );
         drop(cancels);
-        if let Ok(mut activities) = self.activities.lock() {
+        if let Ok(mut activities) = self.runs.activities.lock() {
             activities.insert(id, concurrency);
         } else {
             tracing::warn!(id = %id, "segment activity could not be recorded");
@@ -593,7 +647,7 @@ fn log_transfer_failure(download: &Download, error: &TransferError) {
 }
 
 pub(super) fn start_ready(shared: &Arc<Shared>) {
-    if shared.shutting_down.load(Ordering::SeqCst) {
+    if shared.runs.shutting_down.load(Ordering::SeqCst) {
         return;
     }
     let now = shared.clock.now();
@@ -603,7 +657,7 @@ pub(super) fn start_ready(shared: &Arc<Shared>) {
             tracing::warn!("queued downloads could not start because the queue lock is poisoned");
             return;
         };
-        let cancelled_video = shared.cancels.lock().map_or(0, |runs| {
+        let cancelled_video = shared.runs.cancels.lock().map_or(0, |runs| {
             queue
                 .ordered()
                 .iter()
@@ -620,6 +674,7 @@ pub(super) fn start_ready(shared: &Arc<Shared>) {
             .saturating_sub(cancelled_video)
             .saturating_sub(
                 shared
+                    .runs
                     .removing_video
                     .lock()
                     .map_or(0, |runs| runs.len() as u32),
@@ -667,7 +722,7 @@ fn spawn_run(shared: &Arc<Shared>, id: DownloadId) {
     let handle = tokio::spawn(async move {
         run_transfer(inner, id).await;
     });
-    match shared.tasks.lock() {
+    match shared.runs.tasks.lock() {
         Ok(mut tasks) => tasks.push(handle),
         Err(_) => tracing::warn!(id = %id, "download task handle could not be recorded"),
     }
@@ -711,6 +766,7 @@ async fn run_transfer(shared: Arc<Shared>, id: DownloadId) {
     }
     if video
         && shared
+            .runs
             .removing_video
             .lock()
             .is_ok_and(|mut runs| runs.remove(&id))
@@ -793,13 +849,13 @@ impl QueueProgress {
         let Some(download) = queue.get_mut(id) else {
             return;
         };
-        if let Ok(activities) = self.shared.activities.lock() {
+        if let Ok(activities) = self.shared.runs.activities.lock() {
             if let Some(activity) = activities.get(&id) {
                 activity.set_running(value.active);
             }
         }
         if value.finalizing {
-            if let Ok(mut active) = self.shared.finalizing.lock() {
+            if let Ok(mut active) = self.shared.runs.finalizing.lock() {
                 active.insert(id);
             }
         }
@@ -1095,6 +1151,7 @@ mod tests {
         assert!(fixture
             .service
             .shared
+            .runs
             .cancels
             .lock()
             .expect("lock")
@@ -1115,6 +1172,7 @@ mod tests {
         assert!(!fixture
             .service
             .shared
+            .runs
             .cancels
             .lock()
             .expect("lock")
@@ -1168,6 +1226,7 @@ mod tests {
         assert!(fixture
             .service
             .shared
+            .runs
             .cancels
             .lock()
             .expect("lock")
@@ -1283,6 +1342,7 @@ mod tests {
         let run = fixture
             .service
             .shared
+            .runs
             .cancels
             .lock()
             .expect("lock")
