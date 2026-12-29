@@ -7,7 +7,7 @@ use hls_transmux::{parse_playlist_snapshot, SourceLocation, TextResource};
 use m3u8_rs::{AlternativeMedia, AlternativeMediaType, MediaPlaylist, Playlist, VariantStream};
 use url::Url;
 
-use super::manifest::Manifests;
+use super::manifest::{Manifests, PlanRequest};
 use super::{
     estimated_bytes, join, plan_duration, ranged_bytes, supported_codecs, track_duration,
     video_duration, Discovery, MediaSegment, Plan, Resource, SegmentKey, Track, VideoError,
@@ -18,26 +18,31 @@ use crate::ports::net::ByteRange;
 pub(super) async fn plans(
     manifests: &Manifests<'_>,
     url: &Url,
-    selection: Option<Option<u32>>,
+    selection: PlanRequest,
     required_variant: Option<&Url>,
 ) -> Result<Discovery, VideoError> {
     let (base, body) = manifests.read(url).await?;
     match parse(&body)? {
         Playlist::MediaPlaylist(playlist) => {
-            if required_variant.is_some() || matches!(selection, Some(Some(_))) {
+            if required_variant.is_some()
+                || matches!(selection, PlanRequest::Select { height: Some(_) })
+            {
                 return Err(VideoError::ResolutionUnavailable);
             }
             let video = track(&base, playlist, &body)?;
             let mut estimated_bytes = direct_estimate(&video, &body);
-            if estimated_bytes.is_none() && selection.is_none() {
+            if estimated_bytes.is_none() && matches!(selection, PlanRequest::Discover) {
                 estimated_bytes = sampled_estimate(manifests, &video).await;
             }
             let duration = video_duration(track_duration(&video));
-            let selected = selection.map(|_| Plan {
-                resolution: None,
-                video,
-                audio: None,
-            });
+            let selected = match selection {
+                PlanRequest::Discover => None,
+                PlanRequest::Select { .. } => Some(Plan {
+                    resolution: None,
+                    video,
+                    audio: None,
+                }),
+            };
             Ok(Discovery {
                 options: vec![VideoOption {
                     resolution: None,
@@ -60,7 +65,7 @@ async fn master_plans(
     manifests: &Manifests<'_>,
     base: &Url,
     mut master: m3u8_rs::MasterPlaylist,
-    selection: Option<Option<u32>>,
+    selection: PlanRequest,
     required_variant: Option<&Url>,
 ) -> Result<Discovery, VideoError> {
     master
@@ -74,8 +79,12 @@ async fn master_plans(
             .resolution
             .and_then(|resolution| u32::try_from(resolution.height).ok())
             .filter(|height| *height > 0);
+        let matches_selection = match selection {
+            PlanRequest::Discover => true,
+            PlanRequest::Select { height } => height == resolution,
+        };
         if variant.is_i_frame
-            || selection.is_some_and(|selected| selected != resolution)
+            || !matches_selection
             || required_variant
                 .is_some_and(|required| join(base, &variant.uri).as_ref().ok() != Some(required))
         {
@@ -106,7 +115,7 @@ async fn master_plans(
                     estimated_bytes: estimate_plan(&plan, bandwidth),
                     duration: plan_duration(&plan),
                 });
-                if selection.is_some() {
+                if matches!(selection, PlanRequest::Select { .. }) {
                     discovery.selected = Some(plan);
                     break;
                 }
@@ -117,7 +126,8 @@ async fn master_plans(
     }
     if discovery.options.is_empty() {
         return Err(failure.unwrap_or(
-            if offered || (selection.is_none() && required_variant.is_none()) {
+            if offered || (matches!(selection, PlanRequest::Discover) && required_variant.is_none())
+            {
                 VideoError::Unsupported
             } else {
                 VideoError::ResolutionUnavailable

@@ -15,7 +15,7 @@ use url::Url;
 
 use super::dash;
 use super::keys::Keys;
-use super::manifest::{cancelled, check_cancel, Manifests};
+use super::manifest::{cancelled, check_cancel, Manifests, PlanRequest};
 use super::staging::{publish, Staging, MAX_RESOURCE_BYTES};
 use super::{mux, HlsPlaylist, Plan, Resource, VideoError, VideoFormat, VideoOption, VideoSource};
 use crate::ids::DownloadId;
@@ -167,7 +167,10 @@ impl VideoEngine {
             cancel: &cancel,
             origin,
         };
-        let mut options = manifests.plans(url, format, None, variant).await?.options;
+        let mut options = manifests
+            .plans(url, format, PlanRequest::Discover, variant)
+            .await?
+            .options;
         options.sort_unstable_by_key(|option| option.resolution);
         Ok(options)
     }
@@ -193,7 +196,9 @@ impl VideoEngine {
             .plans(
                 &request.url,
                 request.source.format,
-                Some(request.source.resolution),
+                PlanRequest::Select {
+                    height: request.source.resolution,
+                },
                 request.source.hls_variant.as_ref(),
             )
             .await?;

@@ -3,6 +3,7 @@
 use roxmltree::{Document, Node};
 use url::Url;
 
+use super::manifest::PlanRequest;
 use super::{
     estimated_bytes, join, supported_codecs, track_duration, video_duration, Discovery,
     MediaSegment, Plan, Resource, Track, VideoError, VideoOption, MAX_MEDIA_URL_BYTES,
@@ -13,7 +14,7 @@ use crate::ports::net::ByteRange;
 pub(super) fn plans(
     base: &Url,
     body: &[u8],
-    selection: Option<Option<u32>>,
+    selection: PlanRequest,
 ) -> Result<Discovery, VideoError> {
     let xml = std::str::from_utf8(body).map_err(|_| VideoError::Invalid)?;
     let doc = Document::parse(xml).map_err(|_| VideoError::Invalid)?;
@@ -69,11 +70,11 @@ pub(super) fn plans(
 fn video_plans(
     mut videos: Vec<Representation<'_, '_>>,
     audio: Option<(Track, u64)>,
-    selection: Option<Option<u32>>,
+    selection: PlanRequest,
 ) -> Result<Discovery, VideoError> {
     videos.sort_by_key(|rep| std::cmp::Reverse(rep.bandwidth()));
-    if let Some(selected) = selection {
-        if !videos.iter().any(|rep| rep.resolution() == selected) {
+    if let PlanRequest::Select { height } = selection {
+        if !videos.iter().any(|rep| rep.resolution() == height) {
             return Err(VideoError::ResolutionUnavailable);
         }
     }
@@ -85,9 +86,11 @@ fn video_plans(
     };
     for rep in videos {
         let resolution = rep.resolution();
-        if selection.is_some_and(|selected| selected != resolution)
-            || discovery.has_resolution(resolution)
-        {
+        let matches_selection = match selection {
+            PlanRequest::Discover => true,
+            PlanRequest::Select { height } => height == resolution,
+        };
+        if !matches_selection || discovery.has_resolution(resolution) {
             continue;
         }
         match rep.track() {
@@ -102,7 +105,7 @@ fn video_plans(
                         .and_then(|bytes| bytes.checked_add(audio_estimate?)),
                     duration,
                 });
-                if selection.is_some() {
+                if matches!(selection, PlanRequest::Select { .. }) {
                     discovery.selected = Some(Plan {
                         resolution,
                         video,
@@ -552,7 +555,7 @@ mod tests {
           </AdaptationSet></Period>
         </MPD>"#;
         let base = Url::parse("https://example.test/redir/manifest").unwrap();
-        let result = plans(&base, xml, Some(Some(480)))
+        let result = plans(&base, xml, PlanRequest::Select { height: Some(480) })
             .unwrap()
             .selected
             .unwrap();
@@ -580,7 +583,7 @@ mod tests {
         </MPD>"#;
         let base = Url::parse("https://example.test/manifest.mpd").unwrap();
 
-        let discovery = plans(&base, xml, None).unwrap();
+        let discovery = plans(&base, xml, PlanRequest::Discover).unwrap();
 
         assert_eq!(discovery.options[0].estimated_bytes, Some(2_250));
         assert_eq!(

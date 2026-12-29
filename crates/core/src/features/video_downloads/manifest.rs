@@ -11,6 +11,13 @@ use crate::ports::net::{HttpError, HttpOrigin, HttpPort};
 
 const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 
+/// Requests either manifest discovery or a concrete stream selection.
+#[derive(Clone, Copy)]
+pub(super) enum PlanRequest {
+    Discover,
+    Select { height: Option<u32> },
+}
+
 pub(super) struct Manifests<'a> {
     pub(super) http: &'a dyn HttpPort,
     pub(super) cancel: &'a AtomicBool,
@@ -22,14 +29,14 @@ impl Manifests<'_> {
         &self,
         url: &Url,
         format: VideoFormat,
-        selection: Option<Option<u32>>,
+        request: PlanRequest,
         variant: Option<&Url>,
     ) -> Result<Discovery, VideoError> {
         match format {
-            VideoFormat::Hls => hls::plans(self, url, selection, variant).await,
+            VideoFormat::Hls => hls::plans(self, url, request, variant).await,
             VideoFormat::Dash => {
                 let (base, body) = self.read(url).await?;
-                dash::plans(&base, &body, selection)
+                dash::plans(&base, &body, request)
             }
         }
     }
