@@ -7,6 +7,7 @@ use time::UtcOffset;
 use crate::format::{domain, format_hour_minute};
 use crate::theme::Theme;
 use crate::ui::common::{primary_button, toolbar_button, ToolbarIcon};
+use crate::ui::dialogs::file_finder;
 use crate::viewmodel::ViewModel;
 
 /// Renders the browser controls and returns the rectangle reserved for the webview.
@@ -41,7 +42,14 @@ pub fn show(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) -> Opt
                 .add_enabled(available, primary_button(find_files))
                 .clicked()
             {
-                view_model.open_file_finder();
+                if view_model.file_finder_open() {
+                    ui.ctx().send_viewport_cmd_to(
+                        file_finder::viewport_id(),
+                        egui::ViewportCommand::Focus,
+                    );
+                } else {
+                    view_model.open_file_finder();
+                }
             }
             let field = egui::TextEdit::singleline(view_model.browser_input_mut())
                 .hint_text(placeholder)

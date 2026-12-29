@@ -20,13 +20,25 @@ pub fn show_overlays(
     manual_labels: &ManualUrlLabels,
 ) {
     if view_model.file_finder_open() {
-        file_finder::show(view_model, context);
+        show_file_finder(view_model, context, theme);
     }
     if view_model.manual_url_dialog_open() {
         show_manual_dialog(view_model, context, theme, manual_labels);
     }
     if view_model.pending_download().is_some() {
         show_download_dialog(view_model, context, theme, download_labels);
+    }
+}
+
+fn show_file_finder(view_model: &mut ViewModel, context: &egui::Context, theme: &Theme) {
+    let title = view_model.file_finder_label();
+    context.show_viewport_immediate(
+        file_finder::viewport_id(),
+        dialog_viewport(context, &title, theme.metrics.dialogs.file_finder),
+        |ui, _class| file_finder::show(ui, view_model),
+    );
+    if !view_model.file_finder_open() {
+        context.request_repaint();
     }
 }
 

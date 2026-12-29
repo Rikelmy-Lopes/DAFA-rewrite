@@ -92,12 +92,7 @@ pub fn sync_webview(
                 webview.find_files(scan, id, settings);
             }
         }
-        let result = if view_model.file_finder_open() {
-            webview.hide()
-        } else {
-            webview.show(rect, scale)
-        };
-        match result {
+        match webview.show(rect, scale) {
             Ok(repaint) => {
                 if repaint {
                     context.request_repaint();

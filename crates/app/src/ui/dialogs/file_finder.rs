@@ -1,68 +1,81 @@
-//! File finder modal controls and results.
+//! File finder window controls and results.
 
 use std::num::NonZeroU32;
 
 use dafa_core::features::downloads::model::filename::preview_filename;
 use dafa_core::features::file_finder::{ManifestKind, ScanCoverage};
+use dafa_core::features::settings::model::FileFinderSettings;
 use dafa_core::features::video_downloads::{is_video_url, HlsRole};
 use eframe::egui::{self, text::LayoutJob, TextFormat, TextStyle};
 
 use crate::{format::format_video_duration, theme::Theme, viewmodel::ViewModel};
 
-/// Shows the file finder and handles changes to filters or the selected URL.
-pub fn show(view_model: &mut ViewModel, context: &egui::Context) {
-    let mut settings = view_model.file_finder_settings();
-    let mut depth = settings.depth.get();
-    let mut selected = None;
-    let mut close = false;
-    let modal = egui::Modal::new(egui::Id::unique("file-finder")).show(context, |ui| {
-        let size = context.content_rect().size();
-        ui.set_width((size.x * 0.8).min(600.0));
-        ui.heading(view_model.file_finder_label());
-        ui.horizontal_wrapped(|ui| {
-            ui.checkbox(
-                &mut settings.images,
-                view_model.translate("browser.find_files.images"),
-            );
-            ui.checkbox(
-                &mut settings.files,
-                view_model.translate("browser.find_files.files"),
-            );
-            ui.checkbox(
-                &mut settings.videos,
-                view_model.translate("browser.find_files.videos"),
-            );
-        });
-        ui.horizontal(|ui| {
-            let label = ui.label(view_model.translate("browser.find_files.depth"));
-            ui.add(
-                egui::DragValue::new(&mut depth)
-                    .range(1..=u32::MAX)
-                    .update_while_editing(false),
-            )
-            .labelled_by(label.id)
-            .on_hover_text(view_model.translate("browser.find_files.depth_help"));
-        });
-        ui.separator();
-        selected = show_results(ui, view_model, size.y * 0.5);
-        ui.separator();
-        close = ui
-            .button(view_model.translate("browser.find_files.close"))
-            .clicked();
-    });
+/// Identifies the native file finder window.
+pub fn viewport_id() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("file-finder")
+}
 
-    if let Some(depth) = NonZeroU32::new(depth) {
-        settings.depth = depth;
-    }
+/// Shows the file finder and handles changes to filters or the selected URL.
+pub fn show(ui: &mut egui::Ui, view_model: &mut ViewModel) {
+    let close = egui::Panel::bottom("file-finder-footer")
+        .resizable(false)
+        .show(ui, |ui| {
+            ui.button(view_model.translate("browser.find_files.close"))
+                .clicked()
+        })
+        .inner;
+    let mut settings = view_model.file_finder_settings();
+    let selected = egui::CentralPanel::default()
+        .show(ui, |ui| {
+            show_filters(ui, view_model, &mut settings);
+            ui.separator();
+            show_results(ui, view_model)
+        })
+        .inner;
+
     view_model.set_file_finder_settings(settings);
     if let Some(url) = selected {
         view_model.download_found_file(url);
-    } else if close || modal.should_close() {
+    } else if close
+        || ui.input(|input| input.viewport().close_requested())
+        || ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
         view_model.close_file_finder();
     }
 }
 
-fn show_results(ui: &mut egui::Ui, view_model: &ViewModel, height: f32) -> Option<String> {
+fn show_filters(ui: &mut egui::Ui, view_model: &ViewModel, settings: &mut FileFinderSettings) {
+    let mut depth = settings.depth.get();
+    ui.horizontal_wrapped(|ui| {
+        ui.checkbox(
+            &mut settings.images,
+            view_model.translate("browser.find_files.images"),
+        );
+        ui.checkbox(
+            &mut settings.files,
+            view_model.translate("browser.find_files.files"),
+        );
+        ui.checkbox(
+            &mut settings.videos,
+            view_model.translate("browser.find_files.videos"),
+        );
+    });
+    ui.horizontal(|ui| {
+        let label = ui.label(view_model.translate("browser.find_files.depth"));
+        ui.add(
+            egui::DragValue::new(&mut depth)
+                .range(1..=u32::MAX)
+                .update_while_editing(false),
+        )
+        .labelled_by(label.id)
+        .on_hover_text(view_model.translate("browser.find_files.depth_help"));
+    });
+    if let Some(depth) = NonZeroU32::new(depth) {
+        settings.depth = depth;
+    }
+}
+
+fn show_results(ui: &mut egui::Ui, view_model: &ViewModel) -> Option<String> {
     let settings = view_model.file_finder_settings();
     if !settings.images && !settings.files && !settings.videos {
         ui.label(view_model.translate("browser.find_files.no_filters"));
@@ -93,7 +106,6 @@ fn show_results(ui: &mut egui::Ui, view_model: &ViewModel, height: f32) -> Optio
         small_height + ui.text_style_height(&egui::TextStyle::Body) + 3.0 * theme.spacing.xs;
     let video_row_extra = small_height + theme.spacing.xs;
     egui::ScrollArea::vertical()
-        .max_height(height)
         .auto_shrink([false, true])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;

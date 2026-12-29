@@ -328,6 +328,9 @@ impl ViewModel {
     /// Switches screens.
     pub fn set_screen(&mut self, screen: Screen) {
         self.screen = screen;
+        if screen != Screen::Browser {
+            self.close_file_finder();
+        }
         if screen == Screen::Downloads {
             self.downloads.progress_poll.reset();
         }

@@ -102,7 +102,6 @@ impl ViewModel {
         if finder.settings.images || finder.settings.files || finder.settings.videos {
             finder.scan.reopen(Instant::now());
         }
-        self.focus_parent();
     }
 
     /// Closes the file finder.
@@ -110,7 +109,7 @@ impl ViewModel {
         self.browser.finder.open = false;
     }
 
-    /// Returns whether the file finder modal is shown.
+    /// Returns whether the file finder window is shown.
     pub fn file_finder_open(&self) -> bool {
         self.browser.finder.open
     }
