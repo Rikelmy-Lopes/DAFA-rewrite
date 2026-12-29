@@ -32,7 +32,7 @@
     const ownDocument = document;
     const sources = ["src", "data-src", "data-lazy-src", "data-original", "data-original-src"];
     const sets = ["srcset", "data-srcset", "data-lazy-srcset"];
-    const filePattern = /\.(?:7z|apk|apks|appimage|appx|appxbundle|arj|bat|bz2|cab|deb|dmg|epub|exe|gz|img|ipa|iso|lz|lz4|lzma|mobi|msi|msix|msixbundle|pkg|rar|rpm|sh|tar|tbz2|tgz|torrent|txz|tzst|vhd|vhdx|vmdk|xapk|xz|zip|zst)$/i;
+    const filePattern = /\.(?:7z|aac|apk|apks|appimage|appx|appxbundle|arj|bat|bz2|cab|csv|deb|dmg|doc|docx|epub|exe|flac|gz|img|ipa|iso|lz|lz4|lzma|m4a|mobi|mp3|msi|msix|msixbundle|odp|ods|odt|ogg|opus|pdf|pkg|ppt|pptx|rar|rpm|rtf|sh|tar|tbz2|tgz|torrent|txt|txz|tzst|vhd|vhdx|vmdk|wav|wma|xapk|xls|xlsx|xz|zip|zst)$/i;
     const videoPattern = /\.(?:3g2|3gp|asf|avi|divx|f4v|flv|m2ts|m3u8|m4v|mkv|mov|mp4|mpd|mpeg|mpg|mts|ogv|rm|rmvb|ts|vob|webm|wmv)$/i;
     const maxNodes = 4096;
     const maxCandidates = 256;

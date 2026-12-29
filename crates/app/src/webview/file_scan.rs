@@ -269,7 +269,10 @@ mod tests {
         let file_extensions = pattern_extensions("const filePattern = /\\.(?:");
         let video_extensions = pattern_extensions("const videoPattern = /\\.(?:");
 
-        for extension in ["exe", "zip", "iso"] {
+        for extension in [
+            "exe", "zip", "iso", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods",
+            "odp", "txt", "csv", "rtf", "mp3", "m4a", "aac", "flac", "wav", "ogg", "opus", "wma",
+        ] {
             assert!(
                 file_extensions.contains(&extension),
                 "missing file extension {extension}"
