@@ -36,6 +36,21 @@ pub struct SettingsLoad {
     pub warnings: Vec<&'static str>,
 }
 
+impl SettingsLoad {
+    /// Builds the startup snapshot and warning keys from a configuration load.
+    #[must_use]
+    pub fn from_config_load(load: &ConfigLoad) -> Self {
+        Self {
+            snapshot: load.config.snapshot(),
+            warnings: load
+                .warnings
+                .iter()
+                .map(|warning| warning.message_key())
+                .collect(),
+        }
+    }
+}
+
 /// Applies settings commands through the configuration store.
 pub struct SettingsService {
     store: Arc<dyn ConfigStore>,
@@ -77,27 +92,13 @@ impl SettingsService {
         }
     }
 
-    /// Loads the current configuration and publishes load warnings.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ConfigError`] when the store cannot be read.
-    pub async fn load(&self) -> Result<SettingsLoad, ConfigError> {
-        let load = load_config(Arc::clone(&self.store)).await?;
-        let warnings = load
-            .warnings
-            .iter()
-            .map(|warning| warning.message_key())
-            .collect();
+    /// Publishes warnings found while loading configuration.
+    pub fn publish_load_warnings(&self, load: &ConfigLoad) {
         for warning in &load.warnings {
             self.events.publish(Arc::new(ConfigWarning {
                 key: warning.message_key().to_owned(),
             }));
         }
-        Ok(SettingsLoad {
-            snapshot: load.config.snapshot(),
-            warnings,
-        })
     }
 
     /// Applies a settings command and returns events for the dispatcher.
@@ -753,12 +754,40 @@ mod tests {
         assert!(segments.limits.lock().expect("lock").is_empty());
     }
 
+    #[test]
+    fn config_load_becomes_startup_snapshot_and_warning_keys() {
+        let config = Config {
+            max_concurrent_downloads: 5,
+            max_download_speed: 2048,
+            segment_count: 8,
+            log_level: LogLevel::Debug,
+            show_library_logs: true,
+            ..Config::default()
+        };
+        let load = ConfigLoad {
+            config: config.clone(),
+            warnings: vec![
+                ConfigWarningKind::Malformed,
+                ConfigWarningKind::InvalidField("segment_count".to_owned()),
+            ],
+        };
+
+        let startup = SettingsLoad::from_config_load(&load);
+
+        assert_eq!(startup.snapshot, config.snapshot());
+        assert_eq!(
+            startup.warnings,
+            vec!["config.warning.malformed", "config.warning.invalid_field"]
+        );
+    }
+
     #[tokio::test]
     async fn load_publishes_config_warnings() {
         let warnings = EventBus::new(8);
         let mut subscription = warnings.subscribe();
         let store = Arc::new(MemoryStore::default());
         *store.warning.lock().expect("lock") = Some(ConfigWarningKind::Malformed);
+        let load = store.load().expect("load");
         let service = SettingsService::new(
             Arc::clone(&store) as Arc<dyn ConfigStore>,
             Arc::new(RecordingSink::default()),
@@ -768,9 +797,8 @@ mod tests {
             Arc::new(warnings),
         );
 
-        let load = service.load().await.expect("load succeeds");
+        service.publish_load_warnings(&load);
 
-        assert_eq!(load.warnings, vec!["config.warning.malformed"]);
         let event = subscription.recv().await.expect("warning event");
         assert_eq!(event.name(), "ConfigWarning");
     }

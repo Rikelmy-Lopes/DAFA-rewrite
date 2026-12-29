@@ -22,7 +22,7 @@ use dafa_core::features::settings::ports::{
     ConcurrencyLimitSink, ConfigStore, SegmentCountSink, SpeedLimitSink,
 };
 use dafa_core::features::settings::service::{
-    register_handlers as register_settings_handlers, SettingsService,
+    register_handlers as register_settings_handlers, SettingsLoad, SettingsService,
 };
 use dafa_core::features::video_downloads::VideoEngine;
 use dafa_core::i18n::{Catalog, I18nError};
@@ -152,21 +152,24 @@ pub fn bootstrap() -> Result<Bootstrap, ComposeError> {
         Arc::clone(&file_system),
         paths.config_file(),
     ));
-    let initial_config = config_store.load()?.config;
+    let config_load = config_store.load()?;
+    let settings_load = SettingsLoad::from_config_load(&config_load);
+    let snapshot = settings_load.snapshot;
+    let mut startup_keys = settings_load.warnings;
     let logging = Arc::new(start(
         &paths.logs_dir(),
-        initial_config.log_level,
-        initial_config.show_library_logs,
+        snapshot.log_level,
+        snapshot.show_library_logs,
     )?);
     tracing::info!(
-        level = initial_config.log_level.as_str(),
+        level = snapshot.log_level.as_str(),
         logs = %paths.logs_dir().display(),
         "logging initialized"
     );
     let runtime = Builder::new_multi_thread().enable_all().build()?;
 
     let bandwidth = Arc::new(BandwidthGovernor::new(speed_limit(
-        initial_config.max_download_speed,
+        snapshot.max_download_speed,
     )));
     let state_store =
         DownloadStateStore::new(Arc::clone(&file_system), paths.download_state_file());
@@ -188,8 +191,8 @@ pub fn bootstrap() -> Result<Bootstrap, ComposeError> {
         clock: Arc::new(SystemClock),
         events: Arc::clone(&events),
         directory: paths.downloads_dir().to_path_buf(),
-        segment_count: initial_config.segment_count,
-        max_concurrent: initial_config.max_concurrent_downloads,
+        segment_count: snapshot.segment_count,
+        max_concurrent: snapshot.max_concurrent_downloads,
         bandwidth: Arc::clone(&bandwidth),
     }));
     let settings = Arc::new(SettingsService::new(
@@ -207,10 +210,7 @@ pub fn bootstrap() -> Result<Bootstrap, ComposeError> {
         Arc::clone(&events),
     ));
     let subscription = events.subscribe();
-    let settings_load = runtime.block_on(settings.load())?;
-    let snapshot = settings_load.snapshot.clone();
-    bandwidth.set_global_limit(speed_limit(snapshot.max_download_speed));
-    let mut startup_keys = settings_load.warnings;
+    settings.publish_load_warnings(&config_load);
     register_settings_handlers(&dispatcher, Arc::clone(&settings));
 
     let report = downloads.restore()?;
