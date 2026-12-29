@@ -113,7 +113,7 @@ pub fn icon_button_size(theme: &Theme) -> f32 {
     theme.spacing.lg
 }
 
-/// Square icon button with a painted glyph and a catalog tooltip.
+/// Square icon button with a catalog tooltip.
 pub fn icon_button(
     ui: &mut egui::Ui,
     icon: RowIcon,
@@ -141,45 +141,13 @@ pub fn icon_button(
         visuals.bg_stroke,
         egui::StrokeKind::Inside,
     );
-    let stroke = egui::Stroke::new(
-        theme.shape.border * theme.metrics.glyphs.stroke_scale,
-        visuals.fg_stroke.color,
-    );
-    paint_row_icon(ui.painter(), rect.center(), stroke, icon, side * 0.35);
+    let source = match icon {
+        RowIcon::Play => egui::include_image!("../../assets/lucide/play.svg"),
+        RowIcon::Pause => egui::include_image!("../../assets/lucide/pause.svg"),
+    };
+    let icon_rect = egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(side));
+    egui::Image::new(source)
+        .tint(visuals.fg_stroke.color)
+        .paint_at(ui, icon_rect);
     response.on_hover_text(tooltip)
-}
-
-fn paint_row_icon(
-    painter: &egui::Painter,
-    center: egui::Pos2,
-    stroke: egui::Stroke,
-    icon: RowIcon,
-    r: f32,
-) {
-    match icon {
-        RowIcon::Play => {
-            let pts = [
-                center + egui::vec2(-r * 0.35, -r),
-                center + egui::vec2(-r * 0.35, r),
-                center + egui::vec2(r, 0.0),
-            ];
-            painter.add(egui::Shape::convex_polygon(
-                pts.to_vec(),
-                stroke.color,
-                stroke,
-            ));
-        }
-        RowIcon::Pause => {
-            let bar_w = r * 0.28;
-            let bar_h = r * 1.5;
-            let gap = r * 0.5;
-            for offset in [-gap, gap] {
-                let rect = egui::Rect::from_center_size(
-                    center + egui::vec2(offset, 0.0),
-                    egui::vec2(bar_w, bar_h),
-                );
-                painter.rect_filled(rect, egui::CornerRadius::same(0), stroke.color);
-            }
-        }
-    }
 }

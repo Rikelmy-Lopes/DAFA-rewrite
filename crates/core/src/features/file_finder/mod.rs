@@ -1,11 +1,13 @@
 //! Headless scan scheduling and validation of candidates from browser documents.
 
+mod file_kind;
 mod frame_targets;
 mod inspections;
 mod manifests;
 mod results;
 
 pub use crate::manifest_format::VideoFormat as ManifestKind;
+pub use file_kind::{file_kind, FileKind};
 pub use frame_targets::FrameTargets;
 pub use inspections::{InspectionRequest, ManifestInspection};
 pub use manifests::{CaptureId, ManifestCapture, ManifestCaptureGap};

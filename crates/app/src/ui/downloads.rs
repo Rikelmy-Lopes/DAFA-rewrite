@@ -54,11 +54,15 @@ fn show_toolbar(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) {
                 view_model.open_manual_url_dialog();
             }
             if view_model.has_selection() {
-                let delete = egui::Button::new(
-                    RichText::new(view_model.translate("downloads.delete"))
-                        .color(theme.palette.danger),
-                );
-                if ui.add(delete).clicked() {
+                let label = view_model.translate("downloads.delete");
+                let icon =
+                    egui::Image::new(egui::include_image!("../../assets/lucide/trash-2.svg"))
+                        .fit_to_exact_size(egui::Vec2::splat(theme.typography.heading))
+                        .tint(theme.palette.danger);
+                let response = ui.add(egui::Button::image(icon));
+                response
+                    .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
+                if response.on_hover_text(label).clicked() {
                     view_model.open_selection_dialog();
                 }
             }

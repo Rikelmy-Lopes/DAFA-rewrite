@@ -3,7 +3,7 @@
 use std::num::NonZeroU32;
 
 use dafa_core::features::downloads::model::filename::preview_filename;
-use dafa_core::features::file_finder::{ManifestKind, ScanCoverage};
+use dafa_core::features::file_finder::{file_kind, FileKind, ManifestKind, ScanCoverage};
 use dafa_core::features::settings::model::FileFinderSettings;
 use dafa_core::features::video_downloads::{is_video_url, HlsRole};
 use eframe::egui::{self, text::LayoutJob, TextFormat, TextStyle};
@@ -128,6 +128,15 @@ fn show_results(ui: &mut egui::Ui, view_model: &ViewModel) -> Option<String> {
                     filename = format!("{filename} · {detail}");
                 }
                 let is_video = results.manifest_kind(url).is_some() || is_video_url(url);
+                let kind = if matches!(view_model.hls_role(url), HlsRole::Audio) {
+                    FileKind::Audio
+                } else if matches!(view_model.hls_role(url), HlsRole::Subtitles) {
+                    FileKind::Text
+                } else if is_video {
+                    FileKind::Video
+                } else {
+                    file_kind(url)
+                };
                 let duration = is_video.then(|| {
                     let value = format_video_duration(view_model.video_duration(url));
                     view_model
@@ -145,7 +154,7 @@ fn show_results(ui: &mut egui::Ui, view_model: &ViewModel) -> Option<String> {
                     title,
                     row_height,
                     downloadable,
-                    duration.as_deref(),
+                    (duration.as_deref(), kind, view_model),
                 ) {
                     selected = Some(url.clone());
                 }
@@ -154,7 +163,15 @@ fn show_results(ui: &mut egui::Ui, view_model: &ViewModel) -> Option<String> {
                 let detail = view_model.translate("browser.find_files.hls_subtitles");
                 let filename = format!("{} · {detail}", option.name);
                 let title = result_title(ui, &theme, &filename, None);
-                if show_result(ui, &theme, url, title, row_height, true, None) {
+                if show_result(
+                    ui,
+                    &theme,
+                    url,
+                    title,
+                    row_height,
+                    true,
+                    (None, FileKind::Text, view_model),
+                ) {
                     selected = Some(url.to_owned());
                 }
             }
@@ -193,8 +210,9 @@ fn show_result(
     title: LayoutJob,
     row_height: f32,
     downloadable: bool,
-    duration: Option<&str>,
+    details: (Option<&str>, FileKind, &ViewModel),
 ) -> bool {
+    let (duration, kind, view_model) = details;
     let sense = if downloadable {
         egui::Sense::click()
     } else {
@@ -216,7 +234,17 @@ fn show_result(
         egui::Stroke::new(theme.shape.border, border),
         egui::StrokeKind::Inside,
     );
-    let content = rect.shrink2(egui::vec2(theme.spacing.md, theme.spacing.xs));
+    let mut content = rect.shrink2(egui::vec2(theme.spacing.md, theme.spacing.xs));
+    let icon_size = theme.typography.title;
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(content.left() + icon_size / 2.0, content.center().y),
+        egui::vec2(icon_size, icon_size),
+    );
+    let (icon, key) = result_icon(kind);
+    egui::Image::new(icon)
+        .tint(theme.palette.text)
+        .paint_at(ui, icon_rect);
+    content.min.x = (icon_rect.right() + theme.spacing.sm).min(content.max.x);
     let mut row_ui = ui.new_child(egui::UiBuilder::new().max_rect(content));
     row_ui.spacing_mut().item_spacing.y = theme.spacing.xs;
     row_ui.add(
@@ -224,7 +252,7 @@ fn show_result(
             .truncate()
             .selectable(false),
     );
-    let hover_text = format!("{url}\n{}", title.text);
+    let hover_text = format!("{}\n{url}\n{}", view_model.translate(key), title.text);
     row_ui.add(egui::Label::new(title).truncate().selectable(false));
     if let Some(duration) = duration {
         row_ui.add(
@@ -238,6 +266,39 @@ fn show_result(
         );
     }
     response.on_hover_text(hover_text).clicked()
+}
+
+fn result_icon(kind: FileKind) -> (egui::ImageSource<'static>, &'static str) {
+    match kind {
+        FileKind::File => (
+            egui::include_image!("../../../assets/lucide/file.svg"),
+            "browser.find_files.kind.file",
+        ),
+        FileKind::Text => (
+            egui::include_image!("../../../assets/lucide/file-text.svg"),
+            "browser.find_files.kind.text",
+        ),
+        FileKind::Document => (
+            egui::include_image!("../../../assets/lucide/file-type.svg"),
+            "browser.find_files.kind.document",
+        ),
+        FileKind::Archive => (
+            egui::include_image!("../../../assets/lucide/file-archive.svg"),
+            "browser.find_files.kind.archive",
+        ),
+        FileKind::Image => (
+            egui::include_image!("../../../assets/lucide/file-image.svg"),
+            "browser.find_files.kind.image",
+        ),
+        FileKind::Video => (
+            egui::include_image!("../../../assets/lucide/video.svg"),
+            "browser.find_files.kind.video",
+        ),
+        FileKind::Audio => (
+            egui::include_image!("../../../assets/lucide/headphones.svg"),
+            "browser.find_files.kind.audio",
+        ),
+    }
 }
 
 fn hls_detail(view_model: &ViewModel, url: &str) -> (Option<String>, bool, bool) {

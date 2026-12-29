@@ -30,6 +30,7 @@ pub struct DafaApp {
 impl DafaApp {
     /// Builds the application from the composition root.
     pub fn new(context: &eframe::CreationContext<'_>, bootstrap: Bootstrap) -> Self {
+        egui_extras::install_image_loaders(&context.egui_ctx);
         let Bootstrap {
             catalog: _,
             view_model,
