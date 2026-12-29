@@ -1,10 +1,13 @@
 //! Selection and caching of manifest inspections for the current scan.
 
-use std::{collections::btree_map::Entry, time::Duration};
+use std::{
+    collections::{btree_map::Entry, BTreeMap},
+    time::Duration,
+};
 
 use url::Url;
 
-use crate::features::video_downloads::{HlsPlaylist, HlsRole, VideoSource};
+use crate::features::video_downloads::{HlsPlaylist, HlsRole, SubtitleOption, VideoSource};
 use crate::ports::net::HttpOrigin;
 
 use super::{FileScan, ManifestKind, ScanResults};
@@ -143,6 +146,27 @@ impl FileScan {
         )
     }
 
+    /// Lists distinct subtitle resources announced by currently inspected HLS masters.
+    pub fn subtitle_results(&self) -> BTreeMap<&str, (&SubtitleOption, Option<&HttpOrigin>)> {
+        let mut subtitles = BTreeMap::new();
+        let Some(results) = self.results() else {
+            return subtitles;
+        };
+        for (master_url, entry) in &self.inspections {
+            let Some(playlist) = self.hls_playlist(entry) else {
+                continue;
+            };
+            for option in playlist.subtitle_options() {
+                let url = option.url.as_str();
+                let origin = results
+                    .manifest_origin(url)
+                    .or_else(|| results.manifest_origin(master_url));
+                subtitles.entry(url).or_insert((option, origin));
+            }
+        }
+        subtitles
+    }
+
     /// Builds a video source for a manifest selected in File Finder.
     pub fn video_source(&self, url: &str) -> Option<VideoSource> {
         let results = self.results()?;
@@ -153,6 +177,7 @@ impl FileScan {
             origin: results.manifest_origin(url).cloned(),
             hls_variant: None,
             audio_only: format == ManifestKind::Hls && self.hls_role(url).is_audio_only(),
+            subtitle_only: false,
         })
     }
 
@@ -186,6 +211,36 @@ mod tests {
         capture.set_available(true);
         capture.commit_document();
         capture
+    }
+
+    #[test]
+    fn finds_subtitle_declared_by_master_without_a_captured_subtitle_request() {
+        let mut scan = FileScan::default();
+        let mut capture = capture();
+        let origin = HttpOrigin::parse("https://player.example").unwrap();
+        capture.observe_with_origin(
+            capture.document().unwrap(),
+            URL,
+            "application/vnd.apple.mpegurl",
+            Some(origin.clone()),
+        );
+        scan.sync_manifests(&capture);
+        let request = scan.reserve_inspections(0).pop().unwrap();
+        let master = HlsPlaylist::parse(
+            Url::parse("https://cdn.example/redirected/master").unwrap(),
+            b"#EXTM3U\n\
+              #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"s\",NAME=\"English\",URI=\"en.m3u8\"\n\
+              #EXT-X-STREAM-INF:BANDWIDTH=100,SUBTITLES=\"s\"\nvideo.m3u8\n",
+        )
+        .unwrap();
+
+        scan.complete_inspection(request, Some(ManifestInspection::Hls(master)));
+
+        let subtitles = scan.subtitle_results();
+        assert_eq!(subtitles.len(), 1);
+        let (option, request_origin) = subtitles["https://cdn.example/redirected/en.m3u8"];
+        assert_eq!(option.name, "English");
+        assert_eq!(request_origin, Some(&origin));
     }
 
     #[test]

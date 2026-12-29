@@ -26,6 +26,10 @@ pub struct DownloadLabels {
     pub duration: String,
     /// Resolution display pattern.
     pub resolution_value: String,
+    /// Label for the subtitle selector.
+    pub subtitles: String,
+    /// Label for downloading without subtitles.
+    pub subtitle_none: String,
     /// Manifest error to show in the dialog.
     pub preview_error: Option<String>,
     /// Label for this download's segment count.
@@ -131,7 +135,12 @@ pub fn show(
             });
             ui.add_space(theme.spacing.xs);
 
-            show_resolution(ui, pending, labels, theme);
+            if pending.is_video() {
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| show_resolution(ui, pending, labels, theme));
+                    ui.vertical(|ui| show_subtitles(ui, pending, labels, theme));
+                });
+            }
             if pending.shows_duration() {
                 field_label(ui, &labels.duration, theme);
                 ui.label(format_video_duration(pending.duration()));
@@ -254,6 +263,36 @@ fn show_resolution(
 
 fn field_label(ui: &mut egui::Ui, text: &str, theme: &Theme) {
     ui.label(RichText::new(text).small().color(theme.palette.muted));
+}
+
+fn show_subtitles(
+    ui: &mut egui::Ui,
+    pending: &mut PendingDownload,
+    labels: &DownloadLabels,
+    theme: &Theme,
+) {
+    let Some((options, selected)) = pending.video_subtitles() else {
+        return;
+    };
+    let label = |option: &dafa_core::features::video_downloads::SubtitleOption| {
+        option.language.as_ref().map_or_else(
+            || option.name.clone(),
+            |language| format!("{} ({language})", option.name),
+        )
+    };
+    let selected_text = options
+        .iter()
+        .find(|option| Some(&option.url) == selected.as_ref())
+        .map_or_else(|| labels.subtitle_none.clone(), label);
+    field_label(ui, &labels.subtitles, theme);
+    egui::ComboBox::from_id_salt("video-subtitles")
+        .selected_text(selected_text)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(selected, None, &labels.subtitle_none);
+            for option in options {
+                ui.selectable_value(selected, Some(option.url.clone()), label(option));
+            }
+        });
 }
 
 /// Renders a byte count, or the fallback when the size is unknown.

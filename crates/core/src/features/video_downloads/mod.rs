@@ -9,6 +9,7 @@ mod manifest;
 mod mux;
 mod ports;
 mod staging;
+mod subtitles;
 
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -20,6 +21,7 @@ pub use crate::manifest_format::VideoFormat;
 pub use engine::{VideoEngine, VideoProgress, VideoRequest};
 pub use hls_inspection::{HlsPlaylist, HlsRole};
 pub use ports::{VideoFuture, VideoTransfer};
+pub use subtitles::{SubtitleOption, SUBTITLE_EXTENSION};
 
 /// Output container extensions supported for video downloads.
 pub const OUTPUT_EXTENSIONS: [&str; 2] = ["mp4", "m4a"];
@@ -39,6 +41,9 @@ pub struct VideoSource {
     pub hls_variant: Option<Url>,
     /// Whether the selected source contains only an audio track.
     pub audio_only: bool,
+    /// Whether this source produces a standalone WebVTT file.
+    #[serde(default)]
+    pub subtitle_only: bool,
 }
 
 impl VideoSource {
@@ -51,13 +56,26 @@ impl VideoSource {
             origin: None,
             hls_variant: None,
             audio_only: false,
+            subtitle_only: false,
+        }
+    }
+
+    /// Creates a standalone subtitle source with its browser request context.
+    #[must_use]
+    pub fn subtitle(origin: Option<HttpOrigin>) -> Self {
+        Self {
+            origin,
+            subtitle_only: true,
+            ..Self::new(VideoFormat::Hls)
         }
     }
 
     /// Returns the extension matching the output container's content.
     #[must_use]
     pub const fn file_extension(&self) -> &'static str {
-        if self.audio_only {
+        if self.subtitle_only {
+            SUBTITLE_EXTENSION
+        } else if self.audio_only {
             OUTPUT_EXTENSIONS[1]
         } else {
             OUTPUT_EXTENSIONS[0]
@@ -66,7 +84,7 @@ impl VideoSource {
 }
 
 /// A selectable video variant and its manifest-derived size estimate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VideoOption {
     /// Vertical resolution, if declared by the manifest.
     pub resolution: Option<u32>,
@@ -74,6 +92,8 @@ pub struct VideoOption {
     pub estimated_bytes: Option<u64>,
     /// Media duration, when the manifest provides enough data.
     pub duration: Option<std::time::Duration>,
+    /// Subtitle renditions declared by this variant.
+    pub subtitles: Vec<SubtitleOption>,
 }
 
 impl VideoOption {

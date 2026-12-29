@@ -64,7 +64,7 @@ pub(crate) async fn resolve_target_with_metadata(
             ))
         })?,
     };
-    let filename = resolve_name(&base_filename(&head, url), directory, probe, occupied)?;
+    let filename = resolve_name(&base_filename(&head, url), directory, probe, occupied, None)?;
     Ok(ResolvedTarget {
         filename,
         total_size: head.total_size,
@@ -81,7 +81,23 @@ pub(crate) fn resolve_available_filename(
     probe: &dyn FileProbe,
     occupied: &HashSet<PathBuf>,
 ) -> Result<String, DownloadError> {
-    resolve_name(base, directory, probe, occupied)
+    resolve_name(base, directory, probe, occupied, None)
+}
+
+/// Chooses a common stem whose video and subtitle destinations are both free.
+pub(crate) fn resolve_video_with_subtitle(
+    base: &str,
+    directory: &Path,
+    probe: &dyn FileProbe,
+    occupied: &HashSet<PathBuf>,
+) -> Result<String, DownloadError> {
+    resolve_name(
+        base,
+        directory,
+        probe,
+        occupied,
+        Some(crate::features::video_downloads::SUBTITLE_EXTENSION),
+    )
 }
 
 fn resolve_name(
@@ -89,21 +105,23 @@ fn resolve_name(
     directory: &Path,
     probe: &dyn FileProbe,
     occupied: &HashSet<PathBuf>,
+    companion_extension: Option<&str>,
 ) -> Result<String, DownloadError> {
     let directory: PathBuf = directory.to_path_buf();
     let probe_error: RefCell<Option<StorageError>> = RefCell::new(None);
-    let exists = |name: &str| match path_exists(probe, &directory, name, occupied) {
-        Ok(exists) => exists,
-        Err(error) => {
-            tracing::warn!(
-                path = %directory.join(name).display(),
-                error = %format_error_chain(&error),
-                "destination existence could not be checked"
-            );
-            probe_error.borrow_mut().get_or_insert(error);
-            false
-        }
-    };
+    let exists =
+        |name: &str| match paths_exist(probe, &directory, name, occupied, companion_extension) {
+            Ok(exists) => exists,
+            Err(error) => {
+                tracing::warn!(
+                    path = %directory.join(name).display(),
+                    error = %format_error_chain(&error),
+                    "destination existence could not be checked"
+                );
+                probe_error.borrow_mut().get_or_insert(error);
+                false
+            }
+        };
     let filename = unique_filename(base, &exists);
     if let Some(error) = probe_error.into_inner() {
         return Err(DownloadError::Storage(format!(
@@ -113,6 +131,23 @@ fn resolve_name(
         )));
     }
     Ok(filename)
+}
+
+fn paths_exist(
+    probe: &dyn FileProbe,
+    directory: &Path,
+    name: &str,
+    occupied: &HashSet<PathBuf>,
+    companion_extension: Option<&str>,
+) -> Result<bool, StorageError> {
+    if path_exists(probe, directory, name, occupied)? {
+        return Ok(true);
+    }
+    let Some(extension) = companion_extension else {
+        return Ok(false);
+    };
+    let (stem, _) = crate::features::downloads::model::filename::split_extension(name);
+    path_exists(probe, directory, &format!("{stem}.{extension}"), occupied)
 }
 
 fn base_filename(head: &HeadResponse, url: &Url) -> String {

@@ -155,6 +155,8 @@ On Windows, File Finder can attach the browser's HTTP(S) origin to an observed m
 
 One video takes one slot in the existing download scheduler. Its initialization, audio and video requests share the job's segment limit and use the same bandwidth governor as direct files. After transfer, an in-process muxer writes and syncs the MP4 at the destination's `.part` path before the queue publishes the final name. Manifest options carry a duration derived from complete media segments or the DASH presentation duration when available.
 
+Standalone subtitle downloads use the same scheduler and transfer staging. They write WebVTT from a direct response or from an on-demand playlist of clear WebVTT segments. Each subtitle job persists its own URL, source mode, and browser origin.
+
 ## Feature boundaries
 
 Each feature owns its models, commands, events, use cases and adapters. It exposes only its public API: commands, queries and events. The composition root builds and wires the feature's adapters and passes them to the use cases. Each feature defines the traits (ports) it needs from its adapters. Use cases depend on those traits, never on concrete adapters, so unit tests can inject in-memory fakes and run headless.

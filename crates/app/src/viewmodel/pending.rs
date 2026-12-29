@@ -8,15 +8,18 @@ use dafa_core::features::downloads::model::filename::{
     FilenameMedia, SelectedFilename,
 };
 use dafa_core::features::downloads::service::{DownloadPreviewKind, DownloadView};
-use dafa_core::features::video_downloads::{is_video_url, VideoFormat, VideoOption, VideoSource};
+use dafa_core::features::video_downloads::{
+    is_video_url, SubtitleOption, VideoFormat, VideoOption, VideoSource,
+};
 use dafa_core::ids::DownloadId;
+use url::Url;
 
 use super::{DownloadPreview, PathBuf, PreviewOutcome, ViewModel};
 
 #[derive(Debug, Clone)]
 enum PendingKind {
     File(PendingFile),
-    Video(PendingVideo),
+    Video(Box<PendingVideo>),
 }
 
 #[derive(Debug, Clone)]
@@ -29,6 +32,7 @@ struct PendingFile {
 struct PendingVideo {
     source: VideoSource,
     options: Vec<VideoOption>,
+    subtitle: Option<Url>,
     preview_error: Option<String>,
     retry: Option<DownloadId>,
 }
@@ -90,7 +94,7 @@ impl PendingDownload {
             false,
         );
         let kind = match video_source {
-            Some(source) => PendingKind::Video(PendingVideo::new(source, None)),
+            Some(source) => PendingKind::Video(Box::new(PendingVideo::new(source, None))),
             None => PendingKind::File(PendingFile {
                 extension: selected.extension,
                 size_bytes: None,
@@ -192,7 +196,8 @@ impl PendingDownload {
 
     /// Returns whether the dialog shows a duration field for this item.
     pub(crate) fn shows_duration(&self) -> bool {
-        self.is_video() || is_video_url(&self.url)
+        self.video()
+            .map_or_else(|| is_video_url(&self.url), |source| !source.subtitle_only)
     }
 
     /// Returns the catalog key for a failed video preview.
@@ -217,6 +222,35 @@ impl PendingDownload {
             PendingKind::File(_) => None,
             PendingKind::Video(video) => Some((&video.options, &mut video.source.resolution)),
         }
+    }
+
+    /// Returns the subtitle choices for the chosen resolution and resets stale selections.
+    pub(crate) fn video_subtitles(&mut self) -> Option<(&[SubtitleOption], &mut Option<Url>)> {
+        let PendingKind::Video(video) = &mut self.kind else {
+            return None;
+        };
+        if video.source.audio_only || video.retry.is_some() {
+            return None;
+        }
+        let options = video
+            .options
+            .iter()
+            .find(|option| option.resolution == video.source.resolution)
+            .map_or(&[][..], |option| option.subtitles.as_slice());
+        if !options
+            .iter()
+            .any(|option| Some(&option.url) == video.subtitle.as_ref())
+        {
+            video.subtitle = None;
+        }
+        (!options.is_empty()).then_some((options, &mut video.subtitle))
+    }
+
+    pub(super) fn selected_subtitle(&self) -> Option<Url> {
+        let PendingKind::Video(video) = &self.kind else {
+            return None;
+        };
+        video.subtitle.clone()
     }
 
     /// Replaces the editable file name.
@@ -287,7 +321,7 @@ impl PendingDownload {
                 self.resolved_name = Some(preview.filename);
                 let mut video = PendingVideo::new(source, retry);
                 video.options = options;
-                self.kind = PendingKind::Video(video);
+                self.kind = PendingKind::Video(Box::new(video));
                 if retry.is_none() {
                     let selected = self.select_name();
                     self.file_name = selected.stem;
@@ -317,6 +351,7 @@ impl PendingVideo {
         Self {
             source,
             options: Vec::new(),
+            subtitle: None,
             preview_error: None,
             retry,
         }
@@ -379,7 +414,7 @@ impl ViewModel {
             file_name,
             download.segments_max,
             token,
-            PendingKind::Video(PendingVideo::new(source, Some(download.id))),
+            PendingKind::Video(Box::new(PendingVideo::new(source, Some(download.id)))),
         );
         self.pending.push_back(pending);
         self.request_preview(token);
@@ -429,6 +464,7 @@ mod tests {
             origin: None,
             hls_variant: None,
             audio_only: false,
+            subtitle_only: false,
         };
         let preview = DownloadPreview {
             filename: "1.mp4".to_owned(),
@@ -439,6 +475,7 @@ mod tests {
                         resolution: Some(height),
                         estimated_bytes: None,
                         duration: Some(std::time::Duration::from_secs(u64::from(height))),
+                        subtitles: Vec::new(),
                     })
                     .to_vec(),
             },
@@ -477,6 +514,7 @@ mod tests {
                     origin: None,
                     hls_variant: None,
                     audio_only: false,
+                    subtitle_only: false,
                 },
                 options: Vec::new(),
             },

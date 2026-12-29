@@ -440,6 +440,7 @@ impl ViewModel {
             url: pending.url.clone(),
             video: pending.video().cloned(),
             video_estimated_bytes: pending.video().and_then(|_| pending.size_bytes()),
+            companion_subtitle: pending.selected_subtitle(),
             directory: Some(pending.directory.clone()),
             filename: Some(filename),
             segment_count: Some(pending.segment_count),

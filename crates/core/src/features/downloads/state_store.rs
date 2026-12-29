@@ -308,6 +308,7 @@ mod tests {
             origin: crate::ports::net::HttpOrigin::parse("https://player.example"),
             hls_variant: Some(url::Url::parse("https://cdn.example/video.m3u8").unwrap()),
             audio_only: true,
+            subtitle_only: false,
         };
         item.video = Some(source.clone());
         queue.add(item);

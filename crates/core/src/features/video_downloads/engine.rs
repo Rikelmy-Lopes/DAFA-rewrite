@@ -13,10 +13,10 @@ use tokio::io::AsyncWriteExt;
 use tokio::time::Instant;
 use url::Url;
 
-use super::dash;
 use super::keys::Keys;
 use super::manifest::{cancelled, check_cancel, Manifests, PlanRequest};
 use super::staging::{publish, Staging, MAX_RESOURCE_BYTES};
+use super::{dash, hls, subtitles};
 use super::{mux, HlsPlaylist, Plan, Resource, VideoError, VideoFormat, VideoOption, VideoSource};
 use crate::ids::DownloadId;
 use crate::ports::net::{HttpError, HttpOrigin, HttpPort, Pacing};
@@ -192,6 +192,11 @@ impl VideoEngine {
             cancel,
             origin: request.source.origin.as_ref(),
         };
+        if request.source.subtitle_only {
+            return self
+                .transfer_subtitle(request, cancel, progress, &manifests, started)
+                .await;
+        }
         let discovery = manifests
             .plans(
                 &request.url,
@@ -224,6 +229,63 @@ impl VideoEngine {
         };
         work.download(&plan).await?;
         mux::write_mp4(&plan, &staging, &request.output, cancel, keys).await
+    }
+
+    async fn transfer_subtitle(
+        &self,
+        request: &VideoRequest,
+        cancel: &AtomicBool,
+        progress: &(dyn Fn(VideoProgress) + Send + Sync),
+        manifests: &Manifests<'_>,
+        started: Instant,
+    ) -> Result<u64, VideoError> {
+        let (base, body) = manifests
+            .read_body(&request.url, Some((&*self.pacing, request.id)))
+            .await?;
+        let text = std::str::from_utf8(&body).map_err(|_| VideoError::Invalid)?;
+        if subtitles::is_webvtt(text) {
+            let size = body.len() as u64;
+            progress(VideoProgress {
+                downloaded: size,
+                total: Some(size),
+                completed_parts: 1,
+                total_parts: 1,
+                active: 0,
+                elapsed: started.elapsed(),
+                speed: 0,
+                finalizing: true,
+                restored: true,
+            });
+            return subtitles::write(&request.output, text, cancel).await;
+        }
+        let m3u8_rs::Playlist::MediaPlaylist(playlist) = hls::parse(&body)? else {
+            return Err(VideoError::Unsupported);
+        };
+        let track = hls::track(&base, playlist, &body)?;
+        if track.segments.iter().any(|segment| segment.key.is_some()) {
+            return Err(VideoError::Unsupported);
+        }
+        let plan = Plan {
+            resolution: None,
+            video: track,
+            audio: None,
+        };
+        let staging = Staging::new(&self.root, request.id);
+        staging.prepare(&plan).await?;
+        Work {
+            engine: self,
+            request,
+            staging: &staging,
+            cancel,
+            stopped: AtomicBool::new(false),
+            progress,
+            started,
+            estimated: None,
+        }
+        .download(&plan)
+        .await?;
+        let text = subtitles::assemble(&plan.video, &staging, cancel).await?;
+        subtitles::write(&request.output, &text, cancel).await
     }
 
     /// Removes staged files for a completed or removed video job.
@@ -495,6 +557,12 @@ mod tests {
         #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"tracks\",NAME=\"English\",DEFAULT=YES,URI=\"/preview-audio\"\n\
         #EXT-X-STREAM-INF:BANDWIDTH=1080000,RESOLUTION=854x480,AUDIO=\"tracks\"\n/preview-video\n\
         #EXT-X-STREAM-INF:BANDWIDTH=1800000,AVERAGE-BANDWIDTH=1600000,RESOLUTION=1280x720,AUDIO=\"tracks\"\n/preview-video\n";
+    const MASTER_WITH_SUBTITLES: &str = "#EXTM3U\n\
+        #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"s\",NAME=\"English\",LANGUAGE=\"en\",URI=\"subs/playlist\"\n\
+        #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"other\",NAME=\"Spanish\",URI=\"spanish.vtt\"\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=100,RESOLUTION=640x360,SUBTITLES=\"s\"\n/preview-video\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=200,RESOLUTION=1280x720\n/preview-video\n";
+    const SUBTITLE_TEXT: &[u8] = b"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nhello\n\n";
     const KEYED_MASTER_WITH_AUDIO: &str = "#EXTM3U\n\
         #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"tracks\",NAME=\"English\",DEFAULT=YES,URI=\"audio.m3u8\"\n\
         #EXT-X-STREAM-INF:BANDWIDTH=100,AUDIO=\"tracks\"\nencrypted.m3u8\n";
@@ -542,6 +610,16 @@ mod tests {
                     "/master" => (200, None, MASTER.as_bytes()),
                     "/master-with-audio" => (200, None, MASTER_WITH_AUDIO.as_bytes()),
                     "/playlist/1" => (200, None, MASTER_WITH_RATES.as_bytes()),
+                    "/master-with-subtitles" => (200, None, MASTER_WITH_SUBTITLES.as_bytes()),
+                    "/subs/playlist" => {
+                        final_url.set_path("/redirected/playlist.m3u8");
+                        (
+                            200,
+                            None,
+                            b"#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nchunk.vtt\n#EXT-X-ENDLIST\n",
+                        )
+                    }
+                    "/redirected/chunk.vtt" | "/direct.vtt" => (200, None, SUBTITLE_TEXT),
                     "/preview-audio" => (200, None, AUDIO_TS.as_bytes()),
                     "/preview-video" => (
                         200,
@@ -629,6 +707,58 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn video_options_only_offer_subtitles_from_their_variant_group() {
+        let directory = tempfile::tempdir().unwrap();
+        let engine = VideoEngine::new(
+            Arc::new(MediaServer::default()),
+            Arc::new(Meter::default()),
+            directory.path().to_path_buf(),
+        );
+        let master = Url::parse("https://example.test/master-with-subtitles").unwrap();
+
+        let options = engine
+            .options(&master, VideoFormat::Hls, None, None)
+            .await
+            .unwrap();
+
+        assert_eq!(options[0].subtitles.len(), 1);
+        let english = &options[0].subtitles[0];
+        assert_eq!(english.language.as_deref(), Some("en"));
+        assert_eq!(english.url.as_str(), "https://example.test/subs/playlist");
+        assert!(options[1].subtitles.is_empty());
+    }
+
+    #[tokio::test]
+    async fn standalone_subtitles_transfer_from_playlist_or_direct_url() {
+        let directory = tempfile::tempdir().unwrap();
+        let origin = HttpOrigin::parse("https://player.example").unwrap();
+        let engine = VideoEngine::new(
+            Arc::new(MediaServer {
+                required_origin: Some(origin.clone()),
+                ..MediaServer::default()
+            }),
+            Arc::new(Meter::default()),
+            directory.path().join("stage"),
+        );
+        for (index, path) in ["/subs/playlist", "/direct.vtt"].into_iter().enumerate() {
+            let request = VideoRequest {
+                id: DownloadId::from_uuid(uuid::Uuid::from_u128(index as u128 + 1)),
+                source: VideoSource::subtitle(Some(origin.clone())),
+                url: Url::parse(&format!("https://example.test{path}")).unwrap(),
+                output: directory.path().join(format!("{index}.vtt.part")),
+                parallelism: 1,
+            };
+
+            engine
+                .transfer(&request, &Arc::new(AtomicBool::new(false)), &|_| {})
+                .await
+                .unwrap();
+
+            assert_eq!(fs::read(request.output).await.unwrap(), SUBTITLE_TEXT);
+        }
+    }
+
     async fn transfer_ts(
         root: &std::path::Path,
         manifest: &str,
@@ -653,6 +783,7 @@ mod tests {
                 origin: Some(origin),
                 hls_variant: None,
                 audio_only: false,
+                subtitle_only: false,
             },
             output: root.join("video.mp4.part"),
             parallelism: 1,
@@ -709,6 +840,7 @@ mod tests {
                 origin: None,
                 hls_variant: Some(variant),
                 audio_only: false,
+                subtitle_only: false,
             },
             output: directory.path().join("paired.mp4.part"),
             parallelism: 2,
@@ -744,6 +876,7 @@ mod tests {
                 origin: None,
                 hls_variant: Some(variant),
                 audio_only: false,
+                subtitle_only: false,
             },
             output: directory.path().join("video.mp4.part"),
             parallelism: 2,
@@ -856,6 +989,7 @@ mod tests {
                 origin: Some(origin),
                 hls_variant: None,
                 audio_only: false,
+                subtitle_only: false,
             },
             output: directory.path().join("video.mp4.part"),
             parallelism: 1,
@@ -938,11 +1072,13 @@ mod tests {
                     resolution: Some(480),
                     estimated_bytes: Some(270_000),
                     duration: Some(Duration::from_secs(2)),
+                    subtitles: Vec::new(),
                 },
                 VideoOption {
                     resolution: Some(720),
                     estimated_bytes: Some(400_000),
                     duration: Some(Duration::from_secs(2)),
+                    subtitles: Vec::new(),
                 },
             ]
         );

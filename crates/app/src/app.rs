@@ -127,6 +127,8 @@ impl eframe::App for DafaApp {
             extension: self.view_model.translate("download.dialog.extension"),
             size: self.view_model.translate("download.dialog.size"),
             resolution: self.view_model.translate("download.dialog.resolution"),
+            subtitles: self.view_model.translate("download.dialog.subtitles"),
+            subtitle_none: self.view_model.translate("download.dialog.subtitle_none"),
             duration: self.view_model.translate("download.dialog.duration"),
             resolution_value: self
                 .view_model

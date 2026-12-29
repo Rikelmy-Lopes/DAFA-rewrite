@@ -26,6 +26,8 @@ pub struct EnqueueDownload {
     pub video: Option<VideoSource>,
     /// Manifest-derived size for the selected video, when known from preview.
     pub video_estimated_bytes: Option<u64>,
+    /// Subtitle rendition to enqueue as an independent download beside the video.
+    pub companion_subtitle: Option<url::Url>,
     /// Destination directory; the service default applies when absent.
     pub directory: Option<PathBuf>,
     /// Final filename; resolved from the response when absent.
@@ -47,6 +49,7 @@ impl EnqueueDownload {
             url: url.into(),
             video: None,
             video_estimated_bytes: None,
+            companion_subtitle: None,
             directory: None,
             filename: None,
             segment_count: None,

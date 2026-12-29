@@ -5,7 +5,7 @@ use std::num::NonZeroU32;
 use dafa_core::features::downloads::model::filename::preview_filename;
 use dafa_core::features::file_finder::{ManifestKind, ScanCoverage};
 use dafa_core::features::video_downloads::{is_video_url, HlsRole};
-use eframe::egui;
+use eframe::egui::{self, text::LayoutJob, TextFormat, TextStyle};
 
 use crate::{format::format_video_duration, theme::Theme, viewmodel::ViewModel};
 
@@ -75,10 +75,13 @@ fn show_results(ui: &mut egui::Ui, view_model: &ViewModel, height: f32) -> Optio
         });
     }
     let results = view_model.file_scan_results()?;
+    let subtitles = view_model.found_subtitles();
     let status = match results.coverage {
         ScanCoverage::Failed => Some("browser.find_files.failed"),
         ScanCoverage::Partial => Some("browser.find_files.partial"),
-        ScanCoverage::Complete if results.urls.is_empty() => Some("browser.find_files.empty"),
+        ScanCoverage::Complete if results.urls.is_empty() && subtitles.is_empty() => {
+            Some("browser.find_files.empty")
+        }
         ScanCoverage::Complete => None,
     };
     if let Some(status) = status {
@@ -96,13 +99,17 @@ fn show_results(ui: &mut egui::Ui, view_model: &ViewModel, height: f32) -> Optio
             ui.spacing_mut().item_spacing.y = 0.0;
             let mut selected = None;
             for url in &results.urls {
-                let (detail, downloadable) = match results.manifest_kind(url) {
+                if subtitles.contains_key(url.as_str()) {
+                    continue;
+                }
+                let (detail, downloadable, may_omit_audio) = match results.manifest_kind(url) {
                     Some(ManifestKind::Hls) => hls_detail(view_model, url),
                     Some(ManifestKind::Dash) => (
                         Some(view_model.translate("browser.find_files.dash_manifest")),
                         true,
+                        false,
                     ),
-                    None => (None, true),
+                    None => (None, true, false),
                 };
                 let mut filename = preview_filename(url);
                 if let Some(detail) = detail {
@@ -116,11 +123,14 @@ fn show_results(ui: &mut egui::Ui, view_model: &ViewModel, height: f32) -> Optio
                         .replace("{duration}", &value)
                 });
                 let row_height = row_height + if is_video { video_row_extra } else { 0.0 };
+                let warning = may_omit_audio
+                    .then(|| view_model.translate("browser.find_files.hls_may_omit_audio"));
+                let title = result_title(ui, &theme, &filename, warning.as_deref());
                 if show_result(
                     ui,
                     &theme,
                     url,
-                    &filename,
+                    title,
                     row_height,
                     downloadable,
                     duration.as_deref(),
@@ -128,16 +138,47 @@ fn show_results(ui: &mut egui::Ui, view_model: &ViewModel, height: f32) -> Optio
                     selected = Some(url.clone());
                 }
             }
+            for (url, option) in subtitles {
+                let detail = view_model.translate("browser.find_files.hls_subtitles");
+                let filename = format!("{} · {detail}", option.name);
+                let title = result_title(ui, &theme, &filename, None);
+                if show_result(ui, &theme, url, title, row_height, true, None) {
+                    selected = Some(url.to_owned());
+                }
+            }
             selected
         })
         .inner
+}
+
+fn result_title(ui: &egui::Ui, theme: &Theme, filename: &str, warning: Option<&str>) -> LayoutJob {
+    let mut title = LayoutJob::default();
+    let font = TextStyle::Body.resolve(ui.style());
+    title.append(
+        filename,
+        0.0,
+        TextFormat::simple(font.clone(), theme.palette.text),
+    );
+    if let Some(warning) = warning {
+        title.append(
+            " · ",
+            0.0,
+            TextFormat::simple(font.clone(), theme.palette.text),
+        );
+        title.append(
+            warning,
+            0.0,
+            TextFormat::simple(font, theme.palette.warning),
+        );
+    }
+    title
 }
 
 fn show_result(
     ui: &mut egui::Ui,
     theme: &Theme,
     url: &str,
-    filename: &str,
+    title: LayoutJob,
     row_height: f32,
     downloadable: bool,
     duration: Option<&str>,
@@ -151,7 +192,7 @@ fn show_result(
         ui.allocate_exact_size(egui::vec2(ui.available_width(), row_height), sense);
     let mut border = theme.palette.border;
     if downloadable {
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, filename));
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, &title.text));
         if response.contains_pointer() || response.has_focus() {
             border = theme.palette.accent;
         }
@@ -171,7 +212,8 @@ fn show_result(
             .truncate()
             .selectable(false),
     );
-    row_ui.add(egui::Label::new(filename).truncate().selectable(false));
+    let hover_text = format!("{url}\n{}", title.text);
+    row_ui.add(egui::Label::new(title).truncate().selectable(false));
     if let Some(duration) = duration {
         row_ui.add(
             egui::Label::new(
@@ -183,12 +225,10 @@ fn show_result(
             .selectable(false),
         );
     }
-    response
-        .on_hover_text(format!("{url}\n{filename}"))
-        .clicked()
+    response.on_hover_text(hover_text).clicked()
 }
 
-fn hls_detail(view_model: &ViewModel, url: &str) -> (Option<String>, bool) {
+fn hls_detail(view_model: &ViewModel, url: &str) -> (Option<String>, bool, bool) {
     let role = view_model.hls_role(url);
     let key = match role {
         HlsRole::Master(Some(_)) => "browser.find_files.hls_master_audio",
@@ -202,5 +242,9 @@ fn hls_detail(view_model: &ViewModel, url: &str) -> (Option<String>, bool) {
     if let HlsRole::Master(Some(name)) = role {
         detail = detail.replace("{language}", name);
     }
-    (Some(detail), role.is_downloadable())
+    (
+        Some(detail),
+        role.is_downloadable(),
+        matches!(role, HlsRole::Media(_)),
+    )
 }

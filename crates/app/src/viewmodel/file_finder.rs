@@ -11,7 +11,7 @@ use dafa_core::features::file_finder::{
 };
 use dafa_core::features::settings::commands::SetFileFinder;
 use dafa_core::features::settings::model::FileFinderSettings;
-use dafa_core::features::video_downloads::HlsRole;
+use dafa_core::features::video_downloads::{HlsRole, SubtitleOption, VideoSource};
 use tokio::{runtime::Handle, task::JoinSet};
 
 use super::ViewModel;
@@ -139,9 +139,15 @@ impl ViewModel {
 
     /// Returns the localized file finder label with the current result count.
     pub fn file_finder_label(&self) -> String {
-        let count = self
-            .file_scan_results()
-            .map_or(0, |results| results.urls.len());
+        let subtitles = self.browser.finder.scan.subtitle_results();
+        let count = subtitles.len()
+            + self.file_scan_results().map_or(0, |results| {
+                results
+                    .urls
+                    .iter()
+                    .filter(|url| !subtitles.contains_key(url.as_str()))
+                    .count()
+            });
         self.translate("browser.find_files")
             .replace("{count}", &count.to_string())
     }
@@ -167,9 +173,25 @@ impl ViewModel {
         self.browser.finder.scan.hls_role(url)
     }
 
+    /// Lists subtitle resources for the current Find Files results.
+    pub fn found_subtitles(&self) -> std::collections::BTreeMap<&str, &SubtitleOption> {
+        self.browser
+            .finder
+            .scan
+            .subtitle_results()
+            .into_iter()
+            .map(|(url, (option, _))| (url, option))
+            .collect()
+    }
+
     /// Opens the download dialog for the selected URL.
     pub fn download_found_file(&mut self, url: String) {
-        let source = self.browser.finder.scan.video_source(&url);
+        let scan = &self.browser.finder.scan;
+        let source = scan
+            .subtitle_results()
+            .get(url.as_str())
+            .map(|(_, origin)| VideoSource::subtitle(origin.cloned()))
+            .or_else(|| scan.video_source(&url));
         self.close_file_finder();
         self.push_pending_with_title(url, source, self.browser.current_title.clone());
     }

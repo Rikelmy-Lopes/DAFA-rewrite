@@ -48,6 +48,7 @@ pub(super) async fn plans(
                     resolution: None,
                     estimated_bytes,
                     duration,
+                    subtitles: Vec::new(),
                 }],
                 selected,
             })
@@ -114,6 +115,9 @@ async fn master_plans(
                     resolution,
                     estimated_bytes: estimate_plan(&plan, bandwidth),
                     duration: plan_duration(&plan),
+                    subtitles: variant.subtitles.as_deref().map_or_else(Vec::new, |group| {
+                        super::subtitles::renditions(base, &master.alternatives, Some(group))
+                    }),
                 });
                 if matches!(selection, PlanRequest::Select { .. }) {
                     discovery.selected = Some(plan);
@@ -373,7 +377,7 @@ fn segment_keys(base: &Url, body: &[u8], track: &mut Track) -> Result<(), VideoE
     Ok(())
 }
 
-fn track(base: &Url, playlist: MediaPlaylist, body: &[u8]) -> Result<Track, VideoError> {
+pub(super) fn track(base: &Url, playlist: MediaPlaylist, body: &[u8]) -> Result<Track, VideoError> {
     if !playlist.end_list
         || playlist.i_frames_only
         || playlist.segments.is_empty()

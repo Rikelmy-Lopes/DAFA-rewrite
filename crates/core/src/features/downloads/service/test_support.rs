@@ -399,6 +399,7 @@ pub(super) const VIDEO_OPTION: VideoOption = VideoOption {
     resolution: Some(720),
     estimated_bytes: Some(8192),
     duration: Some(Duration::from_secs(4)),
+    subtitles: Vec::new(),
 };
 
 impl VideoTransfer for MemoryVideo {
@@ -435,6 +436,9 @@ impl VideoTransfer for MemoryVideo {
         _progress: &'a (dyn Fn(VideoProgress) + Send + Sync),
     ) -> VideoFuture<'a, u64> {
         Box::pin(async move {
+            if request.url.path() == "/unavailable.m3u8" {
+                return Err(VideoError::Invalid);
+            }
             self.0
                 .write_at(&request.output, 0, VIDEO_BYTES)
                 .expect("write video partial");
@@ -455,6 +459,7 @@ pub(super) fn enqueue_video() -> EnqueueDownload {
         origin: None,
         hls_variant: None,
         audio_only: false,
+        subtitle_only: false,
     });
     command
 }

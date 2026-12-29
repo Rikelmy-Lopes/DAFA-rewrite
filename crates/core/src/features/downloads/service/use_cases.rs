@@ -14,17 +14,20 @@ use crate::features::downloads::events::{
     DownloadCancelled, DownloadPaused, DownloadQueued, DownloadRemoved, DownloadResumed,
 };
 use crate::features::downloads::filename_resolver::{
-    resolve_available_filename, resolve_target_with_metadata, ResolvedTarget,
+    resolve_available_filename, resolve_target_with_metadata, resolve_video_with_subtitle,
+    ResolvedTarget,
 };
 use crate::features::downloads::model::download::{Download, RetryAction};
-use crate::features::downloads::model::filename::{filename_from_url, is_valid_explicit_filename};
+use crate::features::downloads::model::filename::{
+    filename_from_url, is_valid_explicit_filename, split_extension,
+};
 use crate::features::downloads::model::progress::Progress;
 use crate::features::downloads::model::state::{DownloadState, TransitionError};
 use crate::features::downloads::service::runner::{checkpoint_bytes, start_ready, Shared};
 use crate::features::downloads::service::{DownloadPreview, DownloadPreviewKind, DownloadsService};
 use crate::features::downloads::url::parse_source;
 use crate::features::video_downloads::{
-    HlsPlaylist, VideoError, VideoFormat, VideoOption, VideoSource,
+    HlsPlaylist, VideoError, VideoFormat, VideoOption, VideoSource, SUBTITLE_EXTENSION,
 };
 use crate::ids::DownloadId;
 use crate::logging::{format_error_chain, redact_url};
@@ -114,6 +117,21 @@ impl DownloadsService {
     ) -> Result<DownloadPreview, CommandError> {
         let url = parse_source(url)?;
         let occupied = self.occupied_paths().map_err(command_error)?;
+        if let Some(source) = source.filter(|source| source.subtitle_only) {
+            let filename = self.resolve_queue_filename(
+                None,
+                &video_filename(&url, SUBTITLE_EXTENSION),
+                directory,
+                &occupied,
+            )?;
+            return Ok(DownloadPreview {
+                filename,
+                kind: DownloadPreviewKind::Video {
+                    source: source.clone(),
+                    options: Vec::new(),
+                },
+            });
+        }
         let (format, head) = self
             .classify_source(&url, source.map(|source| source.format))
             .await?;
@@ -211,6 +229,21 @@ impl DownloadsService {
                 .map_or((None, None), |(source, bytes)| (Some(source), bytes)),
             (None, None) => (None, None),
         };
+        let companion = command
+            .companion_subtitle
+            .as_ref()
+            .map(|url| parse_source(url.as_str()))
+            .transpose()?;
+        if companion.is_some()
+            && !video.as_ref().is_some_and(|source| {
+                source.format == VideoFormat::Hls && !source.subtitle_only && !source.audio_only
+            })
+        {
+            return Err(DownloadError::InvalidValue(
+                "a subtitle rendition requires an HLS video".to_owned(),
+            )
+            .into());
+        }
         let video_extension = video.as_ref().map_or("mp4", VideoSource::file_extension);
         let target = if video.is_some() {
             ResolvedTarget {
@@ -239,12 +272,36 @@ impl DownloadsService {
         {
             return Err(DownloadError::InvalidFilename.into());
         }
-        let filename = self.resolve_queue_filename(
-            video_name.as_deref().or(command.filename.as_deref()),
-            &target.filename,
-            &directory,
-            &occupied,
-        )?;
+        let requested = video_name.as_deref().or(command.filename.as_deref());
+        let filename = if companion.is_some() {
+            resolve_video_with_subtitle(
+                requested.unwrap_or(&target.filename),
+                &directory,
+                &*self.shared.probe,
+                &occupied,
+            )?
+        } else {
+            self.resolve_queue_filename(requested, &target.filename, &directory, &occupied)?
+        };
+        let subtitle = companion
+            .map(|url| {
+                let (stem, _) = split_extension(&filename);
+                self.create_download(
+                    self.shared.ids.next_id(),
+                    url,
+                    &directory,
+                    format!("{stem}.{SUBTITLE_EXTENSION}"),
+                    command,
+                    DownloadSource::Video {
+                        source: VideoSource::subtitle(
+                            video.as_ref().and_then(|source| source.origin.clone()),
+                        ),
+                        estimated_bytes: None,
+                    },
+                )
+            })
+            .transpose()?;
+        let subtitle_id = subtitle.as_ref().map(|download| download.id);
         let source = match video {
             Some(source) => DownloadSource::Video {
                 source,
@@ -266,12 +323,21 @@ impl DownloadsService {
                 return Err(DownloadError::Storage("queue lock poisoned".to_owned()).into());
             };
             queue.add(download);
+            if let Some(subtitle) = subtitle {
+                queue.add(subtitle);
+            }
             if let Err(error) = self.shared.save_queue(&queue) {
                 queue.remove(id);
+                if let Some(id) = subtitle_id {
+                    queue.remove(id);
+                }
                 return Err(command_error(error));
             }
         }
         self.shared.publish(Arc::new(DownloadQueued { id }));
+        if let Some(id) = subtitle_id {
+            self.shared.publish(Arc::new(DownloadQueued { id }));
+        }
         self.shared.publish_queue_changed();
         if command.mode == EnqueueMode::Start {
             start_ready(&self.shared);
@@ -721,6 +787,122 @@ mod tests {
     use crate::features::downloads::service::test_support::*;
     use crate::ports::fs::StoragePort;
 
+    fn enqueue_hls_with_subtitle() -> EnqueueDownload {
+        let mut command = enqueue("https://example.test/movie.m3u8");
+        command.video = Some(VideoSource::new(VideoFormat::Hls));
+        command.companion_subtitle = Some(Url::parse("https://example.test/english.m3u8").unwrap());
+        command
+    }
+
+    #[tokio::test]
+    async fn subtitle_collision_selects_one_available_stem_for_both_downloads() {
+        let fixture = video_fixture();
+        fixture
+            .probe
+            .existing
+            .lock()
+            .unwrap()
+            .insert(PathBuf::from("downloads").join("movie.vtt.part"));
+        let mut command = enqueue_hls_with_subtitle();
+        command.mode = EnqueueMode::Hold;
+
+        fixture.service.apply(&command).await.unwrap();
+
+        let rows = fixture.service.downloads();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].filename, "movie-1.mp4");
+        assert_eq!(rows[1].filename, "movie-1.vtt");
+        assert_ne!(rows[0].id, rows[1].id);
+        assert!(rows.iter().all(|row| row.state == DownloadState::Added));
+        assert!(rows[1].video.as_ref().unwrap().subtitle_only);
+        assert_eq!(fixture.state.saves.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn deleting_either_download_keeps_the_other_file_and_row() {
+        for removed_index in [0, 1] {
+            let fixture = video_fixture();
+            fixture
+                .service
+                .apply(&enqueue_hls_with_subtitle())
+                .await
+                .unwrap();
+            fixture.service.wait_for_idle().await;
+            let rows = fixture.service.downloads();
+            let removed = &rows[removed_index];
+            let kept = &rows[1 - removed_index];
+            assert_eq!(removed.state, DownloadState::Completed);
+            assert_eq!(kept.state, DownloadState::Completed);
+
+            fixture
+                .service
+                .apply(&RemoveDownloads {
+                    ids: vec![removed.id],
+                    files: RemoveFiles::DeleteDestination,
+                })
+                .await
+                .unwrap();
+
+            assert!(fixture.service.download(removed.id).is_none());
+            assert!(fixture.storage.contents(&removed.destination).is_none());
+            assert_eq!(fixture.service.download(kept.id).unwrap().state, kept.state);
+            assert!(fixture.storage.contents(&kept.destination).is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn either_download_can_complete_when_the_other_fails() {
+        for subtitle_fails in [true, false] {
+            let fixture = video_fixture();
+            let mut command = enqueue_hls_with_subtitle();
+            let unavailable = "https://example.test/unavailable.m3u8";
+            if subtitle_fails {
+                command.companion_subtitle = Some(Url::parse(unavailable).unwrap());
+            } else {
+                command.url = unavailable.to_owned();
+            }
+
+            fixture.service.apply(&command).await.unwrap();
+            fixture.service.wait_for_idle().await;
+
+            for download in fixture.service.downloads() {
+                let expected = if download.source_url == unavailable {
+                    DownloadState::Failed
+                } else {
+                    DownloadState::Completed
+                };
+                assert_eq!(download.state, expected);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_queue_save_leaves_neither_download_added() {
+        let fixture = video_fixture();
+        fixture.state.fail_save.store(true, Ordering::SeqCst);
+
+        assert!(fixture
+            .service
+            .apply(&enqueue_hls_with_subtitle())
+            .await
+            .is_err());
+        assert!(fixture.service.downloads().is_empty());
+    }
+
+    #[tokio::test]
+    async fn subtitle_only_confirmation_adds_one_vtt_download() {
+        let fixture = video_fixture();
+        let mut command = enqueue("https://example.test/english.m3u8");
+        command.video = Some(VideoSource::subtitle(None));
+        command.mode = EnqueueMode::Hold;
+
+        fixture.service.apply(&command).await.unwrap();
+
+        let rows = fixture.service.downloads();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].filename, "english.vtt");
+    }
+
     #[tokio::test]
     async fn enqueue_resolves_filename_queues_and_completes() {
         let fixture = fixture(MemoryHttp::new(vec![b"hello".to_vec()]), 1);
@@ -776,6 +958,7 @@ mod tests {
             origin: None,
             hls_variant: None,
             audio_only: false,
+            subtitle_only: false,
         });
         video.video_estimated_bytes = Some(720_000);
 
@@ -956,11 +1139,13 @@ mod tests {
                         origin: None,
                         hls_variant: None,
                         audio_only: false,
+                        subtitle_only: false,
                     },
                     options: vec![VideoOption {
                         resolution: None,
                         estimated_bytes: None,
                         duration: Some(std::time::Duration::from_secs(1)),
+                        subtitles: Vec::new(),
                     }],
                 },
             }
@@ -1034,6 +1219,7 @@ mod tests {
             origin: None,
             hls_variant: None,
             audio_only: true,
+            subtitle_only: false,
         };
 
         let preview = fixture
@@ -1055,6 +1241,7 @@ mod tests {
                     resolution: None,
                     estimated_bytes: None,
                     duration: Some(std::time::Duration::from_secs(1)),
+                    subtitles: Vec::new(),
                 }],
             }
         );
@@ -1071,6 +1258,7 @@ mod tests {
             origin: None,
             hls_variant: None,
             audio_only: true,
+            subtitle_only: false,
         });
         command.filename = Some("song.mp3".to_owned());
 
@@ -1109,11 +1297,13 @@ mod tests {
                     origin: None,
                     hls_variant: None,
                     audio_only: false,
+                    subtitle_only: false,
                 },
                 options: vec![VideoOption {
                     resolution: None,
                     estimated_bytes: Some(8192),
                     duration: Some(std::time::Duration::from_secs(1)),
+                    subtitles: Vec::new(),
                 }],
             }
         );

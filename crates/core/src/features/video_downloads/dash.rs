@@ -104,6 +104,7 @@ fn video_plans(
                     estimated_bytes: estimate_track(&video, rep.bandwidth())
                         .and_then(|bytes| bytes.checked_add(audio_estimate?)),
                     duration,
+                    subtitles: Vec::new(),
                 });
                 if matches!(selection, PlanRequest::Select { .. }) {
                     discovery.selected = Some(Plan {

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use m3u8_rs::{AlternativeMediaType, MasterPlaylist, Playlist};
 use url::Url;
 
-use super::{hls, join, video_duration, VideoError};
+use super::{hls, join, subtitles, video_duration, SubtitleOption, VideoError};
 
 /// The role of a File Finder result among inspected HLS playlists.
 pub enum HlsRole<'a> {
@@ -46,11 +46,14 @@ struct Master {
     audio_name: Option<String>,
     variants: BTreeMap<Url, Option<Url>>,
     audio: BTreeSet<Url>,
-    subtitles: BTreeSet<Url>,
+    subtitles: Vec<SubtitleOption>,
 }
 
 impl HlsPlaylist {
-    pub(super) fn parse(endpoint: Url, body: &[u8]) -> Result<Self, VideoError> {
+    /// Parses playlist metadata relative to its final HTTP endpoint.
+    ///
+    /// Returns an error when the body is not a valid HLS playlist.
+    pub fn parse(endpoint: Url, body: &[u8]) -> Result<Self, VideoError> {
         let mut duration = None;
         let master = match hls::parse(body)? {
             Playlist::MasterPlaylist(playlist) => Some(Master::new(&endpoint, &playlist, body)),
@@ -82,6 +85,12 @@ impl HlsPlaylist {
     #[must_use]
     pub fn duration(&self) -> Option<std::time::Duration> {
         self.duration
+    }
+
+    /// Returns the standalone subtitle resources declared by a master playlist.
+    #[must_use]
+    pub fn subtitle_options(&self) -> &[SubtitleOption] {
+        self.master.as_ref().map_or(&[], |master| &master.subtitles)
     }
 
     /// Returns one supported variant URL whose media playlist can supply a master duration.
@@ -122,7 +131,7 @@ impl HlsPlaylist {
                 continue;
             };
             audio |= master.audio.iter().any(matches);
-            subtitles |= master.subtitles.iter().any(matches);
+            subtitles |= master.subtitles.iter().any(|option| matches(&option.url));
             for (variant, rendition) in master.variants.iter().filter(|(url, _)| matches(url)) {
                 video = true;
                 if rendition.is_some() && paired.replace((master_url, variant)).is_some() {
@@ -154,7 +163,7 @@ impl Master {
             audio_name: None,
             variants: BTreeMap::new(),
             audio: renditions(AlternativeMediaType::Audio),
-            subtitles: renditions(AlternativeMediaType::Subtitles),
+            subtitles: subtitles::renditions(base, &playlist.alternatives, None),
         };
         if !hls::supported_master(playlist, body) {
             return master;
