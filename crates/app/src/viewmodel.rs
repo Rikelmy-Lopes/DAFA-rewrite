@@ -518,8 +518,7 @@ impl ViewModel {
     ///
     /// Returns a typed error when the queue cannot be written.
     pub fn shutdown(&self) -> Result<(), dafa_core::features::downloads::error::DownloadError> {
-        self.runtime.block_on(self.downloads_service.shutdown());
-        self.downloads_service.flush()
+        self.runtime.block_on(self.downloads_service.shutdown())
     }
 
     fn refresh_downloads(&mut self) {

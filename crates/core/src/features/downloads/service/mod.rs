@@ -403,15 +403,14 @@ impl DownloadsService {
     }
 
     /// Stops every transfer, waits for the workers and persists the queue.
-    pub async fn shutdown(&self) {
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error when the final queue write fails.
+    pub async fn shutdown(&self) -> Result<(), DownloadError> {
         self.shared.request_shutdown();
         self.wait_for_idle().await;
-        if let Err(error) = self.flush() {
-            tracing::error!(
-                error = %format_error_chain(&error),
-                "download state could not be flushed on shutdown"
-            );
-        }
+        self.flush()
     }
 
     /// Waits until no transfer is running and no queued download can start.

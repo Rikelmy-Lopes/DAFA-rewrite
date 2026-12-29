@@ -1309,7 +1309,8 @@ mod tests {
             fixture.service.shutdown(),
         )
         .await
-        .expect("shutdown promptly");
+        .expect("shutdown promptly")
+        .expect("queue flushed on shutdown");
 
         let states: Vec<DownloadState> = fixture
             .service
@@ -1318,6 +1319,16 @@ mod tests {
             .map(|view| view.state)
             .collect();
         assert_eq!(states, vec![DownloadState::Paused, DownloadState::Queued]);
+    }
+
+    #[tokio::test]
+    async fn shutdown_returns_flush_error() {
+        let fixture = fixture(MemoryHttp::new(Vec::new()), 1);
+        fixture.state.fail_save.store(true, Ordering::SeqCst);
+
+        let result = fixture.service.shutdown().await;
+
+        assert!(matches!(result, Err(DownloadError::Storage(_))));
     }
 
     #[tokio::test]
