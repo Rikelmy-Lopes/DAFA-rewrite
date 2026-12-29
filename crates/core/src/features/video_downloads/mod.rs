@@ -21,6 +21,9 @@ pub use engine::{VideoEngine, VideoProgress, VideoRequest};
 pub use hls_inspection::{HlsPlaylist, HlsRole};
 pub use ports::{VideoFuture, VideoTransfer};
 
+/// Output container extensions supported for video downloads.
+pub const OUTPUT_EXTENSIONS: [&str; 2] = ["mp4", "m4a"];
+
 /// Video source and the resolution selected in the dialog.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VideoSource {
@@ -55,9 +58,9 @@ impl VideoSource {
     #[must_use]
     pub const fn file_extension(&self) -> &'static str {
         if self.audio_only {
-            "m4a"
+            OUTPUT_EXTENSIONS[1]
         } else {
-            "mp4"
+            OUTPUT_EXTENSIONS[0]
         }
     }
 }

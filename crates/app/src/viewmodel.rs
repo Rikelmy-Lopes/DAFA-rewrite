@@ -13,7 +13,6 @@ use dafa_core::features::downloads::commands::{
     CancelDownload, EnqueueDownload, EnqueueMode, PauseDownload, RemoveDownloads, RemoveFiles,
     ResumeDownload, RetryDownload,
 };
-use dafa_core::features::downloads::model::filename::{filename_from_url, FALLBACK_FILENAME};
 use dafa_core::features::downloads::model::state::DownloadState;
 use dafa_core::features::downloads::service::{
     DownloadPreview, DownloadView, DownloadsService, RetryAction,
@@ -24,7 +23,6 @@ use dafa_core::i18n::Catalog;
 use dafa_core::ids::DownloadId;
 use dafa_core::logging::format_error_chain;
 use eframe::egui;
-use url::Url;
 
 use crate::open;
 
@@ -612,24 +610,6 @@ impl ViewModel {
     }
 }
 
-/// Returns the filename a URL suggests before resolving the download.
-pub(crate) fn preview_name(url: &str) -> String {
-    Url::parse(url)
-        .ok()
-        .and_then(|parsed| filename_from_url(&parsed))
-        .unwrap_or_else(|| FALLBACK_FILENAME.to_owned())
-}
-
-/// Splits a filename into its stem and extension.
-fn split_extension(name: &str) -> (String, String) {
-    match name.rsplit_once('.') {
-        Some((stem, extension)) if !stem.is_empty() && !extension.is_empty() => {
-            (stem.to_owned(), extension.to_owned())
-        }
-        _ => (name.to_owned(), String::new()),
-    }
-}
-
 /// Maps a command failure to its catalog key.
 fn command_error_key(error: &CommandError) -> &str {
     match error {
@@ -644,48 +624,6 @@ fn command_error_key(error: &CommandError) -> &str {
 mod tests {
     use super::*;
     use dafa_core::dispatch::CommandId;
-
-    #[test]
-    fn preview_uses_the_last_path_segment() {
-        assert_eq!(
-            preview_name("https://example.test/files/report.pdf"),
-            "report.pdf"
-        );
-    }
-
-    #[test]
-    fn preview_falls_back_when_the_url_has_no_file_name() {
-        assert_eq!(preview_name("not a url"), FALLBACK_FILENAME);
-        assert_eq!(preview_name("https://example.test/"), FALLBACK_FILENAME);
-    }
-
-    #[test]
-    fn extension_is_split_from_the_stem() {
-        assert_eq!(
-            split_extension("archive.rar"),
-            ("archive".to_owned(), "rar".to_owned())
-        );
-        assert_eq!(
-            split_extension("archive.tar.gz"),
-            ("archive.tar".to_owned(), "gz".to_owned())
-        );
-    }
-
-    #[test]
-    fn names_without_an_extension_stay_whole() {
-        assert_eq!(
-            split_extension("archive"),
-            ("archive".to_owned(), String::new())
-        );
-        assert_eq!(
-            split_extension(".hidden"),
-            (".hidden".to_owned(), String::new())
-        );
-        assert_eq!(
-            split_extension("archive."),
-            ("archive.".to_owned(), String::new())
-        );
-    }
 
     #[test]
     fn edited_name_and_extension_form_the_filename() {

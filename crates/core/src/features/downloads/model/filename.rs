@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use percent_encoding::percent_decode_str;
 use url::Url;
 
+use crate::features::video_downloads::OUTPUT_EXTENSIONS;
+
 /// Fallback filename when neither headers nor the URL provide one.
 pub const FALLBACK_FILENAME: &str = "download";
 
@@ -73,6 +75,142 @@ pub fn url_has_filename(url: &Url) -> bool {
             .extension()
             .is_some_and(|extension| !extension.is_empty())
     })
+}
+
+/// Returns the filename a URL suggests before resolving the download.
+#[must_use]
+pub fn preview_filename(url: &str) -> String {
+    Url::parse(url)
+        .ok()
+        .and_then(|parsed| filename_from_url(&parsed))
+        .unwrap_or_else(|| FALLBACK_FILENAME.to_owned())
+}
+
+/// Splits a filename into its stem and extension, ignoring empty parts.
+#[must_use]
+pub fn split_extension(name: &str) -> (String, String) {
+    match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() && !extension.is_empty() => {
+            (stem.to_owned(), extension.to_owned())
+        }
+        _ => (name.to_owned(), String::new()),
+    }
+}
+
+/// Media kind used to select a pending download's filename.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilenameMedia {
+    /// Ordinary file download whose extension comes from a candidate name.
+    File,
+    /// Video or audio download with its output extension, without a leading dot.
+    Video(&'static str),
+}
+
+/// Candidate names available while resolving a pending download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FilenameCandidates<'a> {
+    /// Name suggested by the URL path, including the fallback name.
+    pub url: &'a str,
+    /// Raw page title candidate, when one has arrived.
+    pub title: Option<&'a str>,
+    /// Filename resolved from response headers or media metadata.
+    pub resolved: Option<&'a str>,
+    /// Current full filename shown in the dialog.
+    pub current: &'a str,
+}
+
+/// Filename chosen for a pending download before confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectedFilename {
+    /// Editable name stem, without the extension.
+    pub stem: String,
+    /// Extension without a leading dot, empty when there is none.
+    pub extension: String,
+}
+
+impl SelectedFilename {
+    /// Returns the complete filename with its extension, when present.
+    #[must_use]
+    pub fn full(&self) -> String {
+        if self.extension.is_empty() {
+            self.stem.clone()
+        } else {
+            format!("{}.{}", self.stem, self.extension)
+        }
+    }
+}
+
+/// Selects the filename for a pending download from available candidates.
+#[must_use]
+pub fn select_filename(
+    media: FilenameMedia,
+    candidates: FilenameCandidates<'_>,
+    edited: bool,
+) -> SelectedFilename {
+    let (url_stem, url_extension) = split_extension(candidates.url);
+    let title = if url_extension.is_empty() {
+        candidates.title.and_then(filename_from_title)
+    } else {
+        None
+    };
+    let resolved = candidates.resolved.map(split_extension);
+    let current = split_extension(candidates.current);
+    match media {
+        FilenameMedia::Video(extension) => {
+            let stem = if edited {
+                current.0
+            } else if let Some(title) = title.as_deref() {
+                video_title_stem(title).to_owned()
+            } else if let Some((resolved_stem, _)) = &resolved {
+                resolved_stem.clone()
+            } else {
+                url_stem
+            };
+            SelectedFilename {
+                stem,
+                extension: extension.to_owned(),
+            }
+        }
+        FilenameMedia::File => {
+            let extension = resolved
+                .as_ref()
+                .map(|(_, extension)| extension.as_str())
+                .filter(|extension| !extension.is_empty())
+                .map(str::to_owned)
+                .or_else(|| (!current.1.is_empty()).then_some(current.1.clone()))
+                .unwrap_or(url_extension);
+            let stem = if edited {
+                current.0
+            } else if let Some((resolved_stem, resolved_extension)) = resolved {
+                if resolved_extension.is_empty() {
+                    title.unwrap_or(resolved_stem)
+                } else {
+                    resolved_stem
+                }
+            } else {
+                title.unwrap_or(url_stem)
+            };
+            SelectedFilename { stem, extension }
+        }
+    }
+}
+
+fn video_title_stem(title: &str) -> &str {
+    for extension in OUTPUT_EXTENSIONS {
+        let extension = format!(".{extension}");
+        if title.len() < extension.len() || !title.is_char_boundary(title.len() - extension.len()) {
+            continue;
+        }
+        let suffix = &title[title.len() - extension.len()..];
+        if !suffix.eq_ignore_ascii_case(&extension) {
+            continue;
+        }
+        let stem = title[..title.len() - extension.len()].trim_end();
+        if !stem.is_empty() {
+            return stem;
+        }
+    }
+    title
 }
 
 /// Returns a filename that does not collide with an existing name.
@@ -257,5 +395,234 @@ mod tests {
         let path = Path::new("downloads/archive.tar.gz");
 
         assert_eq!(part_path(path), Path::new("downloads/archive.tar.gz.part"));
+    }
+
+    #[test]
+    fn preview_uses_the_last_path_segment() {
+        assert_eq!(
+            preview_filename("https://example.test/files/report.pdf"),
+            "report.pdf"
+        );
+    }
+
+    #[test]
+    fn preview_falls_back_when_the_url_has_no_file_name() {
+        assert_eq!(preview_filename("not a url"), FALLBACK_FILENAME);
+        assert_eq!(preview_filename("https://example.test/"), FALLBACK_FILENAME);
+    }
+
+    #[test]
+    fn extension_is_split_from_the_stem() {
+        assert_eq!(
+            split_extension("archive.rar"),
+            ("archive".to_owned(), "rar".to_owned())
+        );
+        assert_eq!(
+            split_extension("archive.tar.gz"),
+            ("archive.tar".to_owned(), "gz".to_owned())
+        );
+    }
+
+    #[test]
+    fn names_without_an_extension_stay_whole() {
+        assert_eq!(
+            split_extension("archive"),
+            ("archive".to_owned(), String::new())
+        );
+        assert_eq!(
+            split_extension(".hidden"),
+            (".hidden".to_owned(), String::new())
+        );
+        assert_eq!(
+            split_extension("archive."),
+            ("archive.".to_owned(), String::new())
+        );
+    }
+
+    fn select(
+        media: FilenameMedia,
+        url: &str,
+        title: Option<&str>,
+        resolved: Option<&str>,
+        current: &str,
+        edited: bool,
+    ) -> String {
+        select_filename(
+            media,
+            FilenameCandidates {
+                url,
+                title,
+                resolved,
+                current,
+            },
+            edited,
+        )
+        .full()
+    }
+
+    #[test]
+    fn page_title_names_a_video_when_the_url_has_no_filename() {
+        let selected = select(
+            FilenameMedia::Video("mp4"),
+            "1",
+            Some("My / Video"),
+            None,
+            "1",
+            false,
+        );
+        assert_eq!(selected, "My _ Video.mp4");
+
+        let selected = select(
+            FilenameMedia::Video("mp4"),
+            "1",
+            Some("My / Video"),
+            Some("1.mp4"),
+            "My _ Video.mp4",
+            false,
+        );
+
+        assert_eq!(selected, "My _ Video.mp4");
+    }
+
+    #[test]
+    fn url_filename_wins_over_the_page_title() {
+        let selected = select(
+            FilenameMedia::Video("mp4"),
+            "stream.m3u8",
+            Some("Page Title"),
+            None,
+            "stream.mp4",
+            false,
+        );
+
+        assert_eq!(selected, "stream.mp4");
+    }
+
+    #[test]
+    fn page_title_strips_an_existing_mp4_suffix() {
+        let selected = select(
+            FilenameMedia::Video("mp4"),
+            "1",
+            Some("Movie.MP4"),
+            None,
+            "1.mp4",
+            false,
+        );
+
+        assert_eq!(selected, "Movie.mp4");
+    }
+
+    #[test]
+    fn audio_only_source_uses_the_m4a_extension() {
+        let selected = select(
+            FilenameMedia::Video("m4a"),
+            "1",
+            Some("Song.M4A"),
+            None,
+            "1.m4a",
+            false,
+        );
+        assert_eq!(selected, "Song.m4a");
+
+        let selected = select(
+            FilenameMedia::Video("m4a"),
+            "1",
+            Some("Song.M4A"),
+            Some("1.m4a"),
+            "Song.m4a",
+            false,
+        );
+
+        assert_eq!(selected, "Song.m4a");
+    }
+
+    #[test]
+    fn late_page_title_updates_a_video_pending() {
+        let before_title = select(
+            FilenameMedia::Video("mp4"),
+            "1",
+            None,
+            Some("1.mp4"),
+            "1.mp4",
+            false,
+        );
+        assert_eq!(before_title, "1.mp4");
+
+        let after_title = select(
+            FilenameMedia::Video("mp4"),
+            "1",
+            Some("My Video"),
+            Some("1.mp4"),
+            "1.mp4",
+            false,
+        );
+
+        assert_eq!(after_title, "My Video.mp4");
+    }
+
+    #[test]
+    fn late_page_title_does_not_overwrite_an_edited_name() {
+        let selected = select(
+            FilenameMedia::Video("mp4"),
+            "1",
+            Some("My Video"),
+            None,
+            "Custom.mp4",
+            true,
+        );
+
+        assert_eq!(selected, "Custom.mp4");
+    }
+
+    #[test]
+    fn file_preview_extension_wins_over_the_page_title() {
+        let before_preview = select(
+            FilenameMedia::File,
+            "123",
+            Some("Page Title"),
+            None,
+            "Page Title",
+            false,
+        );
+        assert_eq!(before_preview, "Page Title");
+
+        let after_preview = select(
+            FilenameMedia::File,
+            "123",
+            Some("Page Title"),
+            Some("report.pdf"),
+            "Page Title",
+            false,
+        );
+
+        assert_eq!(after_preview, "report.pdf");
+    }
+
+    #[test]
+    fn file_preview_without_an_extension_keeps_the_page_title() {
+        let selected = select(
+            FilenameMedia::File,
+            "123",
+            Some("Page Title"),
+            Some("123"),
+            "Page Title",
+            false,
+        );
+
+        assert_eq!(selected, "Page Title");
+    }
+
+    #[test]
+    fn file_preview_extension_does_not_overwrite_an_edited_name() {
+        let selected = select(
+            FilenameMedia::File,
+            "123",
+            Some("Page Title"),
+            Some("report.pdf"),
+            "Custom",
+            true,
+        );
+
+        assert_eq!(selected, "Custom.pdf");
     }
 }

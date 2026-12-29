@@ -2,15 +2,12 @@
 
 use std::num::NonZeroU32;
 
+use dafa_core::features::downloads::model::filename::preview_filename;
 use dafa_core::features::file_finder::{ManifestKind, ScanCoverage};
 use dafa_core::features::video_downloads::{is_video_url, HlsRole};
 use eframe::egui;
 
-use crate::{
-    format::format_video_duration,
-    theme::Theme,
-    viewmodel::{preview_name, ViewModel},
-};
+use crate::{format::format_video_duration, theme::Theme, viewmodel::ViewModel};
 
 /// Shows the file finder and handles changes to filters or the selected URL.
 pub fn show(view_model: &mut ViewModel, context: &egui::Context) {
@@ -107,7 +104,7 @@ fn show_results(ui: &mut egui::Ui, view_model: &ViewModel, height: f32) -> Optio
                     ),
                     None => (None, true),
                 };
-                let mut filename = preview_name(url);
+                let mut filename = preview_filename(url);
                 if let Some(detail) = detail {
                     filename = format!("{filename} · {detail}");
                 }
