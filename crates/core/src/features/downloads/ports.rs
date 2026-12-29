@@ -8,8 +8,7 @@ use crate::features::downloads::model::segment::Segment;
 use crate::features::downloads::segment_store::SegmentLoad;
 use crate::features::downloads::state_store::RestoredDownloads;
 use crate::ids::DownloadId;
-use crate::ports::fs::{StorageError, StoragePort};
-use crate::ports::net::HttpPort;
+use crate::ports::fs::StorageError;
 
 /// Checks whether a destination file already exists.
 pub trait FileProbe: Send + Sync {
@@ -60,17 +59,4 @@ pub trait SegmentPersistence: Send + Sync {
     ///
     /// Returns a typed error when the file cannot be removed.
     fn delete(&self, id: DownloadId) -> Result<(), DownloadError>;
-}
-
-/// Re-exported storage port used by the transfer engine.
-pub use crate::ports::fs::StoragePort as TransferStoragePort;
-/// Re-exported HTTP port used by the transfer engine.
-pub use crate::ports::net::HttpPort as TransferHttpPort;
-
-/// Marker trait bundling the HTTP and storage ports needed by transfers.
-pub trait TransferPorts: Send + Sync {
-    /// HTTP operations.
-    fn http(&self) -> &dyn HttpPort;
-    /// Byte storage operations.
-    fn storage(&self) -> &dyn StoragePort;
 }
