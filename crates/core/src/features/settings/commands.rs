@@ -3,7 +3,7 @@
 use std::any::Any;
 
 use crate::dispatch::{Command, CommandId};
-use crate::features::settings::model::{FileFinderSettings, Theme};
+use crate::features::settings::model::{FileFinderSettings, LogLevel, Theme};
 
 /// Changes the interface language.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,6 +181,40 @@ impl Command for SetLogLevel {
     }
 }
 
+/// Saves every field edited in the settings form in one operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SaveSettings {
+    /// Colour theme.
+    pub theme: Theme,
+    /// Whether the embedded browser is shown.
+    pub webview_enabled: bool,
+    /// Limit on running downloads.
+    pub max_concurrent_downloads: u32,
+    /// Aggregate bandwidth cap in bytes per second; `0` removes the cap.
+    pub max_download_speed: u64,
+    /// Segments per download.
+    pub segment_count: u32,
+    /// Minimum log level.
+    pub log_level: LogLevel,
+    /// Whether dependency logs are included.
+    pub show_library_logs: bool,
+}
+
+impl SaveSettings {
+    /// Stable command identifier.
+    pub const ID: CommandId = CommandId::new("settings.save");
+}
+
+impl Command for SaveSettings {
+    fn id(&self) -> CommandId {
+        Self::ID
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
 /// Changes the visibility of dependency logs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SetShowLibraryLogs {
@@ -213,5 +247,20 @@ mod tests {
             SetShowLibraryLogs { value: true }.id(),
             CommandId::new("settings.set_show_library_logs")
         );
+    }
+
+    #[test]
+    fn save_settings_command_has_a_stable_id() {
+        let command = SaveSettings {
+            theme: Theme::System,
+            webview_enabled: true,
+            max_concurrent_downloads: 2,
+            max_download_speed: 0,
+            segment_count: 4,
+            log_level: LogLevel::Info,
+            show_library_logs: false,
+        };
+
+        assert_eq!(command.id(), CommandId::new("settings.save"));
     }
 }

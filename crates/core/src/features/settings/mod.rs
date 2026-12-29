@@ -12,8 +12,8 @@ pub mod ports;
 pub mod service;
 
 pub use commands::{
-    SetLocale, SetLogLevel, SetMaxConcurrentDownloads, SetMaxDownloadSpeed, SetSegmentCount,
-    SetShowLibraryLogs, SetTheme, SetWebviewEnabled,
+    SaveSettings, SetLocale, SetLogLevel, SetMaxConcurrentDownloads, SetMaxDownloadSpeed,
+    SetSegmentCount, SetShowLibraryLogs, SetTheme, SetWebviewEnabled,
 };
 pub use config_store::JsonConfigStore;
 pub use events::{ConfigWarning, SettingsChanged};

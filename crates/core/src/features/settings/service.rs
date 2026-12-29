@@ -6,8 +6,8 @@ use crate::dispatch::{
     BoxFuture, Command, CommandError, CommandHandler, CommandId, Dispatcher, Event, EventBus,
 };
 use crate::features::settings::commands::{
-    SetFileFinder, SetLocale, SetLogLevel, SetMaxConcurrentDownloads, SetMaxDownloadSpeed,
-    SetSegmentCount, SetShowLibraryLogs, SetTheme, SetWebviewEnabled,
+    SaveSettings, SetFileFinder, SetLocale, SetLogLevel, SetMaxConcurrentDownloads,
+    SetMaxDownloadSpeed, SetSegmentCount, SetShowLibraryLogs, SetTheme, SetWebviewEnabled,
 };
 use crate::features::settings::events::{ConfigWarning, SettingsChanged};
 use crate::features::settings::model::{
@@ -44,6 +44,7 @@ pub struct SettingsService {
     concurrency: Arc<dyn ConcurrencyLimitSink>,
     segments: Arc<dyn SegmentCountSink>,
     events: Arc<EventBus>,
+    mutation: tokio::sync::Mutex<()>,
 }
 
 impl std::fmt::Debug for SettingsService {
@@ -72,6 +73,7 @@ impl SettingsService {
             concurrency,
             segments,
             events,
+            mutation: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -105,6 +107,9 @@ impl SettingsService {
     /// Returns a typed [`CommandError`] without changing persisted state when
     /// the command is unknown or its value is invalid.
     pub async fn apply(&self, command: &dyn Command) -> Result<Vec<Arc<dyn Event>>, CommandError> {
+        // The store updates fields with a read-modify-save cycle, so concurrent
+        // settings commands must not overlap.
+        let _mutation = self.mutation.lock().await;
         let load = load_config(Arc::clone(&self.store))
             .await
             .map_err(|error| config_read_error(&error))?;
@@ -240,9 +245,41 @@ fn apply_to_config(
             log_level: true,
             ..ConfigChanges::default()
         })
+    } else if let Some(command) = any.downcast_ref::<SaveSettings>() {
+        apply_save_settings(config, command)
     } else {
         Err(CommandError::Unknown(command.id()))
     }
+}
+
+fn apply_save_settings(
+    config: &mut Config,
+    command: &SaveSettings,
+) -> Result<ConfigChanges, CommandError> {
+    if !valid_max_concurrent_downloads(command.max_concurrent_downloads) {
+        return Err(rejected(
+            "max_concurrent_downloads",
+            "errors.config.invalid_value",
+        ));
+    }
+    if !valid_segment_count(command.segment_count) {
+        return Err(rejected("segment_count", "errors.config.invalid_value"));
+    }
+    let changes = ConfigChanges {
+        log_level: config.log_level != command.log_level
+            || config.show_library_logs != command.show_library_logs,
+        speed_limit: config.max_download_speed != command.max_download_speed,
+        concurrency_limit: config.max_concurrent_downloads != command.max_concurrent_downloads,
+        segment_count: config.segment_count != command.segment_count,
+    };
+    config.theme = command.theme;
+    config.webview_enabled = command.webview_enabled;
+    config.max_concurrent_downloads = command.max_concurrent_downloads;
+    config.max_download_speed = command.max_download_speed;
+    config.segment_count = command.segment_count;
+    config.log_level = command.log_level;
+    config.show_library_logs = command.show_library_logs;
+    Ok(changes)
 }
 
 fn rejected(field: &str, message_key: &str) -> CommandError {
@@ -285,7 +322,7 @@ impl CommandHandler for SettingsHandlers {
 
 /// Returns every settings command identifier.
 #[must_use]
-pub fn command_ids() -> [CommandId; 9] {
+pub fn command_ids() -> [CommandId; 10] {
     [
         SetLocale::ID,
         SetTheme::ID,
@@ -296,6 +333,7 @@ pub fn command_ids() -> [CommandId; 9] {
         SetFileFinder::ID,
         SetLogLevel::ID,
         SetShowLibraryLogs::ID,
+        SaveSettings::ID,
     ]
 }
 
@@ -627,6 +665,92 @@ mod tests {
             Some(6)
         );
         assert_eq!(*segments.limits.lock().expect("lock"), vec![6]);
+    }
+
+    #[tokio::test]
+    async fn save_settings_applies_all_edits_with_one_save_and_one_snapshot() {
+        let (service, store, sink, speed, concurrency, segments) = service();
+        let command = SaveSettings {
+            theme: Theme::Dark,
+            webview_enabled: false,
+            max_concurrent_downloads: 5,
+            max_download_speed: 2048,
+            segment_count: 8,
+            log_level: LogLevel::Debug,
+            show_library_logs: true,
+        };
+
+        let events = service.apply(&command).await.expect("save succeeds");
+
+        assert_eq!(*store.saves.lock().expect("lock"), 1);
+        let saved = store.config.lock().expect("lock").clone().expect("saved");
+        assert_eq!(saved.theme, Theme::Dark);
+        assert!(!saved.webview_enabled);
+        assert_eq!(saved.file_finder, FileFinderSettings::default());
+        assert_eq!(
+            *sink.levels.lock().expect("lock"),
+            vec![(LogLevel::Debug, true)]
+        );
+        assert_eq!(*speed.limits.lock().expect("lock"), vec![2048]);
+        assert_eq!(*concurrency.limits.lock().expect("lock"), vec![5]);
+        assert_eq!(*segments.limits.lock().expect("lock"), vec![8]);
+        let snapshots: Vec<_> = events
+            .iter()
+            .filter_map(|event| {
+                event
+                    .as_any()
+                    .downcast_ref::<SettingsChanged>()
+                    .map(|changed| changed.snapshot.clone())
+            })
+            .collect();
+        assert_eq!(snapshots, vec![saved.snapshot()]);
+    }
+
+    #[tokio::test]
+    async fn save_settings_updates_only_affected_sinks() {
+        let (service, _store, sink, speed, concurrency, segments) = service();
+        let command = SaveSettings {
+            theme: Theme::Dark,
+            ..SaveSettings {
+                theme: Theme::System,
+                webview_enabled: true,
+                max_concurrent_downloads: Config::default().max_concurrent_downloads,
+                max_download_speed: Config::default().max_download_speed,
+                segment_count: Config::default().segment_count,
+                log_level: LogLevel::Info,
+                show_library_logs: false,
+            }
+        };
+
+        service.apply(&command).await.expect("save succeeds");
+
+        assert!(sink.levels.lock().expect("lock").is_empty());
+        assert!(speed.limits.lock().expect("lock").is_empty());
+        assert!(concurrency.limits.lock().expect("lock").is_empty());
+        assert!(segments.limits.lock().expect("lock").is_empty());
+    }
+
+    #[tokio::test]
+    async fn invalid_save_settings_is_rejected_without_saving() {
+        let (service, store, sink, speed, concurrency, segments) = service();
+        let command = SaveSettings {
+            theme: Theme::Dark,
+            webview_enabled: false,
+            max_concurrent_downloads: 0,
+            max_download_speed: 2048,
+            segment_count: 8,
+            log_level: LogLevel::Debug,
+            show_library_logs: true,
+        };
+
+        let result = service.apply(&command).await;
+
+        assert!(matches!(result, Err(CommandError::Rejected { .. })));
+        assert_eq!(*store.saves.lock().expect("lock"), 0);
+        assert!(sink.levels.lock().expect("lock").is_empty());
+        assert!(speed.limits.lock().expect("lock").is_empty());
+        assert!(concurrency.limits.lock().expect("lock").is_empty());
+        assert!(segments.limits.lock().expect("lock").is_empty());
     }
 
     #[tokio::test]

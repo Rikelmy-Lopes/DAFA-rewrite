@@ -260,7 +260,8 @@ pub struct ViewModel {
     folder_choices: Receiver<(u64, Option<PathBuf>)>,
     folder_picker_open: bool,
     outcomes: Receiver<CommandOutcome>,
-    command_sender: tokio::sync::mpsc::UnboundedSender<(Box<dyn Command>, Option<&'static str>)>,
+    outcome_sender: Sender<CommandOutcome>,
+    dispatcher: Dispatcher,
     toast: Option<Toast>,
     context: egui::Context,
 }
@@ -274,27 +275,6 @@ impl ViewModel {
         let (outcome_sender, outcomes) = mpsc::channel();
         let (preview_sender, preview_outcomes) = mpsc::channel();
         let (folder_sender, folder_choices) = mpsc::channel();
-        let (command_sender, mut command_receiver) =
-            tokio::sync::mpsc::unbounded_channel::<(Box<dyn Command>, Option<&'static str>)>();
-        let worker_dispatcher = deps.dispatcher.clone();
-        let worker_outcomes = outcome_sender.clone();
-        deps.runtime.spawn(async move {
-            // One worker keeps every command in order, so settings commands that
-            // read, modify and save the same file never overwrite each other.
-            while let Some((command, success_key)) = command_receiver.recv().await {
-                let command_id = command.id();
-                let result = worker_dispatcher.dispatch(command.as_ref()).await;
-                let outcome = CommandOutcome {
-                    command: command_id,
-                    result,
-                    success_key,
-                };
-                if worker_outcomes.send(outcome).is_err() {
-                    tracing::warn!("command outcome receiver is closed");
-                    break;
-                }
-            }
-        });
         let browser = BrowserState::new(
             deps.history,
             deps.webview_data_dir,
@@ -303,6 +283,7 @@ impl ViewModel {
         let mut view_model = Self {
             screen: Screen::Downloads,
             runtime: deps.runtime,
+            dispatcher: deps.dispatcher,
             catalog: deps.catalog,
             events: deps.events,
             downloads_service: deps.downloads,
@@ -318,7 +299,7 @@ impl ViewModel {
             folder_choices,
             folder_picker_open: false,
             outcomes,
-            command_sender,
+            outcome_sender,
             toast: None,
             context,
         };
@@ -615,10 +596,20 @@ impl ViewModel {
     }
 
     fn dispatch(&self, command: Box<dyn Command>, success_key: Option<&'static str>) {
-        let id = command.id();
-        if self.command_sender.send((command, success_key)).is_err() {
-            tracing::warn!(command = %id, "command queue receiver is closed");
-        }
+        let command_id = command.id();
+        let dispatcher = self.dispatcher.clone();
+        let outcome_sender = self.outcome_sender.clone();
+        self.runtime.spawn(async move {
+            let result = dispatcher.dispatch(command.as_ref()).await;
+            let outcome = CommandOutcome {
+                command: command_id,
+                result,
+                success_key,
+            };
+            if outcome_sender.send(outcome).is_err() {
+                tracing::warn!(command = %command_id, "command outcome receiver is closed");
+            }
+        });
     }
 }
 
