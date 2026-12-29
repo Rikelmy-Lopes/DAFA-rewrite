@@ -121,9 +121,86 @@ pub(in crate::features::downloads) fn uses_segmented_mode(
     total.is_some() && chosen.len() > 1 && (supports_ranges || saved.len() > 1)
 }
 
+/// Result of checking saved segments against the destination file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumePlan {
+    /// Segments to resume with adjusted offsets and statuses.
+    pub segments: Vec<Segment>,
+    /// Whether the whole download restarts from zero.
+    pub restart_all: bool,
+}
+
+/// Checks saved segments against the destination file length.
+///
+/// Ranges must cover `[0, file_len)` without gaps. An offset past its range
+/// restarts only that segment. A range mismatch restarts the whole download.
+#[must_use]
+pub fn resume_plan(saved: &[Segment], file_len: u64) -> ResumePlan {
+    if !ranges_are_contiguous(saved, file_len) {
+        return ResumePlan {
+            segments: Vec::new(),
+            restart_all: true,
+        };
+    }
+    let segments = saved
+        .iter()
+        .map(|segment| {
+            let length = segment.range.len();
+            let offset = if segment.offset > length {
+                0
+            } else {
+                segment.offset
+            };
+            let status = if offset == length {
+                SegmentStatus::Complete
+            } else if offset == 0 {
+                SegmentStatus::Pending
+            } else {
+                SegmentStatus::Running
+            };
+            Segment {
+                offset,
+                status,
+                ..*segment
+            }
+        })
+        .collect();
+    ResumePlan {
+        segments,
+        restart_all: false,
+    }
+}
+
+fn ranges_are_contiguous(segments: &[Segment], file_len: u64) -> bool {
+    if segments.is_empty() {
+        return file_len == 0;
+    }
+    let mut expected = 0;
+    for segment in segments {
+        if segment.range.start != expected {
+            return false;
+        }
+        expected = segment.range.end;
+    }
+    expected == file_len
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn segment(index: u32, start: u64, end: u64, offset: u64) -> Segment {
+        Segment {
+            index,
+            range: ByteRange::new(start, end),
+            offset,
+            status: if offset == 0 {
+                SegmentStatus::Pending
+            } else {
+                SegmentStatus::Running
+            },
+        }
+    }
 
     #[test]
     fn segmented_mode_uses_the_chosen_layout_and_saved_range_support() {
@@ -220,5 +297,35 @@ mod tests {
         assert!(segment.advance(6));
         assert_eq!(segment.status, SegmentStatus::Complete);
         assert_eq!(segment.file_offset(), 10);
+    }
+
+    #[test]
+    fn mismatched_range_restarts_the_whole_download() {
+        let plan = resume_plan(&[segment(0, 0, 10, 5)], 11);
+
+        assert!(plan.restart_all);
+        assert!(plan.segments.is_empty());
+    }
+
+    #[test]
+    fn offset_past_its_range_restarts_only_that_segment() {
+        let saved = vec![segment(0, 0, 10, 4), segment(1, 10, 20, 20)];
+
+        let plan = resume_plan(&saved, 20);
+
+        assert!(!plan.restart_all);
+        assert_eq!(plan.segments[0].offset, 4);
+        assert_eq!(plan.segments[1].offset, 0);
+        assert_eq!(plan.segments[1].status, SegmentStatus::Pending);
+    }
+
+    #[test]
+    fn complete_offsets_are_marked_complete() {
+        let saved = vec![segment(0, 0, 10, 10), segment(1, 10, 20, 3)];
+
+        let plan = resume_plan(&saved, 20);
+
+        assert_eq!(plan.segments[0].status, SegmentStatus::Complete);
+        assert_eq!(plan.segments[1].status, SegmentStatus::Running);
     }
 }

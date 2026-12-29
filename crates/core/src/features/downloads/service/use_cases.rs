@@ -674,8 +674,8 @@ mod tests {
         SetDownloadBandwidthLimit,
     };
     use crate::features::downloads::model::segment::{split, MIN_SEGMENT_SIZE};
+    use crate::features::downloads::ports::SegmentLoad;
     use crate::features::downloads::ports::SegmentPersistence;
-    use crate::features::downloads::segment_store::SegmentLoad;
     use crate::features::downloads::service::test_support::*;
     use crate::ports::fs::StoragePort;
 

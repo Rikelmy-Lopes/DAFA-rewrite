@@ -3,9 +3,8 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::features::downloads::model::segment::Segment;
-use crate::features::downloads::ports::SegmentPersistence;
-use crate::features::downloads::segment_store::{resume_plan, ResumePlan, SegmentLoad};
+use crate::features::downloads::model::segment::{resume_plan, ResumePlan, Segment};
+use crate::features::downloads::ports::{SegmentLoad, SegmentPersistence};
 use crate::features::downloads::transfer::{ResumeSource, ResumeState, SegmentCheckpoint};
 use crate::ids::DownloadId;
 use crate::logging::format_error_chain;

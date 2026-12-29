@@ -12,19 +12,10 @@ use crate::features::downloads::model::download::{Download, RetryAction};
 use crate::features::downloads::model::progress::Progress;
 use crate::features::downloads::model::queue::Queue;
 use crate::features::downloads::model::state::DownloadState;
-use crate::features::downloads::ports::DownloadStatePersistence;
+use crate::features::downloads::ports::{DownloadStatePersistence, RestoredDownloads};
 use crate::features::video_downloads::VideoSource;
 use crate::ids::DownloadId;
 use crate::ports::fs::FileSystem;
-
-/// Result of restoring the queue from disk.
-#[derive(Debug, Clone)]
-pub struct RestoredDownloads {
-    /// Restored queue.
-    pub queue: Queue,
-    /// Catalog key for a recoverable problem, when any.
-    pub warning: Option<&'static str>,
-}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct StateFile {

@@ -16,9 +16,9 @@ use crate::clock::Clock;
 use crate::features::downloads::model::filename::{filename_from_url, FALLBACK_FILENAME};
 use crate::features::downloads::model::queue::Queue;
 use crate::features::downloads::model::segment::Segment;
-use crate::features::downloads::ports::{DownloadStatePersistence, FileProbe, SegmentPersistence};
-use crate::features::downloads::segment_store::SegmentLoad;
-use crate::features::downloads::state_store::RestoredDownloads;
+use crate::features::downloads::ports::{
+    DownloadStatePersistence, FileProbe, RestoredDownloads, SegmentLoad, SegmentPersistence,
+};
 use crate::features::downloads::test_storage::{self, StorageHooks, StorageOperation};
 use crate::features::video_downloads::{
     HlsPlaylist, VideoEngine, VideoError, VideoFormat, VideoFuture, VideoProgress, VideoRequest,

@@ -5,10 +5,28 @@ use std::path::Path;
 use crate::features::downloads::error::DownloadError;
 use crate::features::downloads::model::queue::Queue;
 use crate::features::downloads::model::segment::Segment;
-use crate::features::downloads::segment_store::SegmentLoad;
-use crate::features::downloads::state_store::RestoredDownloads;
 use crate::ids::DownloadId;
 use crate::ports::fs::StorageError;
+
+/// Result of restoring the queue from disk.
+#[derive(Debug, Clone)]
+pub struct RestoredDownloads {
+    /// Restored queue.
+    pub queue: Queue,
+    /// Catalog key for a recoverable problem, when any.
+    pub warning: Option<&'static str>,
+}
+
+/// Outcome of reading a segment state file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SegmentLoad {
+    /// No state exists.
+    Missing,
+    /// State was read and is structurally valid.
+    Loaded(Vec<Segment>),
+    /// State was unreadable or incompatible; the download restarts.
+    Corrupt,
+}
 
 /// Checks whether a destination file already exists.
 pub trait FileProbe: Send + Sync {
