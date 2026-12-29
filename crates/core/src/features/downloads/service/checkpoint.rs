@@ -228,14 +228,13 @@ mod tests {
         assert!(fixture.storage.contents(&part_destination()).is_none());
     }
 
-    #[tokio::test]
-    async fn retry_resets_progress_to_the_saved_segment_checkpoint() {
+    async fn fixture_with_failed_held_download(
+        http: MemoryHttp,
+        supports_ranges: bool,
+    ) -> (Fixture, Arc<Semaphore>, DownloadId) {
         let (signal, mut first_chunk) = mpsc::unbounded_channel();
         let gate = Arc::new(Semaphore::new(0));
-        let fixture = fixture(
-            MemoryHttp::new(vec![b"hello".to_vec()]).gated(signal, Arc::clone(&gate)),
-            1,
-        );
+        let fixture = fixture(http.gated(signal, Arc::clone(&gate)), 1);
         fixture
             .service
             .apply(&enqueue("https://example.test/first.bin"))
@@ -256,12 +255,21 @@ mod tests {
             let mut queue = fixture.service.shared.queue.lock().expect("lock");
             let download = queue.get_mut(id).expect("download");
             download.state = DownloadState::Failed;
+            download.supports_ranges = supports_ranges;
             download.last_error = Some("errors.download.transfer".to_owned());
             download
                 .progress
                 .record(5, Some(5), time::Duration::ZERO, 0)
                 .expect("progress");
         }
+        (fixture, gate, id)
+    }
+
+    #[tokio::test]
+    async fn retry_resets_progress_to_the_saved_segment_checkpoint() {
+        let (fixture, gate, id) =
+            fixture_with_failed_held_download(MemoryHttp::new(vec![b"hello".to_vec()]), false)
+                .await;
         fixture
             .segments
             .save(
@@ -290,41 +298,11 @@ mod tests {
 
     #[tokio::test]
     async fn retry_uses_the_partial_length_without_segment_state() {
-        let (signal, mut first_chunk) = mpsc::unbounded_channel();
-        let gate = Arc::new(Semaphore::new(0));
-        let fixture = fixture(
-            MemoryHttp::new(vec![b"hello".to_vec()])
-                .ranges(true)
-                .gated(signal, Arc::clone(&gate)),
-            1,
-        );
-        fixture
-            .service
-            .apply(&enqueue("https://example.test/first.bin"))
-            .await
-            .expect("first");
-        first_chunk.recv().await.expect("first chunk");
-        let mut hold = EnqueueDownload::new("https://example.test/second.bin");
-        hold.mode = EnqueueMode::Hold;
-        fixture.service.apply(&hold).await.expect("second");
-        let id = fixture
-            .service
-            .downloads()
-            .into_iter()
-            .find(|view| view.filename == "second.bin")
-            .expect("second view")
-            .id;
-        {
-            let mut queue = fixture.service.shared.queue.lock().expect("lock");
-            let download = queue.get_mut(id).expect("download");
-            download.state = DownloadState::Failed;
-            download.supports_ranges = true;
-            download.last_error = Some("errors.download.transfer".to_owned());
-            download
-                .progress
-                .record(5, Some(5), time::Duration::ZERO, 0)
-                .expect("progress");
-        }
+        let (fixture, gate, id) = fixture_with_failed_held_download(
+            MemoryHttp::new(vec![b"hello".to_vec()]).ranges(true),
+            true,
+        )
+        .await;
         fixture
             .storage
             .write_at(
