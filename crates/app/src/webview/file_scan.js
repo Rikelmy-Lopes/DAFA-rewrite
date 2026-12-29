@@ -34,7 +34,6 @@
     const sets = ["srcset", "data-srcset", "data-lazy-srcset"];
     const filePattern = /\.(?:7z|apk|apks|appimage|appx|appxbundle|arj|bat|bz2|cab|deb|dmg|epub|exe|gz|img|ipa|iso|lz|lz4|lzma|mobi|msi|msix|msixbundle|pkg|rar|rpm|sh|tar|tbz2|tgz|torrent|txz|tzst|vhd|vhdx|vmdk|xapk|xz|zip|zst)$/i;
     const videoPattern = /\.(?:3g2|3gp|asf|avi|divx|f4v|flv|m2ts|m3u8|m4v|mkv|mov|mp4|mpd|mpeg|mpg|mts|ogv|rm|rmvb|ts|vob|webm|wmv)$/i;
-    const manifestPattern = /\.(?:m3u8|mpd)$/i;
     const maxNodes = 4096;
     const maxCandidates = 256;
     const maxUrls = 64;
@@ -152,7 +151,7 @@
                 }
                 const parent = tag === "source" ? call(parentElement, node) : null;
                 if (videos && (tag === "video" || (parent && call(localName, parent) === "video"))) {
-                    add(call(getAttribute, node, "src"), base, manifestPattern);
+                    add(call(getAttribute, node, "src"), base, videoPattern);
                     continue;
                 }
                 if (tag === "img") {
