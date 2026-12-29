@@ -2,6 +2,8 @@
 
 use url::Url;
 
+use crate::http_url::is_http_url;
+
 /// Returns an absolute `http` or `https` URL for an address-bar input.
 ///
 /// Input without a scheme gets `https://` prepended. Input that does not parse
@@ -25,10 +27,6 @@ pub fn resolve_address(input: &str) -> Option<String> {
 
 fn is_http_scheme(scheme: &str) -> bool {
     scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
-}
-
-fn is_http_url(url: &Url) -> bool {
-    matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
 }
 
 #[cfg(test)]

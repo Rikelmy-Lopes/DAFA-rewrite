@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::features::downloads::url::parse_source;
+use crate::http_url::parse_http_url;
 use crate::ports::net::HttpOrigin;
 
 use super::{ManifestCapture, ManifestKind};
@@ -73,8 +73,7 @@ impl ScanResults {
             if capture.manifests.contains_key(base) {
                 continue;
             }
-            if let Some(kind) = parse_source(base)
-                .ok()
+            if let Some(kind) = parse_http_url(base)
                 .as_ref()
                 .and_then(ManifestKind::from_url)
             {
@@ -105,7 +104,7 @@ pub(super) fn combine(replies: impl IntoIterator<Item = Option<DocumentFiles>>) 
             files
                 .urls
                 .iter()
-                .filter_map(|raw| parse_source(raw).ok())
+                .filter_map(|raw| parse_http_url(raw))
                 .map(String::from),
         );
     }

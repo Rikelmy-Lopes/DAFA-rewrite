@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
-use url::Url;
 
 use crate::clock::Clock;
+use crate::http_url::parse_http_url;
 use crate::ports::fs::FileSystem;
 
 /// Maximum number of visited pages kept on disk.
@@ -179,7 +179,7 @@ impl BrowserHistory {
     /// Revisiting an older URL moves its entry to the front.
     pub fn record(&self, url: &str, title: Option<String>) -> bool {
         let trimmed = url.trim();
-        if !is_browsable(trimmed) {
+        if parse_http_url(trimmed).is_none() {
             return false;
         }
         let mut entries = self.lock();
@@ -239,12 +239,6 @@ impl BrowserHistory {
             Err(poisoned) => poisoned.into_inner(),
         }
     }
-}
-
-fn is_browsable(url: &str) -> bool {
-    Url::parse(url).is_ok_and(|parsed| {
-        matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some()
-    })
 }
 
 #[cfg(test)]

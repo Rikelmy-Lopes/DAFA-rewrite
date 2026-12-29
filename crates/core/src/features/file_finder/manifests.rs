@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use url::Url;
 
-use crate::features::downloads::url::is_http_source;
+use crate::http_url::parse_http_url;
 use crate::ports::net::HttpOrigin;
 
 use super::ManifestKind;
@@ -20,7 +20,7 @@ pub(super) struct Manifest {
 }
 
 fn classify(raw: &str, content_type: &str) -> Option<(Url, Manifest)> {
-    let mut url = Url::parse(raw.trim()).ok().filter(is_http_source)?;
+    let mut url = parse_http_url(raw)?;
     let mime = ManifestKind::from_content_type(content_type);
     let kind = mime.or_else(|| ManifestKind::from_url(&url))?;
     url.set_fragment(None);

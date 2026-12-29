@@ -6,6 +6,7 @@
 use url::Url;
 
 use crate::dispatch::CommandError;
+use crate::http_url::is_http_url;
 use crate::logging::{format_error_chain, redact_url};
 
 /// Parses a download source URL, rejecting anything that is not an absolute
@@ -18,7 +19,7 @@ pub fn parse_source(raw: &str) -> Result<Url, CommandError> {
         );
         CommandError::rejected("errors.download.invalid_value", error.to_string())
     })?;
-    if !is_http_source(&url) {
+    if !is_http_url(&url) {
         tracing::warn!(
             url = %redact_url(&url),
             "download was rejected because the link is not an absolute http or https URL"
@@ -29,10 +30,6 @@ pub fn parse_source(raw: &str) -> Result<Url, CommandError> {
         ));
     }
     Ok(url)
-}
-
-pub(crate) fn is_http_source(url: &Url) -> bool {
-    matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
 }
 
 #[cfg(test)]
