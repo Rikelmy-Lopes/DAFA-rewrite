@@ -50,6 +50,7 @@ impl Frames {
         unsafe { view.add_FrameCreated(&handler, &mut 0) }
     }
 
+    /// Starts separate scans for the main document and tracked frames within the requested depth.
     pub(super) fn scan(
         &self,
         view: &WebView,
@@ -106,6 +107,7 @@ impl Frame {
     }
 }
 
+/// Holds the evaluation slot until WebView2 finishes the script.
 fn completion(
     slot: &ReplySlot,
     evaluation: Evaluation,

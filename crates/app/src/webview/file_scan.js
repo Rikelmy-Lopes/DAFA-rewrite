@@ -59,6 +59,7 @@
         let gaps = 0;
         let stopped = false;
 
+        // Resolve a candidate and add it if it fits the JSON reply budget in UTF-8 bytes.
         function add(raw, base, pattern) {
             if (!raw) return;
             if (raw.length > maxInput) {
@@ -98,6 +99,7 @@
             urls[urls.length] = value;
         }
 
+        // Extract srcset URLs, preserving commas inside URL tokens and skipping descriptors.
         function addSet(value, base) {
             if (!value) return;
             if (value.length > maxInput) {
@@ -122,6 +124,7 @@
             }
         }
 
+        // Collect enabled URL types from one document within the scan's shared node budget.
         function collect(doc) {
             if ((!images && !files && !videos) || stopped) return;
             const base = call(baseURI, doc);

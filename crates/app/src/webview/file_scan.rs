@@ -51,6 +51,7 @@ impl Document {
         }
     }
 
+    /// Checks whether the reply still belongs to this document and its original ancestors.
     fn is_current(&self, revision: u64) -> bool {
         self.revision.get() == revision && self.attached()
     }
@@ -202,6 +203,7 @@ impl ReplySlot {
         }
     }
 
+    /// Creates a native callback that drops late replies after the scan discards this slot.
     pub(super) fn callback(&self) -> ReplyCallback {
         ReplyCallback(Rc::downgrade(&self.raw))
     }

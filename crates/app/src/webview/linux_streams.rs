@@ -8,6 +8,7 @@ use webkit2gtk::gio;
 use webkit2gtk::{LoadEvent, URIResponseExt, WebResource, WebResourceExt, WebViewExt};
 use wry::{WebView, WebViewExtUnix};
 
+/// Starts capture at navigation commit, including the main resource that started before commit.
 pub(super) fn subscribe(view: &WebView, capture: &Rc<RefCell<ManifestCapture>>) {
     let view = view.webview();
     let navigation = Rc::clone(capture);
@@ -28,6 +29,7 @@ pub(super) fn subscribe(view: &WebView, capture: &Rc<RefCell<ManifestCapture>>) 
     });
     let responses = Rc::clone(capture);
     view.connect_resource_load_started(move |_, resource, _| {
+        // During provisional navigation, the active capture still belongs to the previous page.
         if provisional.get() {
             return;
         }

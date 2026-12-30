@@ -292,6 +292,7 @@ fn subscribe_targets(view: &ICoreWebView2, targets: &Targets, capture: &Capture)
     }
 }
 
+/// Subscribes an iframe session to events and fetches its initial frame tree.
 fn enable_child(
     view: &ICoreWebView2,
     session: &str,
@@ -371,12 +372,14 @@ impl Attributions {
             .map(|child| &mut child.attribution)
     }
 
+    /// Routes navigation to its session's frame tree; only top-level commits reset capture.
     fn navigate(&mut self, session: &str, mut frame: Frame, capture: &mut ManifestCapture) {
         if session.is_empty() && frame.parent_id.is_none() {
             self.children.clear();
             capture.commit_document();
         } else if let Some(child) = self.children.get_mut(session) {
             if frame.id == child.root {
+                // Chromium may report a parent in another session. This frame is the local root.
                 frame.parent_id = None;
             } else if frame.parent_id.is_none() {
                 return;
@@ -405,6 +408,7 @@ impl Attribution {
         self.frames.insert(frame.id.clone(), frame);
     }
 
+    /// Fills gaps from a snapshot without replacing frames already seen in navigation events.
     fn seed(&mut self, tree: FrameTree) {
         if self.frames.len() >= MAX_FRAMES {
             return;
@@ -443,6 +447,7 @@ impl Attribution {
         }
     }
 
+    /// Records responses from the frame's current loader so late responses cannot cross navigations.
     fn response(&mut self, event: ResponseReceived<'_>, capture: &mut ManifestCapture) {
         self.update_document(capture);
         let Some(document) = capture.document() else {
