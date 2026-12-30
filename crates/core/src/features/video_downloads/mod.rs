@@ -20,7 +20,7 @@ use crate::ports::net::{ByteRange, HttpError, HttpOrigin};
 pub use crate::manifest_format::VideoFormat;
 pub use engine::{VideoEngine, VideoProgress, VideoRequest};
 pub use hls_inspection::{HlsPlaylist, HlsRole};
-pub use ports::{VideoFuture, VideoTransfer};
+pub use ports::{ManifestInspector, VideoFuture, VideoTransfer};
 pub use subtitles::{SubtitleOption, SUBTITLE_EXTENSION};
 
 /// Output container extensions supported for video downloads.

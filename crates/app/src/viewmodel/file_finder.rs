@@ -5,13 +5,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dafa_core::features::downloads::service::DownloadsService;
 use dafa_core::features::file_finder::{
     FileScan, InspectionRequest, ManifestInspection, ManifestKind, ScanResults,
 };
 use dafa_core::features::settings::commands::SetFileFinder;
 use dafa_core::features::settings::model::FileFinderSettings;
-use dafa_core::features::video_downloads::{HlsRole, SubtitleOption};
+use dafa_core::features::video_downloads::{HlsRole, ManifestInspector, SubtitleOption};
 use tokio::{runtime::Handle, task::JoinSet};
 
 use super::{BrowserCommand, ViewModel};
@@ -22,15 +21,17 @@ pub(super) struct FileFinder {
     pub(super) settings: FileFinderSettings,
     pub(super) scan: FileScan,
     open: bool,
+    inspector: Arc<dyn ManifestInspector>,
     inspections: JoinSet<InspectionTask>,
 }
 
 impl FileFinder {
-    pub(super) fn new(settings: FileFinderSettings) -> Self {
+    pub(super) fn new(settings: FileFinderSettings, inspector: Arc<dyn ManifestInspector>) -> Self {
         Self {
             settings,
             scan: FileScan::default(),
             open: false,
+            inspector,
             inspections: JoinSet::new(),
         }
     }
@@ -46,7 +47,7 @@ impl FileFinder {
         self.inspections = JoinSet::new();
     }
 
-    fn poll_inspections(&mut self, service: &Arc<DownloadsService>, runtime: &Handle) {
+    fn poll_inspections(&mut self, runtime: &Handle) {
         while let Some(result) = self.inspections.try_join_next() {
             match result {
                 Ok((request, result)) => {
@@ -59,10 +60,10 @@ impl FileFinder {
             return;
         }
         for request in self.scan.reserve_inspections(self.inspections.len()) {
-            let service = Arc::clone(service);
+            let inspector = Arc::clone(&self.inspector);
             self.inspections.spawn_on(
                 async move {
-                    let result = inspect_manifest(&service, &request).await;
+                    let result = inspect_manifest(inspector.as_ref(), &request).await;
                     (request, result)
                 },
                 runtime,
@@ -72,19 +73,19 @@ impl FileFinder {
 }
 
 async fn inspect_manifest(
-    service: &DownloadsService,
+    inspector: &dyn ManifestInspector,
     request: &InspectionRequest,
 ) -> Option<ManifestInspection> {
     let url = request.url();
     let origin = request.origin();
     match request.kind() {
-        ManifestKind::Hls => service
+        ManifestKind::Hls => inspector
             .inspect_hls(url, origin)
             .await
             .map_err(|error| tracing::debug!(%error, "could not inspect HLS playlist"))
             .ok()
             .map(ManifestInspection::Hls),
-        ManifestKind::Dash => service
+        ManifestKind::Dash => inspector
             .inspect_dash(url, origin)
             .await
             .map_err(|error| tracing::debug!(%error, "could not inspect DASH manifest"))
@@ -163,9 +164,7 @@ impl ViewModel {
     }
 
     pub(super) fn poll_inspections(&mut self) {
-        self.browser
-            .finder
-            .poll_inspections(&self.downloads_service, &self.runtime);
+        self.browser.finder.poll_inspections(&self.runtime);
     }
 
     /// Returns a manifest result's inspected media duration.

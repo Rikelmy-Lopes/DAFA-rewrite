@@ -23,7 +23,7 @@ use crate::features::downloads::ports::{
 };
 use crate::features::downloads::test_storage::{self, StorageHooks, StorageOperation};
 use crate::features::video_downloads::{
-    HlsPlaylist, VideoEngine, VideoError, VideoFormat, VideoFuture, VideoProgress, VideoRequest,
+    VideoEngine, VideoError, VideoFormat, VideoFuture, VideoProgress, VideoRequest,
 };
 use crate::ports::fs::StorageError;
 use crate::ports::net::{
@@ -413,22 +413,6 @@ pub(super) const VIDEO_OPTION: VideoOption = VideoOption {
 };
 
 impl VideoTransfer for MemoryVideo {
-    fn inspect_hls<'a>(
-        &'a self,
-        _url: &'a Url,
-        _origin: Option<&'a HttpOrigin>,
-    ) -> VideoFuture<'a, HlsPlaylist> {
-        Box::pin(async { Err(VideoError::Unsupported) })
-    }
-
-    fn inspect_dash<'a>(
-        &'a self,
-        _url: &'a Url,
-        _origin: Option<&'a HttpOrigin>,
-    ) -> VideoFuture<'a, Option<Duration>> {
-        Box::pin(async { Ok(VIDEO_OPTION.duration) })
-    }
-
     fn options<'a>(
         &'a self,
         _url: &'a Url,

@@ -28,11 +28,11 @@ use crate::features::downloads::service::runner::{
 use crate::features::downloads::service::{DownloadPreview, DownloadPreviewKind, DownloadsService};
 use crate::features::downloads::url::parse_source;
 use crate::features::video_downloads::{
-    HlsPlaylist, VideoError, VideoFormat, VideoOption, VideoSource, SUBTITLE_EXTENSION,
+    VideoError, VideoFormat, VideoOption, VideoSource, SUBTITLE_EXTENSION,
 };
 use crate::ids::DownloadId;
 use crate::logging::{format_error_chain, redact_url};
-use crate::ports::net::{HeadResponse, HttpOrigin};
+use crate::ports::net::HeadResponse;
 use url::Url;
 
 /// Resolved source payload for a new download.
@@ -56,28 +56,6 @@ enum RemovalPolicy {
 }
 
 impl DownloadsService {
-    /// Reads HLS playlist metadata for File Finder without queueing a download.
-    ///
-    /// Returns an error when playlist metadata cannot be read.
-    pub async fn inspect_hls(
-        &self,
-        url: &Url,
-        origin: Option<&HttpOrigin>,
-    ) -> Result<HlsPlaylist, VideoError> {
-        self.shared.video.inspect_hls(url, origin).await
-    }
-
-    /// Reads DASH manifest duration metadata for File Finder without queueing.
-    ///
-    /// Returns an error when manifest metadata cannot be read.
-    pub async fn inspect_dash(
-        &self,
-        url: &Url,
-        origin: Option<&HttpOrigin>,
-    ) -> Result<Option<std::time::Duration>, VideoError> {
-        self.shared.video.inspect_dash(url, origin).await
-    }
-
     /// Returns every destination and incomplete path currently owned by the
     /// queue.
     fn occupied_paths(&self) -> Result<HashSet<PathBuf>, DownloadError> {
@@ -1092,30 +1070,6 @@ mod tests {
         command.mode = EnqueueMode::Hold;
         fixture.service.apply(&command).await.expect("enqueue");
         assert_eq!(fixture.http.head_requests.load(Ordering::Relaxed), 2);
-    }
-
-    #[tokio::test]
-    async fn hls_inspection_returns_the_injected_error() {
-        let fixture = video_fixture();
-        let url = Url::parse("https://example.test/stream.m3u8").expect("URL");
-
-        let result = fixture.service.inspect_hls(&url, None).await;
-
-        assert!(matches!(result, Err(VideoError::Unsupported)));
-    }
-
-    #[tokio::test]
-    async fn dash_inspection_returns_the_injected_duration() {
-        let fixture = video_fixture();
-        let url = Url::parse("https://example.test/stream.mpd").expect("URL");
-
-        let duration = fixture
-            .service
-            .inspect_dash(&url, None)
-            .await
-            .expect("DASH");
-
-        assert_eq!(duration, VIDEO_OPTION.duration);
     }
 
     #[tokio::test]

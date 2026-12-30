@@ -19,6 +19,7 @@ use dafa_core::features::downloads::service::{
 };
 use dafa_core::features::downloads::url::parse_source;
 use dafa_core::features::settings::model::SettingsSnapshot;
+use dafa_core::features::video_downloads::ManifestInspector;
 use dafa_core::i18n::Catalog;
 use dafa_core::ids::DownloadId;
 use dafa_core::logging::format_error_chain;
@@ -231,6 +232,8 @@ pub struct ViewModelDeps {
     pub snapshot: SettingsSnapshot,
     /// Download service used for snapshots and refresh.
     pub downloads: Arc<DownloadsService>,
+    /// Manifest metadata reader used by File Finder.
+    pub manifest_inspector: Arc<dyn ManifestInspector>,
     /// Directory that receives finished files.
     pub downloads_dir: PathBuf,
     /// Visited-page history shared with the browser feature.
@@ -278,7 +281,7 @@ impl ViewModel {
         let browser = BrowserState::new(
             deps.history,
             deps.webview_data_dir,
-            deps.snapshot.file_finder,
+            file_finder::FileFinder::new(deps.snapshot.file_finder, deps.manifest_inspector),
         );
         let mut view_model = Self {
             screen: Screen::Downloads,

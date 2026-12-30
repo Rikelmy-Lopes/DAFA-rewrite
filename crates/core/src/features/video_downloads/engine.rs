@@ -538,6 +538,7 @@ mod tests {
 
     use super::*;
     use crate::dispatch::BoxFuture;
+    use crate::features::video_downloads::ManifestInspector;
     use crate::logging::format_error_chain;
     use crate::ports::net::{
         ByteRange, HeadResponse, HttpFuture, HttpResource, HttpResponse, ResponseBody,
@@ -610,6 +611,7 @@ mod tests {
                     "/master" => (200, None, MASTER.as_bytes()),
                     "/master-with-audio" => (200, None, MASTER_WITH_AUDIO.as_bytes()),
                     "/playlist/1" => (200, None, MASTER_WITH_RATES.as_bytes()),
+                    "/video.mpd" => (200, None, br#"<MPD mediaPresentationDuration="PT4S"><Period/></MPD>"#),
                     "/master-with-subtitles" => (200, None, MASTER_WITH_SUBTITLES.as_bytes()),
                     "/subs/playlist" => {
                         final_url.set_path("/redirected/playlist.m3u8");
@@ -1094,9 +1096,52 @@ mod tests {
         );
         let url = Url::parse("https://example.test/playlist/1").unwrap();
 
-        let playlist = engine.inspect_hls(&url, None).await.unwrap();
+        let inspector: &dyn ManifestInspector = &engine;
+        let playlist = inspector.inspect_hls(&url, None).await.unwrap();
 
         assert_eq!(playlist.duration(), Some(Duration::from_secs(2)));
+    }
+
+    #[tokio::test]
+    async fn dash_inspection_reads_declared_duration_with_browser_origin() {
+        let directory = tempfile::tempdir().unwrap();
+        let origin = HttpOrigin::parse("https://player.example").unwrap();
+        let engine = VideoEngine::new(
+            Arc::new(MediaServer {
+                required_origin: Some(origin.clone()),
+                ..MediaServer::default()
+            }),
+            Arc::new(Meter::default()),
+            directory.path().to_path_buf(),
+        );
+        let inspector: &dyn ManifestInspector = &engine;
+        let url = Url::parse("https://example.test/video.mpd").unwrap();
+
+        let duration = inspector.inspect_dash(&url, Some(&origin)).await.unwrap();
+
+        assert_eq!(duration, Some(Duration::from_secs(4)));
+    }
+
+    #[tokio::test]
+    async fn hls_inspection_returns_manifest_request_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let engine = VideoEngine::new(
+            Arc::new(MediaServer::default()),
+            Arc::new(Meter::default()),
+            directory.path().to_path_buf(),
+        );
+        let inspector: &dyn ManifestInspector = &engine;
+        let url = Url::parse("https://example.test/denied").unwrap();
+
+        let result = inspector.inspect_hls(&url, None).await;
+
+        assert!(matches!(
+            result,
+            Err(VideoError::Http {
+                source: HttpError::Status(403),
+                ..
+            })
+        ));
     }
 
     #[tokio::test]

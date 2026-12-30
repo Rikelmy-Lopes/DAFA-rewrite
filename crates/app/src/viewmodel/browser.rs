@@ -3,7 +3,6 @@
 use super::file_finder::FileFinder;
 use super::{BrowserCommand, BrowserHistory, BrowserMessage, HistoryEntry, ViewModel};
 use dafa_core::features::browser::url::resolve_address;
-use dafa_core::features::settings::model::FileFinderSettings;
 use dafa_core::logging::format_error_chain;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
@@ -29,7 +28,7 @@ impl BrowserState {
     pub(super) fn new(
         history_service: Arc<BrowserHistory>,
         webview_data_dir: PathBuf,
-        settings: FileFinderSettings,
+        finder: FileFinder,
     ) -> Self {
         let (sender, messages) = mpsc::channel();
         Self {
@@ -39,7 +38,7 @@ impl BrowserState {
             commands: Vec::new(),
             failed: false,
             loading: false,
-            finder: FileFinder::new(settings),
+            finder,
             history: history_service.entries(),
             history_service,
             history_open: false,

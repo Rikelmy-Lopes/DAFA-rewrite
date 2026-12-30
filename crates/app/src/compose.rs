@@ -183,7 +183,7 @@ pub fn bootstrap() -> Result<Bootstrap, ComposeError> {
     let downloads = Arc::new(DownloadsService::new(DownloadsPorts {
         state: Arc::new(state_store),
         segments: Arc::new(segment_store),
-        video,
+        video: video.clone(),
         http,
         storage: Arc::new(StdStorage),
         probe: Arc::new(StdProbe),
@@ -238,6 +238,7 @@ pub fn bootstrap() -> Result<Bootstrap, ComposeError> {
         events: subscription,
         snapshot,
         downloads: Arc::clone(&downloads),
+        manifest_inspector: video,
         downloads_dir: paths.downloads_dir().to_path_buf(),
         history: Arc::clone(&history),
         webview_data_dir: paths.webview_data_dir(),

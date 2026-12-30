@@ -1,4 +1,4 @@
-//! Video operations used by the download queue.
+//! Interfaces for manifest inspection and queued video transfers.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -17,8 +17,8 @@ use crate::ports::net::HttpOrigin;
 /// Asynchronous result of a video operation.
 pub type VideoFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, VideoError>> + Send + 'a>>;
 
-/// Inspects video sources and runs transfers for the download queue.
-pub trait VideoTransfer: Send + Sync {
+/// Reads manifest metadata without queueing a download.
+pub trait ManifestInspector: Send + Sync {
     /// Reads HLS playlist metadata without queueing a transfer.
     fn inspect_hls<'a>(
         &'a self,
@@ -32,7 +32,10 @@ pub trait VideoTransfer: Send + Sync {
         url: &'a Url,
         origin: Option<&'a HttpOrigin>,
     ) -> VideoFuture<'a, Option<Duration>>;
+}
 
+/// Resolves options, runs transfers and cleans up staging for the download queue.
+pub trait VideoTransfer: Send + Sync {
     /// Lists download options sorted by resolution.
     fn options<'a>(
         &'a self,
@@ -54,7 +57,7 @@ pub trait VideoTransfer: Send + Sync {
     fn remove_staging(&self, id: DownloadId) -> VideoFuture<'_, ()>;
 }
 
-impl VideoTransfer for VideoEngine {
+impl ManifestInspector for VideoEngine {
     fn inspect_hls<'a>(
         &'a self,
         url: &'a Url,
@@ -70,7 +73,9 @@ impl VideoTransfer for VideoEngine {
     ) -> VideoFuture<'a, Option<Duration>> {
         Box::pin(VideoEngine::inspect_dash(self, url, origin))
     }
+}
 
+impl VideoTransfer for VideoEngine {
     fn options<'a>(
         &'a self,
         url: &'a Url,
