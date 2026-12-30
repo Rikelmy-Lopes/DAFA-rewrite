@@ -68,7 +68,7 @@ impl Queue {
             .count()
     }
 
-    /// Returns the number of downloads that occupy a concurrency slot.
+    /// Returns the slots occupied by running or pausing entries in this queue.
     #[must_use]
     pub fn occupied_slots(&self) -> usize {
         self.downloads

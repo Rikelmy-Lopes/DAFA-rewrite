@@ -66,6 +66,25 @@ pub(super) struct RunBookkeeping {
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
+impl RunBookkeeping {
+    // The caller holds the queue lock so a worker cannot move between these counts.
+    fn slots_held_outside_queue(&self, queue: &Queue) -> usize {
+        let cancelled_videos = self.cancels.lock().map_or(0, |runs| {
+            queue
+                .ordered()
+                .iter()
+                .filter(|download| {
+                    download.video.is_some()
+                        && download.state == DownloadState::Cancelled
+                        && runs.contains_key(&download.id)
+                })
+                .count()
+        });
+        let removing_videos = self.removing_video.lock().map_or(0, |runs| runs.len());
+        cancelled_videos + removing_videos
+    }
+}
+
 /// Identity of one transfer execution for a download.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct RunId(pub(super) u64);
@@ -654,32 +673,10 @@ pub(super) fn start_ready(shared: &Arc<Shared>) {
             tracing::warn!("queued downloads could not start because the queue lock is poisoned");
             return;
         };
-        let cancelled_video = shared.runs.cancels.lock().map_or(0, |runs| {
-            queue
-                .ordered()
-                .iter()
-                .filter(|download| {
-                    download.video.is_some()
-                        && download.state == DownloadState::Cancelled
-                        && runs.contains_key(&download.id)
-                })
-                .count() as u32
-        });
-        let limit = shared
-            .max_concurrent
-            .load(Ordering::Relaxed)
-            .saturating_sub(cancelled_video)
-            .saturating_sub(
-                shared
-                    .runs
-                    .removing_video
-                    .lock()
-                    .map_or(0, |runs| runs.len() as u32),
-            );
-        if limit == 0 {
-            return;
-        }
-        let scheduler = Scheduler::new(limit);
+        let scheduler = Scheduler::with_held_slots(
+            shared.max_concurrent.load(Ordering::Relaxed),
+            shared.runs.slots_held_outside_queue(&queue),
+        );
         loop {
             match scheduler.admit_next(&mut queue, now) {
                 Ok(Some(id)) => starts.push(id),
@@ -954,6 +951,44 @@ mod tests {
     use crate::features::downloads::model::filename::part_path;
     use crate::features::downloads::service::test_support::*;
     use crate::ports::net::HttpError;
+
+    #[test]
+    fn cancelled_and_removing_video_workers_hold_slots_outside_the_queue() {
+        let runs = RunBookkeeping::default();
+        let mut queue = Queue::new();
+        let id = DownloadId::from_uuid(uuid::Uuid::from_u128(1));
+        let command = enqueue_video();
+        let mut download = Download::new(
+            id,
+            command.url.parse().expect("url"),
+            PathBuf::from("watch.mp4"),
+            "watch.mp4".to_owned(),
+            1,
+            time::OffsetDateTime::UNIX_EPOCH,
+        );
+        download.video = command.video;
+        download.state = DownloadState::Cancelled;
+        queue.add(download);
+        assert_eq!(runs.slots_held_outside_queue(&queue), 0);
+
+        let (_completion, finished) = oneshot::channel();
+        runs.cancels.lock().expect("cancel lock").insert(
+            id,
+            CancelHandle {
+                run: RunId(1),
+                cancel: Arc::new(AtomicBool::new(true)),
+                finished,
+            },
+        );
+        assert_eq!(runs.slots_held_outside_queue(&queue), 1);
+
+        let removing = DownloadId::from_uuid(uuid::Uuid::from_u128(2));
+        runs.removing_video
+            .lock()
+            .expect("removal lock")
+            .insert(removing);
+        assert_eq!(runs.slots_held_outside_queue(&queue), 2);
+    }
 
     #[test]
     fn video_failure_keeps_the_http_cause_and_ui_key() {

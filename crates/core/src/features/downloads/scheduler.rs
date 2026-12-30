@@ -12,14 +12,21 @@ use crate::ids::DownloadId;
 #[derive(Debug, Clone, Copy)]
 pub struct Scheduler {
     max_concurrent: u32,
+    slots_held_outside_queue: usize,
 }
 
 impl Scheduler {
     /// Creates a scheduler with a positive running limit.
     #[must_use]
     pub fn new(max_concurrent: u32) -> Self {
+        Self::with_held_slots(max_concurrent, 0)
+    }
+
+    /// Accounts for workers that still hold a slot outside queue occupancy.
+    pub(crate) fn with_held_slots(max_concurrent: u32, slots_held_outside_queue: usize) -> Self {
         Self {
             max_concurrent: max_concurrent.max(1),
+            slots_held_outside_queue,
         }
     }
 
@@ -35,7 +42,10 @@ impl Scheduler {
     /// after a resume moves them to `Queued`.
     #[must_use]
     pub fn next_to_start<'a>(&self, queue: &'a Queue) -> Option<&'a Download> {
-        if queue.occupied_slots() >= self.max_concurrent as usize {
+        let occupied_slots = queue
+            .occupied_slots()
+            .saturating_add(self.slots_held_outside_queue);
+        if occupied_slots >= self.max_concurrent as usize {
             return None;
         }
         queue.oldest_queued()
@@ -167,6 +177,32 @@ mod tests {
         queue.add(download(2, DownloadState::Queued, 20));
 
         assert_eq!(scheduler.admission(&queue), None);
+    }
+
+    #[test]
+    fn cancelled_video_holds_its_slot_until_the_worker_stops() {
+        let mut queue = Queue::new();
+        queue.add(download(1, DownloadState::Cancelled, 10));
+        queue.add(download(2, DownloadState::Queued, 20));
+
+        assert_eq!(Scheduler::with_held_slots(1, 1).admission(&queue), None);
+        assert_eq!(
+            Scheduler::new(1).admission(&queue),
+            Some(queue.ordered()[1].id)
+        );
+    }
+
+    #[test]
+    fn removing_video_holds_a_slot_alongside_pausing_downloads() {
+        let mut queue = Queue::new();
+        queue.add(download(1, DownloadState::Pausing, 10));
+        queue.add(download(2, DownloadState::Queued, 20));
+
+        assert_eq!(Scheduler::with_held_slots(2, 1).admission(&queue), None);
+        assert_eq!(
+            Scheduler::with_held_slots(3, 1).admission(&queue),
+            Some(queue.ordered()[1].id)
+        );
     }
 
     #[test]
