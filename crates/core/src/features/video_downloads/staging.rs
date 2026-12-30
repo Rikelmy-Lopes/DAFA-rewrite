@@ -4,77 +4,144 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use tokio::fs::{self, File};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::{Plan, Resource, VideoError};
+use super::{Plan, ResourceWriter, VideoError, VideoFuture, VideoStaging, MAX_RESOURCE_BYTES};
 use crate::ids::DownloadId;
 
-// The muxer reads one whole resource at a time.
-pub(super) const MAX_RESOURCE_BYTES: u64 = 64 * 1024 * 1024;
-
+/// Stores video checkpoints in per-download directories under the supplied root.
 #[derive(Debug)]
-pub(super) struct Staging {
-    pub(super) dir: PathBuf,
+pub struct FsVideoStaging {
+    root: PathBuf,
 }
 
-impl Staging {
-    pub(super) fn new(root: &Path, id: DownloadId) -> Self {
-        Self {
-            dir: root.join(id.to_string()),
-        }
+impl FsVideoStaging {
+    /// Uses the video staging root supplied by the composition root.
+    #[must_use]
+    pub fn new(root: PathBuf) -> Self {
+        Self { root }
     }
 
-    pub(super) async fn prepare(&self, plan: &Plan) -> Result<(), VideoError> {
-        let checkpoint = self.dir.join("plan.json");
-        match fs::read(&checkpoint).await {
-            Ok(data) if serde_json::from_slice::<Plan>(&data).ok().as_ref() == Some(plan) => {
-                return Ok(())
+    fn dir(&self, id: DownloadId) -> PathBuf {
+        self.root.join(id.to_string())
+    }
+
+    fn path(&self, id: DownloadId, index: usize) -> PathBuf {
+        self.dir(id).join(format!("{index}.media"))
+    }
+}
+
+impl VideoStaging for FsVideoStaging {
+    fn prepare<'a>(&'a self, id: DownloadId, plan: &'a Plan) -> VideoFuture<'a, ()> {
+        Box::pin(async move {
+            let dir = self.dir(id);
+            let checkpoint = dir.join("plan.json");
+            match fs::read(&checkpoint).await {
+                Ok(data) if serde_json::from_slice::<Plan>(&data).ok().as_ref() == Some(plan) => {
+                    return Ok(());
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
             }
-            Ok(_) => {}
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-        self.remove().await?;
-        fs::create_dir_all(&self.dir).await?;
-        let data = serde_json::to_vec(plan).map_err(|_| VideoError::Invalid)?;
-        let temp = checkpoint.with_extension("tmp");
-        let mut file = File::create(&temp).await?;
-        file.write_all(&data).await?;
-        publish(file, &temp, &checkpoint).await
+            self.remove(id).await?;
+            fs::create_dir_all(&dir).await?;
+            let data = serde_json::to_vec(plan).map_err(|_| VideoError::Invalid)?;
+            let mut writer = FileWriter::open(checkpoint).await?;
+            writer.write(&data).await?;
+            Box::new(writer).commit().await
+        })
     }
 
-    pub(super) async fn remove(&self) -> Result<(), VideoError> {
-        match fs::remove_dir_all(&self.dir).await {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error.into()),
-        }
-    }
-
-    pub(super) fn path(&self, index: usize) -> PathBuf {
-        self.dir.join(format!("{index}.media"))
-    }
-
-    pub(super) async fn completed(
+    fn completed(
         &self,
+        id: DownloadId,
         index: usize,
-        resource: &Resource,
-    ) -> Result<Option<u64>, VideoError> {
-        let path = self.path(index);
-        let meta = match fs::metadata(&path).await {
-            Ok(meta) => meta,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        let length = meta.len();
-        if length > 0
-            && length <= MAX_RESOURCE_BYTES
-            && resource.range.is_none_or(|range| range.len() == length)
-        {
-            return Ok(Some(length));
-        }
-        fs::remove_file(&path).await?;
-        Ok(None)
+        expected: Option<u64>,
+    ) -> VideoFuture<'_, Option<u64>> {
+        Box::pin(async move {
+            let path = self.path(id, index);
+            let meta = match fs::metadata(&path).await {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+            let length = meta.len();
+            if length > 0
+                && length <= MAX_RESOURCE_BYTES
+                && expected.is_none_or(|expected| expected == length)
+            {
+                return Ok(Some(length));
+            }
+            fs::remove_file(&path).await?;
+            Ok(None)
+        })
+    }
+
+    fn open(&self, id: DownloadId, index: usize) -> VideoFuture<'_, Box<dyn ResourceWriter>> {
+        Box::pin(async move {
+            let writer: Box<dyn ResourceWriter> =
+                Box::new(FileWriter::open(self.path(id, index)).await?);
+            Ok(writer)
+        })
+    }
+
+    fn read(&self, id: DownloadId, index: usize, limit: u64) -> VideoFuture<'_, Vec<u8>> {
+        Box::pin(async move {
+            let mut bytes = Vec::new();
+            let file = File::open(self.path(id, index)).await?;
+            if file.metadata().await?.len() > limit {
+                return Err(VideoError::Unsupported);
+            }
+            file.take(limit.saturating_add(1))
+                .read_to_end(&mut bytes)
+                .await?;
+            if bytes.len() as u64 > limit {
+                return Err(VideoError::Unsupported);
+            }
+            Ok(bytes)
+        })
+    }
+
+    fn remove(&self, id: DownloadId) -> VideoFuture<'_, ()> {
+        Box::pin(async move {
+            match fs::remove_dir_all(self.dir(id)).await {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error.into()),
+            }
+        })
+    }
+}
+
+struct FileWriter {
+    file: File,
+    temporary: PathBuf,
+    complete: PathBuf,
+}
+
+impl FileWriter {
+    async fn open(complete: PathBuf) -> Result<Self, VideoError> {
+        let temporary = complete.with_extension("tmp");
+        let file = File::create(&temporary).await?;
+        Ok(Self {
+            file,
+            temporary,
+            complete,
+        })
+    }
+}
+
+impl ResourceWriter for FileWriter {
+    fn write<'a>(&'a mut self, bytes: &'a [u8]) -> VideoFuture<'a, ()> {
+        Box::pin(async move {
+            self.file.write_all(bytes).await?;
+            Ok(())
+        })
+    }
+
+    fn commit(self: Box<Self>) -> VideoFuture<'static, ()> {
+        Box::pin(async move { publish(self.file, &self.temporary, &self.complete).await })
     }
 }
 
@@ -93,14 +160,13 @@ pub(super) async fn publish(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::features::video_downloads::{MediaSegment, Track};
+    use crate::features::video_downloads::{MediaSegment, Resource, Track};
 
     #[tokio::test]
     async fn checkpoints_survive_only_for_the_same_plan() {
         let dir = tempfile::tempdir().unwrap();
-        let staging = Staging {
-            dir: dir.path().join("staging"),
-        };
+        let staging = FsVideoStaging::new(dir.path().to_path_buf());
+        let id = DownloadId::from_uuid(uuid::Uuid::nil());
         let resource = Resource {
             url: url::Url::parse("https://example.test/media").unwrap(),
             range: None,
@@ -117,16 +183,23 @@ mod tests {
             },
             audio: None,
         };
-        staging.prepare(&plan).await.unwrap();
-        fs::write(staging.path(0), b"complete").await.unwrap();
-        fs::write(staging.path(1).with_extension("tmp"), b"incomplete")
-            .await
-            .unwrap();
-        staging.prepare(&plan).await.unwrap();
-        assert_eq!(staging.completed(0, &resource).await.unwrap(), Some(8));
-        assert_eq!(staging.completed(1, &resource).await.unwrap(), None);
+        staging.prepare(id, &plan).await.unwrap();
+        let mut complete = staging.open(id, 0).await.unwrap();
+        complete.write(b"complete").await.unwrap();
+        complete.commit().await.unwrap();
+        let mut incomplete = staging.open(id, 1).await.unwrap();
+        incomplete.write(b"incomplete").await.unwrap();
+        drop(incomplete);
+        staging.prepare(id, &plan).await.unwrap();
+        assert_eq!(staging.completed(id, 0, None).await.unwrap(), Some(8));
+        assert_eq!(staging.completed(id, 1, None).await.unwrap(), None);
+        assert_eq!(staging.read(id, 0, 8).await.unwrap(), b"complete");
+        assert!(matches!(
+            staging.read(id, 0, 7).await,
+            Err(VideoError::Unsupported)
+        ));
         plan.resolution = Some(1080);
-        staging.prepare(&plan).await.unwrap();
-        assert_eq!(staging.completed(0, &resource).await.unwrap(), None);
+        staging.prepare(id, &plan).await.unwrap();
+        assert_eq!(staging.completed(id, 0, None).await.unwrap(), None);
     }
 }

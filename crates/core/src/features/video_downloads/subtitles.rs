@@ -11,8 +11,9 @@ use tokio::io::AsyncWriteExt;
 use url::Url;
 
 use super::manifest::check_cancel;
-use super::staging::{publish, Staging};
-use super::{join, Track, VideoError};
+use super::staging::publish;
+use super::{join, Track, VideoError, VideoStaging};
+use crate::ids::DownloadId;
 
 /// Extension of a standalone subtitle download.
 pub const SUBTITLE_EXTENSION: &str = "vtt";
@@ -62,7 +63,8 @@ pub(super) fn is_webvtt(text: &str) -> bool {
 
 pub(super) async fn assemble(
     track: &Track,
-    staging: &Staging,
+    staging: &dyn VideoStaging,
+    id: DownloadId,
     cancel: &AtomicBool,
 ) -> Result<String, VideoError> {
     let mut assembly = Assembly::default();
@@ -70,7 +72,7 @@ pub(super) async fn assemble(
     let mut index = 0;
     let mut header_map = None;
     if track.init.is_some() {
-        let header = read_text(&staging.path(index), &mut remaining).await?;
+        let header = read_text(staging, id, index, &mut remaining).await?;
         let (head, body) = split_header(&header)?;
         if !body.trim().is_empty() {
             return Err(VideoError::Unsupported);
@@ -80,22 +82,22 @@ pub(super) async fn assemble(
     }
     for _ in &track.segments {
         check_cancel(cancel)?;
-        let text = read_text(&staging.path(index), &mut remaining).await?;
+        let text = read_text(staging, id, index, &mut remaining).await?;
         assembly.append(&text, header_map, track.init.is_some())?;
         index += 1;
     }
     assembly.render()
 }
 
-async fn read_text(path: &Path, remaining: &mut usize) -> Result<String, VideoError> {
-    use tokio::io::AsyncReadExt;
-
-    let mut text = String::new();
-    File::open(path)
-        .await?
-        .take(*remaining as u64 + 1)
-        .read_to_string(&mut text)
-        .await?;
+async fn read_text(
+    staging: &dyn VideoStaging,
+    id: DownloadId,
+    index: usize,
+    remaining: &mut usize,
+) -> Result<String, VideoError> {
+    let bytes = staging.read(id, index, *remaining as u64).await?;
+    let text = String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
     *remaining = remaining
         .checked_sub(text.len())
         .ok_or(VideoError::Unsupported)?;

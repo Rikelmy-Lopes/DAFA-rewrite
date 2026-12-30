@@ -21,7 +21,8 @@ use crate::ports::net::{ByteRange, HttpError, HttpOrigin};
 pub use crate::manifest_format::VideoFormat;
 pub use engine::{VideoEngine, VideoProgress, VideoRequest};
 pub use hls_inspection::{HlsPlaylist, HlsRole};
-pub use ports::{ManifestInspector, VideoFuture, VideoTransfer};
+pub use ports::{ManifestInspector, ResourceWriter, VideoFuture, VideoStaging, VideoTransfer};
+pub use staging::FsVideoStaging;
 pub use subtitles::{SubtitleOption, SUBTITLE_EXTENSION};
 
 /// Output container extensions supported for video downloads.
@@ -262,6 +263,8 @@ impl VideoError {
 
 const MAX_SEGMENTS: usize = 100_000;
 const MAX_MEDIA_URL_BYTES: usize = 4096;
+// The muxer reads one whole resource at a time.
+const MAX_RESOURCE_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Resource {
@@ -297,8 +300,9 @@ impl Track {
     }
 }
 
+/// Selected track layout stored with resumable media checkpoints.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-struct Plan {
+pub struct Plan {
     resolution: Option<u32>,
     video: Track,
     audio: Option<Track>,

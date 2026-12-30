@@ -8,16 +8,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use tokio::fs::File;
-use tokio::io::AsyncWriteExt;
 use tokio::time::Instant;
 use url::Url;
 
 use super::keys::Keys;
 use super::manifest::{cancelled, check_cancel, Manifests, PlanRequest};
-use super::staging::{publish, Staging, MAX_RESOURCE_BYTES};
 use super::{dash, hls, subtitles};
-use super::{mux, HlsPlaylist, Plan, Resource, VideoError, VideoFormat, VideoOption, VideoSource};
+use super::{
+    mux, HlsPlaylist, Plan, Resource, ResourceWriter, VideoError, VideoFormat, VideoOption,
+    VideoSource, VideoStaging, MAX_RESOURCE_BYTES,
+};
 use crate::ids::DownloadId;
 use crate::ports::net::{HttpError, HttpOrigin, HttpPort, Pacing};
 
@@ -62,14 +62,22 @@ pub struct VideoProgress {
 pub struct VideoEngine {
     http: Arc<dyn HttpPort>,
     pacing: Arc<dyn Pacing>,
-    root: PathBuf,
+    staging: Arc<dyn VideoStaging>,
 }
 
 impl VideoEngine {
-    /// Uses the HTTP transport and bandwidth budget supplied by the queue.
+    /// Uses the supplied transport, bandwidth budget and checkpoint storage.
     #[must_use]
-    pub fn new(http: Arc<dyn HttpPort>, pacing: Arc<dyn Pacing>, root: PathBuf) -> Self {
-        Self { http, pacing, root }
+    pub fn new(
+        http: Arc<dyn HttpPort>,
+        pacing: Arc<dyn Pacing>,
+        staging: Arc<dyn VideoStaging>,
+    ) -> Self {
+        Self {
+            http,
+            pacing,
+            staging,
+        }
     }
 
     /// Inspects one playlist without following any of its rendition or segment links.
@@ -214,13 +222,11 @@ impl VideoEngine {
         let plan = discovery
             .selected
             .ok_or(VideoError::ResolutionUnavailable)?;
-        let staging = Staging::new(&self.root, request.id);
         let keys = Keys::load(&plan, &*self.http, request.source.origin.as_ref(), cancel).await?;
-        staging.prepare(&plan).await?;
+        self.staging.prepare(request.id, &plan).await?;
         let work = Work {
             engine: self,
             request,
-            staging: &staging,
             cancel,
             stopped: AtomicBool::new(false),
             progress,
@@ -228,7 +234,15 @@ impl VideoEngine {
             estimated,
         };
         work.download(&plan).await?;
-        mux::write_mp4(&plan, &staging, &request.output, cancel, keys).await
+        mux::write_mp4(
+            &plan,
+            self.staging.clone(),
+            request.id,
+            &request.output,
+            cancel,
+            keys,
+        )
+        .await
     }
 
     async fn transfer_subtitle(
@@ -270,12 +284,10 @@ impl VideoEngine {
             video: track,
             audio: None,
         };
-        let staging = Staging::new(&self.root, request.id);
-        staging.prepare(&plan).await?;
+        self.staging.prepare(request.id, &plan).await?;
         Work {
             engine: self,
             request,
-            staging: &staging,
             cancel,
             stopped: AtomicBool::new(false),
             progress,
@@ -284,7 +296,7 @@ impl VideoEngine {
         }
         .download(&plan)
         .await?;
-        let text = subtitles::assemble(&plan.video, &staging, cancel).await?;
+        let text = subtitles::assemble(&plan.video, &*self.staging, request.id, cancel).await?;
         subtitles::write(&request.output, &text, cancel).await
     }
 
@@ -294,14 +306,13 @@ impl VideoEngine {
     ///
     /// Returns an error when the staging directory cannot be deleted.
     pub async fn remove_staging(&self, id: DownloadId) -> Result<(), VideoError> {
-        Staging::new(&self.root, id).remove().await
+        self.staging.remove(id).await
     }
 }
 
 struct Work<'a> {
     engine: &'a VideoEngine,
     request: &'a VideoRequest,
-    staging: &'a Staging,
     cancel: &'a AtomicBool,
     stopped: AtomicBool,
     progress: &'a (dyn Fn(VideoProgress) + Send + Sync),
@@ -317,7 +328,13 @@ impl Work<'_> {
         let mut missing = Vec::new();
         for (index, resource) in resources(plan).enumerate() {
             check_cancel(self.cancel)?;
-            if let Some(bytes) = self.staging.completed(index, resource).await? {
+            let expected = resource.range.map(|range| range.len());
+            if let Some(bytes) = self
+                .engine
+                .staging
+                .completed(self.request.id, index, expected)
+                .await?
+            {
                 downloaded = downloaded.saturating_add(bytes);
                 completed_parts = completed_parts.saturating_add(1);
             } else {
@@ -360,7 +377,7 @@ impl Work<'_> {
                 }
                 Err(error) => {
                     self.stopped.store(true, Ordering::Relaxed);
-                    // Let in-flight writes and renames finish before cleanup or retry.
+                    // Let in-flight writes and commits finish before cleanup or retry.
                     while let Some(result) = active.next().await {
                         if let Ok(bytes) = result {
                             downloaded = downloaded.saturating_add(bytes);
@@ -431,20 +448,17 @@ impl Work<'_> {
     }
 
     async fn fetch(&self, index: usize, resource: &Resource) -> Result<u64, VideoError> {
-        let path = self.staging.path(index);
-        let temp = path.with_extension("tmp");
-        let (file, length) = self.read_resource(resource, &temp).await?;
-        // Do not cancel a rename in flight. Only a fully synced file gets the
-        // completion name, so retry can trust it after a pause or process exit.
-        publish(file, &temp, &path).await?;
+        let (writer, length) = self.read_resource(index, resource).await?;
+        // Let publication finish before cleanup or retry can start.
+        writer.commit().await?;
         Ok(length)
     }
 
     async fn read_resource(
         &self,
+        index: usize,
         resource: &Resource,
-        temporary: &std::path::Path,
-    ) -> Result<(File, u64), VideoError> {
+    ) -> Result<(Box<dyn ResourceWriter>, u64), VideoError> {
         let remote = self
             .wait(self.engine.http.get_resource(
                 &resource.url,
@@ -473,7 +487,7 @@ impl Work<'_> {
         if expected.is_some_and(|length| length > MAX_RESOURCE_BYTES) {
             return Err(VideoError::Unsupported);
         }
-        let mut file = File::create(temporary).await?;
+        let mut writer = self.engine.staging.open(self.request.id, index).await?;
         let mut length = 0;
         while let Some(chunk) = self
             .wait(response.body.next_chunk())
@@ -484,7 +498,7 @@ impl Work<'_> {
             if length > MAX_RESOURCE_BYTES || expected.is_some_and(|expected| length > expected) {
                 return Err(VideoError::Invalid);
             }
-            self.write_paced(&mut file, &chunk).await?;
+            self.write_paced(&mut *writer, &chunk).await?;
         }
         if length == 0 || expected.is_some_and(|expected| expected != length) {
             let detail = expected.map_or_else(
@@ -493,17 +507,21 @@ impl Work<'_> {
             );
             return Err(read_error(HttpError::Interrupted(detail)));
         }
-        Ok((file, length))
+        Ok((writer, length))
     }
 
-    async fn write_paced(&self, file: &mut File, mut chunk: &[u8]) -> Result<(), VideoError> {
+    async fn write_paced(
+        &self,
+        writer: &mut dyn ResourceWriter,
+        mut chunk: &[u8],
+    ) -> Result<(), VideoError> {
         while let Some(length) = NonZeroUsize::new(chunk.len()) {
             let granted = self
                 .wait(self.engine.pacing.grant(self.request.id, length))
                 .await?
                 .get()
                 .min(chunk.len());
-            file.write_all(&chunk[..granted]).await?;
+            writer.write(&chunk[..granted]).await?;
             chunk = &chunk[granted..];
         }
         Ok(())
@@ -531,14 +549,16 @@ fn resource_count(plan: &Plan) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::atomic::AtomicUsize;
+    use std::sync::Mutex;
 
     use bytes::Bytes;
     use tokio::fs;
 
     use super::*;
     use crate::dispatch::BoxFuture;
-    use crate::features::video_downloads::ManifestInspector;
+    use crate::features::video_downloads::{FsVideoStaging, ManifestInspector, VideoFuture};
     use crate::logging::format_error_chain;
     use crate::ports::net::{
         ByteRange, HeadResponse, HttpFuture, HttpResource, HttpResponse, ResponseBody,
@@ -709,13 +729,106 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct MemoryStaging {
+        plans: Mutex<HashMap<DownloadId, Plan>>,
+        resources: Arc<Mutex<MemoryResources>>,
+    }
+
+    type MemoryResources = HashMap<(DownloadId, usize), Vec<u8>>;
+
+    impl VideoStaging for MemoryStaging {
+        fn prepare<'a>(&'a self, id: DownloadId, plan: &'a Plan) -> VideoFuture<'a, ()> {
+            Box::pin(async move {
+                let mut plans = self.plans.lock().unwrap();
+                if plans.get(&id) != Some(plan) {
+                    self.resources
+                        .lock()
+                        .unwrap()
+                        .retain(|(job, _), _| *job != id);
+                    plans.insert(id, plan.clone());
+                }
+                Ok(())
+            })
+        }
+
+        fn completed(
+            &self,
+            id: DownloadId,
+            index: usize,
+            expected: Option<u64>,
+        ) -> VideoFuture<'_, Option<u64>> {
+            Box::pin(async move {
+                let resources = self.resources.lock().unwrap();
+                Ok(resources
+                    .get(&(id, index))
+                    .map(|bytes| bytes.len() as u64)
+                    .filter(|length| expected.is_none_or(|expected| expected == *length)))
+            })
+        }
+
+        fn open(&self, id: DownloadId, index: usize) -> VideoFuture<'_, Box<dyn ResourceWriter>> {
+            Box::pin(async move {
+                let writer: Box<dyn ResourceWriter> = Box::new(MemoryWriter {
+                    resources: self.resources.clone(),
+                    key: (id, index),
+                    bytes: Vec::new(),
+                });
+                Ok(writer)
+            })
+        }
+
+        fn read(&self, id: DownloadId, index: usize, limit: u64) -> VideoFuture<'_, Vec<u8>> {
+            Box::pin(async move {
+                let resources = self.resources.lock().unwrap();
+                let bytes = resources.get(&(id, index)).ok_or(VideoError::Invalid)?;
+                if bytes.len() as u64 > limit {
+                    return Err(VideoError::Unsupported);
+                }
+                Ok(bytes.clone())
+            })
+        }
+
+        fn remove(&self, id: DownloadId) -> VideoFuture<'_, ()> {
+            Box::pin(async move {
+                self.plans.lock().unwrap().remove(&id);
+                self.resources
+                    .lock()
+                    .unwrap()
+                    .retain(|(job, _), _| *job != id);
+                Ok(())
+            })
+        }
+    }
+
+    struct MemoryWriter {
+        resources: Arc<Mutex<MemoryResources>>,
+        key: (DownloadId, usize),
+        bytes: Vec<u8>,
+    }
+
+    impl ResourceWriter for MemoryWriter {
+        fn write<'a>(&'a mut self, bytes: &'a [u8]) -> VideoFuture<'a, ()> {
+            Box::pin(async move {
+                self.bytes.extend_from_slice(bytes);
+                Ok(())
+            })
+        }
+
+        fn commit(self: Box<Self>) -> VideoFuture<'static, ()> {
+            Box::pin(async move {
+                self.resources.lock().unwrap().insert(self.key, self.bytes);
+                Ok(())
+            })
+        }
+    }
+
     #[tokio::test]
     async fn video_options_only_offer_subtitles_from_their_variant_group() {
-        let directory = tempfile::tempdir().unwrap();
         let engine = VideoEngine::new(
             Arc::new(MediaServer::default()),
             Arc::new(Meter::default()),
-            directory.path().to_path_buf(),
+            Arc::new(MemoryStaging::default()),
         );
         let master = Url::parse("https://example.test/master-with-subtitles").unwrap();
 
@@ -741,7 +854,7 @@ mod tests {
                 ..MediaServer::default()
             }),
             Arc::new(Meter::default()),
-            directory.path().join("stage"),
+            Arc::new(FsVideoStaging::new(directory.path().join("stage"))),
         );
         for (index, path) in ["/subs/playlist", "/direct.vtt"].into_iter().enumerate() {
             let request = VideoRequest {
@@ -774,7 +887,7 @@ mod tests {
                 ..MediaServer::default()
             }),
             Arc::new(Meter::default()),
-            root.join("stage"),
+            Arc::new(FsVideoStaging::new(root.join("stage"))),
         );
         let request = VideoRequest {
             id: DownloadId::from_uuid(uuid::Uuid::nil()),
@@ -820,7 +933,7 @@ mod tests {
         let engine = VideoEngine::new(
             Arc::new(MediaServer::default()),
             Arc::new(Meter::default()),
-            directory.path().join("stage"),
+            Arc::new(FsVideoStaging::new(directory.path().join("stage"))),
         );
         let url = Url::parse("https://example.test/master-with-audio").unwrap();
         let variant = url.join("clear.m3u8").unwrap();
@@ -858,7 +971,7 @@ mod tests {
         let engine = VideoEngine::new(
             Arc::new(MediaServer::default()),
             Arc::new(Meter::default()),
-            directory.path().join("stage"),
+            Arc::new(FsVideoStaging::new(directory.path().join("stage"))),
         );
         let url = Url::parse("https://example.test/master-with-audio").unwrap();
         let variant = url.join("clear.m3u8").unwrap();
@@ -898,11 +1011,10 @@ mod tests {
 
     #[tokio::test]
     async fn paired_variant_cannot_fall_back_to_a_different_child() {
-        let root = tempfile::tempdir().unwrap();
         let engine = VideoEngine::new(
             Arc::new(MediaServer::default()),
             Arc::new(Meter::default()),
-            root.path().join("stage"),
+            Arc::new(MemoryStaging::default()),
         );
         let url = Url::parse("https://example.test/master-with-audio").unwrap();
         let missing = url.join("missing.m3u8").unwrap();
@@ -964,14 +1076,14 @@ mod tests {
 
     #[tokio::test]
     async fn retry_keeps_staged_init_and_rejects_a_wrong_response_range() {
-        let directory = tempfile::tempdir().unwrap();
         let origin = HttpOrigin::parse("https://player.example").unwrap();
         let http = Arc::new(MediaServer {
             required_origin: Some(origin.clone()),
             ..MediaServer::default()
         });
         let meter = Arc::new(Meter::default());
-        let engine = VideoEngine::new(http.clone(), meter.clone(), directory.path().join("stage"));
+        let staging = Arc::new(MemoryStaging::default());
+        let engine = VideoEngine::new(http.clone(), meter.clone(), staging.clone());
         let request = VideoRequest {
             id: DownloadId::from_uuid(uuid::Uuid::nil()),
             url: Url::parse("https://example.test/master").unwrap(),
@@ -980,12 +1092,16 @@ mod tests {
                 origin: Some(origin),
                 ..VideoSource::new(VideoFormat::Hls)
             },
-            output: directory.path().join("video.mp4.part"),
+            output: PathBuf::new(),
             parallelism: 1,
         };
         let cancel = Arc::new(AtomicBool::new(false));
 
         let first = engine.transfer(&request, &cancel, &|_| {}).await;
+        assert_eq!(
+            *staging.resources.lock().unwrap(),
+            HashMap::from([((request.id, 0), b"not fMP4".to_vec())])
+        );
         let retry = engine.transfer(&request, &cancel, &|_| {}).await;
 
         let error = first.unwrap_err();
@@ -1001,11 +1117,10 @@ mod tests {
 
     #[tokio::test]
     async fn only_unique_available_resolutions_are_offered() {
-        let directory = tempfile::tempdir().unwrap();
         let engine = VideoEngine::new(
             Arc::new(MediaServer::default()),
             Arc::new(Meter::default()),
-            directory.path().to_path_buf(),
+            Arc::new(MemoryStaging::default()),
         );
         let url = Url::parse("https://example.test/master").unwrap();
 
@@ -1019,7 +1134,6 @@ mod tests {
 
     #[tokio::test]
     async fn preview_estimates_audio_without_playlist_bitrate() {
-        let directory = tempfile::tempdir().unwrap();
         let origin = HttpOrigin::parse("https://example.test").unwrap();
         let engine = VideoEngine::new(
             Arc::new(MediaServer {
@@ -1027,7 +1141,7 @@ mod tests {
                 ..MediaServer::default()
             }),
             Arc::new(Meter::default()),
-            directory.path().to_path_buf(),
+            Arc::new(MemoryStaging::default()),
         );
         let url = Url::parse("https://example.test/audio.m3u8").unwrap();
 
@@ -1041,11 +1155,10 @@ mod tests {
 
     #[tokio::test]
     async fn preview_estimates_each_variant_without_fetching_media() {
-        let directory = tempfile::tempdir().unwrap();
         let engine = VideoEngine::new(
             Arc::new(MediaServer::default()),
             Arc::new(Meter::default()),
-            directory.path().to_path_buf(),
+            Arc::new(MemoryStaging::default()),
         );
         let url = Url::parse("https://example.test/playlist/1").unwrap();
 
@@ -1075,11 +1188,10 @@ mod tests {
 
     #[tokio::test]
     async fn master_inspection_derives_duration_from_a_variant() {
-        let directory = tempfile::tempdir().unwrap();
         let engine = VideoEngine::new(
             Arc::new(MediaServer::default()),
             Arc::new(Meter::default()),
-            directory.path().to_path_buf(),
+            Arc::new(MemoryStaging::default()),
         );
         let url = Url::parse("https://example.test/playlist/1").unwrap();
 
@@ -1091,7 +1203,6 @@ mod tests {
 
     #[tokio::test]
     async fn dash_inspection_reads_declared_duration_with_browser_origin() {
-        let directory = tempfile::tempdir().unwrap();
         let origin = HttpOrigin::parse("https://player.example").unwrap();
         let engine = VideoEngine::new(
             Arc::new(MediaServer {
@@ -1099,7 +1210,7 @@ mod tests {
                 ..MediaServer::default()
             }),
             Arc::new(Meter::default()),
-            directory.path().to_path_buf(),
+            Arc::new(MemoryStaging::default()),
         );
         let inspector: &dyn ManifestInspector = &engine;
         let url = Url::parse("https://example.test/video.mpd").unwrap();
@@ -1111,11 +1222,10 @@ mod tests {
 
     #[tokio::test]
     async fn hls_inspection_returns_manifest_request_error() {
-        let directory = tempfile::tempdir().unwrap();
         let engine = VideoEngine::new(
             Arc::new(MediaServer::default()),
             Arc::new(Meter::default()),
-            directory.path().to_path_buf(),
+            Arc::new(MemoryStaging::default()),
         );
         let inspector: &dyn ManifestInspector = &engine;
         let url = Url::parse("https://example.test/denied").unwrap();
@@ -1133,7 +1243,6 @@ mod tests {
 
     #[tokio::test]
     async fn protected_preview_requires_the_origin_on_master_and_variant_requests() {
-        let directory = tempfile::tempdir().unwrap();
         let origin = HttpOrigin::parse("https://player.example").unwrap();
         let engine = VideoEngine::new(
             Arc::new(MediaServer {
@@ -1141,7 +1250,7 @@ mod tests {
                 ..MediaServer::default()
             }),
             Arc::new(Meter::default()),
-            directory.path().to_path_buf(),
+            Arc::new(MemoryStaging::default()),
         );
         let url = Url::parse("https://example.test/master").unwrap();
 
@@ -1162,11 +1271,10 @@ mod tests {
 
     #[tokio::test]
     async fn manifest_failure_reports_the_redirected_endpoint_without_its_token() {
-        let directory = tempfile::tempdir().unwrap();
         let engine = VideoEngine::new(
             Arc::new(MediaServer::default()),
             Arc::new(Meter::default()),
-            directory.path().to_path_buf(),
+            Arc::new(MemoryStaging::default()),
         );
         let url = Url::parse("https://example.test/denied?token=secret").unwrap();
 

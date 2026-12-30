@@ -1,4 +1,4 @@
-//! Interfaces for manifest inspection and queued video transfers.
+//! Interfaces for manifest inspection, queued video transfers and staging.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -9,13 +9,46 @@ use std::time::Duration;
 use url::Url;
 
 use super::{
-    HlsPlaylist, VideoEngine, VideoError, VideoFormat, VideoOption, VideoProgress, VideoRequest,
+    HlsPlaylist, Plan, VideoEngine, VideoError, VideoFormat, VideoOption, VideoProgress,
+    VideoRequest,
 };
 use crate::ids::DownloadId;
 use crate::ports::net::HttpOrigin;
 
 /// Asynchronous result of a video operation.
 pub type VideoFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, VideoError>> + Send + 'a>>;
+
+/// Stores resumable media resources for video and segmented subtitle downloads.
+pub trait VideoStaging: Send + Sync {
+    /// Keeps existing checkpoints only if they match the selected plan.
+    fn prepare<'a>(&'a self, id: DownloadId, plan: &'a Plan) -> VideoFuture<'a, ()>;
+
+    /// Returns the byte count of a valid committed resource, if present.
+    fn completed(
+        &self,
+        id: DownloadId,
+        index: usize,
+        expected: Option<u64>,
+    ) -> VideoFuture<'_, Option<u64>>;
+
+    /// Opens a fresh writer without marking the resource complete.
+    fn open(&self, id: DownloadId, index: usize) -> VideoFuture<'_, Box<dyn ResourceWriter>>;
+
+    /// Reads one committed resource, rejecting it if it exceeds the byte limit.
+    fn read(&self, id: DownloadId, index: usize, limit: u64) -> VideoFuture<'_, Vec<u8>>;
+
+    /// Removes all staging for one download.
+    fn remove(&self, id: DownloadId) -> VideoFuture<'_, ()>;
+}
+
+/// Writes one resource that is only reusable after a successful commit.
+pub trait ResourceWriter: Send {
+    /// Appends a paced chunk to the incomplete resource.
+    fn write<'a>(&'a mut self, bytes: &'a [u8]) -> VideoFuture<'a, ()>;
+
+    /// Publishes the finished resource as a durable checkpoint.
+    fn commit(self: Box<Self>) -> VideoFuture<'static, ()>;
+}
 
 /// Reads manifest metadata without queueing a download.
 pub trait ManifestInspector: Send + Sync {

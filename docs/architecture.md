@@ -234,7 +234,7 @@ A segmented download writes one JSON state file per download, named by download 
 
 The storage validates saved ranges against the `.part` file before resuming. Missing or corrupt segment state cannot recover segment offsets. Single-stream downloads do not use segment files. With a known total and range support or a strong ETag, the resume offset comes from the `.part` file length if it is below the total size.
 
-A video saves its selected track layout with individually synced resources in its staging directory. Pause, cancellation and retry keep this staging. A retry reuses complete resources only when the selected layout still matches. Publishing the MP4 or removing the queue entry clears staging.
+The video staging adapter saves the selected track layout and syncs each resource before publishing its checkpoint. Pause, cancellation and retry keep this staging. A retry reuses complete resources only when the selected layout still matches. Publishing the MP4 or removing the queue entry clears staging.
 
 ## Logging
 

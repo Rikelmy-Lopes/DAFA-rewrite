@@ -23,7 +23,7 @@ use crate::features::downloads::ports::{
 };
 use crate::features::downloads::test_storage::{self, StorageHooks, StorageOperation};
 use crate::features::video_downloads::{
-    VideoEngine, VideoError, VideoFormat, VideoFuture, VideoProgress, VideoRequest,
+    FsVideoStaging, VideoEngine, VideoError, VideoFormat, VideoFuture, VideoProgress, VideoRequest,
 };
 use crate::ports::fs::StorageError;
 use crate::ports::net::{
@@ -474,7 +474,7 @@ fn make_fixture(
         Arc::new(VideoEngine::new(
             Arc::clone(&http_port),
             bandwidth.clone(),
-            PathBuf::from("video-segments"),
+            Arc::new(FsVideoStaging::new(PathBuf::from("video-segments"))),
         ))
     };
     let ports = DownloadsPorts {

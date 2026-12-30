@@ -20,19 +20,20 @@ use tokio::fs;
 
 use super::keys::{Clock, Keys};
 use super::manifest::{cancelled, check_cancel};
-use super::staging::{Staging, MAX_RESOURCE_BYTES};
-use super::{Plan, Track, VideoError};
+use super::{Plan, Track, VideoError, VideoStaging, MAX_RESOURCE_BYTES};
 use crate::dispatch::BoxFuture;
+use crate::ids::DownloadId;
 
 pub(super) async fn write_mp4(
     plan: &Plan,
-    staged: &Staging,
+    staging: Arc<dyn VideoStaging>,
+    id: DownloadId,
     output: &Path,
     cancel: &Arc<AtomicBool>,
     keys: Keys,
 ) -> Result<u64, VideoError> {
     check_cancel(cancel)?;
-    let (source, primary, audio) = LocalSource::new(plan, staged, &keys)?;
+    let (source, primary, audio) = LocalSource::new(plan, staging, id, &keys)?;
     let requires_audio = audio.is_some();
     let prepared = if keys.is_empty() {
         prepare_clear(source, primary, audio, cancel).await?
@@ -207,33 +208,41 @@ impl hls_transmux::CancelToken for MuxCancel {
     }
 }
 
-#[derive(Debug)]
 struct LocalSource {
+    staging: Arc<dyn VideoStaging>,
+    id: DownloadId,
     playlists: HashMap<PathBuf, String>,
-    resources: HashMap<PathBuf, Option<[u8; 4]>>,
+    resources: HashMap<PathBuf, (usize, Option<[u8; 4]>)>,
+}
+
+impl std::fmt::Debug for LocalSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LocalSource")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl LocalSource {
     fn new(
         plan: &Plan,
-        staged: &Staging,
+        staging: Arc<dyn VideoStaging>,
+        id: DownloadId,
         keys: &Keys,
     ) -> Result<(Self, PathBuf, Option<PathBuf>), VideoError> {
-        let primary = staged.dir.join("video.m3u8");
+        // The muxer resolves playlist-relative names; these paths never touch disk.
+        let primary = PathBuf::from("video.m3u8");
         let mut source = Self {
+            staging,
+            id,
             playlists: HashMap::new(),
             resources: HashMap::new(),
         };
-        source.add_track(staged, primary.clone(), &plan.video, 0, keys)?;
+        source.add_track(primary.clone(), &plan.video, 0, keys)?;
         let audio = if let Some(audio) = &plan.audio {
-            let path = staged.dir.join("audio.m3u8");
-            source.add_track(
-                staged,
-                path.clone(),
-                audio,
-                plan.video.resources().count(),
-                keys,
-            )?;
+            let path = PathBuf::from("audio.m3u8");
+            source.add_track(path.clone(), audio, plan.video.resources().count(), keys)?;
             Some(path)
         } else {
             None
@@ -243,7 +252,6 @@ impl LocalSource {
 
     fn add_track(
         &mut self,
-        staged: &Staging,
         playlist: PathBuf,
         track: &Track,
         first: usize,
@@ -258,14 +266,19 @@ impl LocalSource {
         let mut body = format!("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:{maximum}\n#EXT-X-PLAYLIST-TYPE:VOD\n");
         let has_init = track.init.is_some();
         if has_init {
-            self.resources.insert(staged.path(first), Some(*b"moov"));
+            self.resources.insert(
+                PathBuf::from(format!("{first}.media")),
+                (first, Some(*b"moov")),
+            );
             writeln!(body, "#EXT-X-MAP:URI=\"{first}.media\"").map_err(format_error)?;
         }
         let mut previous_key = None;
         for (index, segment) in track.segments.iter().enumerate() {
             let index = first + index + usize::from(has_init);
-            self.resources
-                .insert(staged.path(index), has_init.then_some(*b"moof"));
+            self.resources.insert(
+                PathBuf::from(format!("{index}.media")),
+                (index, has_init.then_some(*b"moof")),
+            );
             if segment.key.as_ref() != previous_key {
                 if let Some(key) = &segment.key {
                     let id = keys.id(&key.url)?;
@@ -323,14 +336,21 @@ impl Source for LocalSource {
             let SourceLocation::File(path) = location else {
                 return Err(hls_transmux::Error::invalid("expected a staged segment"));
             };
-            let expected = self
+            let (index, expected) = self
                 .resources
                 .get(path)
                 .ok_or_else(|| hls_transmux::Error::invalid("unknown staged segment"))?;
-            if range.is_some() || fs::metadata(path).await?.len() > MAX_RESOURCE_BYTES {
+            if range.is_some() {
                 return Err(hls_transmux::Error::invalid("invalid staged segment"));
             }
-            let bytes = fs::read(path).await?;
+            let bytes = self
+                .staging
+                .read(self.id, *index, MAX_RESOURCE_BYTES)
+                .await
+                .map_err(|error| match error {
+                    VideoError::Storage(error) => hls_transmux::Error::Io(error),
+                    _ => hls_transmux::Error::invalid("invalid staged segment"),
+                })?;
             if expected
                 .as_ref()
                 .is_some_and(|expected| !contains_box(&bytes, expected))
@@ -374,16 +394,11 @@ fn contains_box(mut bytes: &[u8], expected: &[u8; 4]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::features::video_downloads::{MediaSegment, Resource};
-    use crate::ids::DownloadId;
+    use crate::features::video_downloads::{FsVideoStaging, MediaSegment, Resource};
 
     #[test]
     fn staged_playlist_duration_can_be_read_by_the_muxer() {
-        let staged = Staging::new(
-            Path::new("staging"),
-            DownloadId::from_uuid(uuid::Uuid::nil()),
-        );
-        let playlist = staged.dir.join("audio.m3u8");
+        let playlist = PathBuf::from("audio.m3u8");
         let track = Track {
             init: None,
             segments: vec![MediaSegment {
@@ -396,11 +411,13 @@ mod tests {
             }],
         };
         let mut source = LocalSource {
+            staging: Arc::new(FsVideoStaging::new(PathBuf::new())),
+            id: DownloadId::from_uuid(uuid::Uuid::nil()),
             playlists: HashMap::new(),
             resources: HashMap::new(),
         };
         source
-            .add_track(&staged, playlist.clone(), &track, 0, &Keys::default())
+            .add_track(playlist.clone(), &track, 0, &Keys::default())
             .unwrap();
         let content = source.playlists.remove(&playlist).unwrap();
 
