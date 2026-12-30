@@ -1,6 +1,8 @@
 //! Concurrent segmented transfer with offset writes.
 
-use std::collections::{HashMap, VecDeque};
+mod launch_policy;
+
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -8,6 +10,7 @@ use std::time::Duration;
 
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use url::Url;
 
 use crate::features::downloads::model::segment::{Segment, SegmentStatus};
@@ -17,6 +20,8 @@ use crate::features::downloads::transfer::{
 use crate::ids::DownloadId;
 use crate::ports::fs::{StorageError, StoragePort};
 use crate::ports::net::{ByteRange, HttpError, HttpPort, Representation};
+
+use self::launch_policy::{LaunchDecision, LaunchPolicy};
 
 /// Default pause after a rate-limited segment before retrying queued work.
 pub const DEFAULT_RATE_LIMIT_BACKOFF: Duration = Duration::from_millis(250);
@@ -168,29 +173,6 @@ impl Context {
     }
 }
 
-fn rate_limit_retry(
-    concurrency: &SharedConcurrency,
-    retries_at_min: &mut HashMap<u32, (u64, u32)>,
-    segment: &Segment,
-    max_retries: u32,
-) -> Result<u32, TransferError> {
-    let previous = concurrency.current();
-    let next = concurrency.reduce();
-    if previous <= 1 {
-        let count = retries_at_min
-            .entry(segment.index)
-            .or_insert((segment.offset, 0));
-        if count.0 != segment.offset {
-            *count = (segment.offset, 0);
-        }
-        count.1 = count.1.saturating_add(1);
-        if count.1 > max_retries {
-            return Err(TransferError::Http(HttpError::Status(429)));
-        }
-    }
-    Ok(next)
-}
-
 /// Downloads segments with a dynamic concurrency limit and writes each chunk
 /// at its offset.
 ///
@@ -265,9 +247,11 @@ pub async fn run(
     });
     let mut active: JoinSet<SegmentOutcome> = JoinSet::new();
     concurrency.set_running(0);
-    let mut hold_new_launches = false;
-    let mut launch_after: Option<tokio::time::Instant> = None;
-    let mut retries_at_min: HashMap<u32, (u64, u32)> = HashMap::new();
+    let mut launch = LaunchPolicy::new(
+        &concurrency,
+        rate_limit_backoff,
+        max_rate_limit_retries_at_min,
+    );
     let period = checkpoint_interval.max(Duration::from_millis(1));
     let mut ticker = tokio::time::interval(period);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -278,38 +262,28 @@ pub async fn run(
             failure = Some(TransferError::Cancelled);
             break;
         }
-        if hold_new_launches && active.is_empty() {
-            hold_new_launches = false;
-        }
-        let due = launch_after.is_none_or(|at| tokio::time::Instant::now() >= at);
-        if !hold_new_launches && due {
-            launch_after = None;
-            let limit = concurrency.current().max(1) as usize;
-            while active.len() < limit {
-                let Some(segment) = pending.pop_front() else {
-                    break;
-                };
-                concurrency.segment_started();
-                active.spawn(Arc::clone(&context).run_segment(segment));
-            }
-        }
         if active.is_empty() && pending.is_empty() {
             break;
         }
-        if active.is_empty() {
-            if let Some(at) = launch_after {
-                match cancellable(tokio::time::sleep_until(at), cancel.as_ref()).await {
-                    Ok(()) => {
-                        launch_after = None;
-                        continue;
-                    }
-                    Err(error) => {
-                        failure = Some(error);
+        match launch.decision(Instant::now(), active.len()) {
+            LaunchDecision::Start(slots) => {
+                for _ in 0..slots {
+                    let Some(segment) = pending.pop_front() else {
                         break;
-                    }
+                    };
+                    concurrency.segment_started();
+                    active.spawn(Arc::clone(&context).run_segment(segment));
                 }
             }
-            continue;
+            LaunchDecision::WaitForCompletion => {}
+            LaunchDecision::WaitUntil(at) => {
+                if let Err(error) = cancellable(tokio::time::sleep_until(at), cancel.as_ref()).await
+                {
+                    failure = Some(error);
+                    break;
+                }
+                continue;
+            }
         }
         tokio::select! {
             _ = ticker.tick() => checkpoint.flush_best_effort(&storage, &destination).await,
@@ -320,18 +294,13 @@ pub async fn run(
                 match result {
                     None => {}
                     Some(Ok(SegmentOutcome::Done(segment))) => {
-                        retries_at_min.remove(&segment.index);
+                        launch.completed(segment.index);
                         checkpoint.record(&segment);
                         finished.push(segment);
                     }
                     Some(Ok(SegmentOutcome::RateLimited(segment))) => {
                         checkpoint.record(&segment);
-                        let next = match rate_limit_retry(
-                            &concurrency,
-                            &mut retries_at_min,
-                            &segment,
-                            max_rate_limit_retries_at_min,
-                        ) {
+                        let next = match launch.rate_limited(Instant::now(), &segment) {
                             Ok(next) => next,
                             Err(error) => {
                                 failure = Some(error);
@@ -339,9 +308,6 @@ pub async fn run(
                             }
                         };
                         pending.push_back(segment);
-                        hold_new_launches = true;
-                        launch_after =
-                            Some(tokio::time::Instant::now() + rate_limit_backoff);
                         tracing::warn!(
                             id = %context.id,
                             segment = %segment.index,
@@ -478,35 +444,6 @@ impl Context {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn reducing_to_one_does_not_spend_a_retry() {
-        let concurrency = SharedConcurrency::new(2);
-        let mut retries = HashMap::new();
-        let segment = Segment::new(0, ByteRange::new(0, 10));
-
-        assert_eq!(
-            rate_limit_retry(&concurrency, &mut retries, &segment, 0).unwrap(),
-            1
-        );
-        assert!(retries.is_empty());
-    }
-
-    #[test]
-    fn rate_limit_retry_budget_resets_when_offset_changes() {
-        let concurrency = SharedConcurrency::new(1);
-        let mut retries = HashMap::new();
-        let mut segment = Segment::new(0, ByteRange::new(0, 10));
-
-        rate_limit_retry(&concurrency, &mut retries, &segment, 1).unwrap();
-        assert!(matches!(
-            rate_limit_retry(&concurrency, &mut retries, &segment, 1),
-            Err(TransferError::Http(HttpError::Status(429)))
-        ));
-
-        segment.offset += 1;
-        assert!(rate_limit_retry(&concurrency, &mut retries, &segment, 1).is_ok());
-    }
 
     #[derive(Default)]
     struct RecordingSink {
