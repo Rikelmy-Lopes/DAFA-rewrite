@@ -7,8 +7,9 @@ mod manifests;
 mod results;
 mod subtitle_json;
 
+pub use crate::file_extensions::FileKind;
 pub use crate::manifest_format::VideoFormat as ManifestKind;
-pub use file_kind::{file_kind, FileKind};
+pub use file_kind::file_kind;
 pub use frame_targets::FrameTargets;
 pub use inspections::{InspectionRequest, ManifestInspection};
 pub use manifests::{CaptureId, ManifestCapture, ManifestCaptureGap};

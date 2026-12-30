@@ -2,24 +2,7 @@
 
 use url::Url;
 
-/// Broad file type inferred from a result URL.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FileKind {
-    /// File with no recognized type.
-    File,
-    /// Plain text.
-    Text,
-    /// Document, spreadsheet, presentation, or ebook.
-    Document,
-    /// Compressed archive.
-    Archive,
-    /// Image.
-    Image,
-    /// Video or stream manifest.
-    Video,
-    /// Audio recording.
-    Audio,
-}
+use crate::file_extensions::{extension_kind, FileKind};
 
 /// Infers a file type from the URL path without inspecting the server response.
 #[must_use]
@@ -36,24 +19,25 @@ pub fn file_kind(url: &str) -> FileKind {
     let Some((_, extension)) = name.rsplit_once('.') else {
         return FileKind::File;
     };
-    match extension.to_ascii_lowercase().as_str() {
-        "txt" | "log" | "md" | "vtt" | "srt" => FileKind::Text,
-        "pdf" | "doc" | "docx" | "odt" | "rtf" | "xls" | "xlsx" | "ods" | "csv" | "ppt"
-        | "pptx" | "odp" | "epub" | "mobi" => FileKind::Document,
-        "7z" | "arj" | "bz2" | "cab" | "gz" | "lz" | "lz4" | "lzma" | "rar" | "tar" | "tbz2"
-        | "tgz" | "txz" | "tzst" | "xz" | "zip" | "zst" => FileKind::Archive,
-        "avif" | "bmp" | "gif" | "ico" | "jpeg" | "jpg" | "png" | "svg" | "webp" => FileKind::Image,
-        "3g2" | "3gp" | "asf" | "avi" | "divx" | "f4v" | "flv" | "m2ts" | "m3u8" | "m4v"
-        | "mkv" | "mov" | "mp4" | "mpd" | "mpeg" | "mpg" | "mts" | "ogv" | "rm" | "rmvb" | "ts"
-        | "vob" | "webm" | "wmv" => FileKind::Video,
-        "aac" | "flac" | "m4a" | "mp3" | "ogg" | "opus" | "wav" | "wma" => FileKind::Audio,
-        _ => FileKind::File,
-    }
+    extension_kind(extension).unwrap_or(FileKind::File)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{file_kind, FileKind};
+    use crate::file_extensions::LinkFilter;
+
+    #[test]
+    fn classifies_every_shared_video_extension() {
+        for extension in LinkFilter::Video.extensions() {
+            let url = format!(
+                "https://example.test/media.{}?download=1#preview",
+                extension.to_ascii_uppercase()
+            );
+
+            assert_eq!(file_kind(&url), FileKind::Video, "{url}");
+        }
+    }
 
     #[test]
     fn identifies_types_from_url_paths() {
@@ -70,6 +54,8 @@ mod tests {
             ("https://example.test/image.PNG", FileKind::Image),
             ("https://example.test/stream.m3u8", FileKind::Video),
             ("https://example.test/sound.mp3", FileKind::Audio),
+            ("https://example.test/captions.srt", FileKind::Text),
+            ("https://example.test/installer.exe", FileKind::File),
             ("https://example.test/unknown", FileKind::File),
             ("https://example.test/path/", FileKind::File),
             ("not a url", FileKind::File),

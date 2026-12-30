@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use dafa_core::features::file_finder::{DocumentFiles, ScanId, MAX_DOCUMENTS};
 use dafa_core::features::settings::model::FileFinderSettings;
+use dafa_core::file_extensions::LinkFilter;
 use serde::Deserialize;
 
 const COLLECTOR: &str = include_str!("file_scan.js");
@@ -120,16 +121,25 @@ impl ScriptOptions {
     }
 }
 
+fn collector_script() -> String {
+    let files = LinkFilter::Download
+        .extensions()
+        .collect::<Vec<_>>()
+        .join("|");
+    let videos = LinkFilter::Video.extensions().collect::<Vec<_>>().join("|");
+    format!(r"{COLLECTOR}(/\.(?:{files})$/i, /\.(?:{videos})$/i)")
+}
+
 #[cfg(target_os = "windows")]
 pub(super) fn initialization_script(binding: &str) -> String {
     // A private lexical binding cannot be discovered by enumerating window properties.
     // If WebView2 skipped initialization, the native evaluation fails to resolve it.
-    format!("const {binding} = {COLLECTOR};")
+    format!("const {binding} = {};", collector_script())
 }
 
 #[cfg(target_os = "linux")]
 pub(super) fn isolated_script(options: &ScriptOptions) -> String {
-    options.script(options.depth, COLLECTOR, true)
+    options.script(options.depth, &collector_script(), true)
 }
 
 // Keep these bits in sync with file_scan.js.
@@ -260,43 +270,4 @@ pub(super) struct ScanReplies {
     pub(super) id: ScanId,
     pub(super) accepted: Instant,
     pub(super) slots: Vec<ReplySlot>,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::COLLECTOR;
-
-    #[test]
-    fn collector_matches_video_and_downloadable_extensions() {
-        let file_extensions = pattern_extensions("const filePattern = /\\.(?:");
-        let video_extensions = pattern_extensions("const videoPattern = /\\.(?:");
-
-        for extension in [
-            "exe", "zip", "iso", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods",
-            "odp", "txt", "csv", "rtf", "mp3", "m4a", "aac", "flac", "wav", "ogg", "opus", "wma",
-        ] {
-            assert!(
-                file_extensions.contains(&extension),
-                "missing file extension {extension}"
-            );
-        }
-        for extension in ["mp4", "mkv", "webm", "mov", "avi", "wmv", "flv"] {
-            assert!(
-                video_extensions.contains(&extension),
-                "missing video extension {extension}"
-            );
-        }
-        assert!(!file_extensions.contains(&"mp4"));
-        assert!(!file_extensions.contains(&"mkv"));
-        assert!(!video_extensions.contains(&"zip"));
-        assert!(!file_extensions.contains(&"html"));
-    }
-
-    fn pattern_extensions(prefix: &str) -> Vec<&'static str> {
-        COLLECTOR
-            .split_once(prefix)
-            .and_then(|(_, rest)| rest.split_once(")$/i;"))
-            .map(|(extensions, _)| extensions.split('|').collect())
-            .expect("collector file pattern")
-    }
 }

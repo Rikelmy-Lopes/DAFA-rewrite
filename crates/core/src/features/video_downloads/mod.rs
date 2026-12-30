@@ -14,6 +14,7 @@ mod subtitles;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::file_extensions::{extension_kind, FileKind};
 use crate::logging::redact_url;
 use crate::ports::net::{ByteRange, HttpError, HttpOrigin};
 
@@ -161,19 +162,13 @@ impl VideoOption {
 /// Returns whether a URL path has a recognized video file or manifest extension.
 #[must_use]
 pub fn is_video_url(url: &str) -> bool {
-    const EXTENSIONS: &[&str] = &[
-        "3g2", "3gp", "asf", "avi", "divx", "f4v", "flv", "m2ts", "m3u8", "m4v", "mkv", "mov",
-        "mp4", "mpd", "mpeg", "mpg", "mts", "ogv", "rm", "rmvb", "ts", "vob", "webm", "wmv",
-    ];
     let Ok(url) = Url::parse(url) else {
         return false;
     };
     let Some((_, extension)) = url.path().rsplit_once('.') else {
         return false;
     };
-    EXTENSIONS
-        .iter()
-        .any(|candidate| extension.eq_ignore_ascii_case(candidate))
+    extension_kind(extension) == Some(FileKind::Video)
 }
 
 /// Why the video could not be prepared or transferred.
@@ -393,6 +388,7 @@ fn supported_codecs(codecs: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::file_extensions::LinkFilter;
 
     #[test]
     fn only_hls_video_supports_companion_subtitles() {
@@ -408,9 +404,25 @@ mod tests {
 
     #[test]
     fn recognizes_video_file_and_manifest_urls() {
-        assert!(is_video_url("https://example.test/movie.mp4?token=secret"));
-        assert!(is_video_url("https://example.test/stream.M3U8"));
-        assert!(!is_video_url("https://example.test/archive.zip"));
-        assert!(!is_video_url("not a url"));
+        for extension in LinkFilter::Video.extensions() {
+            let url = format!(
+                "https://example.test/media.{}?download=1#preview",
+                extension.to_ascii_uppercase()
+            );
+
+            assert!(is_video_url(&url), "{url}");
+        }
+    }
+
+    #[test]
+    fn excludes_non_video_paths_and_invalid_urls() {
+        for url in [
+            "https://example.test/archive.zip",
+            "https://example.test/index.html?name=movie.mp4",
+            "https://example.test/movie.mp4/child",
+            "not a url",
+        ] {
+            assert!(!is_video_url(url), "{url}");
+        }
     }
 }

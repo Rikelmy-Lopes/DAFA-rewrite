@@ -9,6 +9,7 @@
 
 pub mod clock;
 pub mod dispatch;
+pub mod file_extensions;
 mod http_url;
 pub mod i18n;
 pub mod ids;
