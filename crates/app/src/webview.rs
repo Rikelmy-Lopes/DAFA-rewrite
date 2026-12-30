@@ -239,6 +239,11 @@ impl BrowserWebView {
         self.view.load_url(url).map_err(|error| error.to_string())
     }
 
+    /// Clears retained network media for the current page.
+    pub fn clear_file_capture(&self) {
+        self.manifests.borrow_mut().clear();
+    }
+
     /// Starts native scan work and reports whether the adapter accepted it.
     pub fn find_files(&mut self, scan: &mut FileScan, id: ScanId, settings: FileFinderSettings) {
         if self.document.is_busy() {

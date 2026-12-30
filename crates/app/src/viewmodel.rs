@@ -133,6 +133,8 @@ pub enum BrowserCommand {
     Forward,
     /// Reload the current page.
     Reload,
+    /// Clear the browser's retained network media.
+    ClearFileFinder,
     /// Read the document title of a loaded page.
     FetchTitle(String),
     /// Return keyboard focus to the parent window.

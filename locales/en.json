@@ -128,6 +128,7 @@
   "browser.find_files.dash_manifest": "DASH manifest (file only)",
   "browser.find_files.duration_value": "Duration: {duration}",
   "browser.find_files.failed": "This page could not be scanned.",
+  "browser.find_files.clear": "Clear results",
   "browser.find_files.close": "Close",
   "browser.url.placeholder": "Enter an address",
   "browser.webview_disabled": "The embedded browser is disabled in Settings.",

@@ -349,18 +349,38 @@ mod tests {
     }
 
     #[test]
-    fn removes_published_manifests_on_filter_change_or_navigation() {
+    fn videos_filter_hides_captured_media_until_reenabled() {
         let mut scan = FileScan::default();
         let mut capture = capture();
         let url = "https://example.test/live.mpd";
-        capture.observe(capture.document().unwrap(), url, "");
+        let subtitle = "https://example.test/sub.vtt";
+        let document = capture.document().unwrap();
+        capture.observe(document, url, "");
+        capture.observe_json(
+            document,
+            "https://example.test/api",
+            br#"["https://example.test/sub.vtt"]"#,
+            None,
+        );
         scan.sync_manifests(&capture);
         assert_eq!(scan.results().unwrap().urls, [url]);
+        assert!(scan.subtitle_results().contains_key(subtitle));
 
         capture.set_enabled(false);
         scan.sync_manifests(&capture);
         assert!(scan.results().is_none());
+        assert!(scan.subtitle_results().is_empty());
         capture.set_enabled(true);
+        scan.sync_manifests(&capture);
+        assert_eq!(scan.results().unwrap().urls, [url]);
+        assert!(scan.subtitle_results().contains_key(subtitle));
+    }
+
+    #[test]
+    fn navigation_removes_published_manifests() {
+        let mut scan = FileScan::default();
+        let mut capture = capture();
+        let url = "https://example.test/live.mpd";
         capture.observe(capture.document().unwrap(), url, "");
         scan.sync_manifests(&capture);
         assert_eq!(scan.results().unwrap().urls, [url]);
@@ -369,6 +389,40 @@ mod tests {
         scan.reset();
         scan.sync_manifests(&capture);
         assert!(scan.results().is_none());
+    }
+
+    #[test]
+    fn clearing_results_discards_pending_work_and_accepts_fresh_network_media() {
+        let now = Instant::now();
+        let mut scan = FileScan::default();
+        let mut capture = capture();
+        let document = capture.document().unwrap();
+        let old = "https://example.test/old.mpd";
+        capture.observe(document, old, "");
+        capture.observe_json(
+            document,
+            "https://example.test/api",
+            br#"["https://example.test/sub.vtt"]"#,
+            None,
+        );
+        let id = start(&mut scan, now, 1);
+        scan.sync_manifests(&capture);
+
+        scan.reset();
+        capture.clear();
+        scan.reply(id, 0, now, files("https://example.test/stale.png"));
+        capture.observe(document, old, "");
+        scan.advance(now);
+        scan.sync_manifests(&capture);
+
+        assert!(scan.results().is_none());
+        assert!(scan.subtitle_results().is_empty());
+        assert!(scan.next(now + REFRESH_INTERVAL).is_none());
+
+        let fresh = "https://example.test/fresh.mpd";
+        capture.observe(capture.document().unwrap(), fresh, "");
+        scan.sync_manifests(&capture);
+        assert_eq!(scan.results().unwrap().urls, [fresh]);
     }
 
     #[test]

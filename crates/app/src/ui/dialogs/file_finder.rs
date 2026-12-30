@@ -20,20 +20,32 @@ pub fn show(ui: &mut egui::Ui, view_model: &mut ViewModel) {
     let close = egui::Panel::bottom("file-finder-footer")
         .resizable(false)
         .show(ui, |ui| {
-            ui.button(view_model.translate("browser.find_files.close"))
-                .clicked()
+            ui.horizontal(|ui| {
+                let close = ui
+                    .button(view_model.translate("browser.find_files.close"))
+                    .clicked();
+                if ui
+                    .button(view_model.translate("browser.find_files.clear"))
+                    .clicked()
+                {
+                    view_model.clear_file_finder();
+                    ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+                }
+                close
+            })
+            .inner
         })
         .inner;
     let mut settings = view_model.file_finder_settings();
     let selected = egui::CentralPanel::default()
         .show(ui, |ui| {
             show_filters(ui, view_model, &mut settings);
+            view_model.set_file_finder_settings(settings);
             ui.separator();
             show_results(ui, view_model)
         })
         .inner;
 
-    view_model.set_file_finder_settings(settings);
     if let Some(url) = selected {
         view_model.download_found_file(url);
     } else if close

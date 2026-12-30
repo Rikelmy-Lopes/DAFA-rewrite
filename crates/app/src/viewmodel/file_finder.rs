@@ -14,7 +14,7 @@ use dafa_core::features::settings::model::FileFinderSettings;
 use dafa_core::features::video_downloads::{HlsRole, SubtitleOption};
 use tokio::{runtime::Handle, task::JoinSet};
 
-use super::ViewModel;
+use super::{BrowserCommand, ViewModel};
 
 type InspectionTask = (InspectionRequest, Option<ManifestInspection>);
 
@@ -107,6 +107,12 @@ impl ViewModel {
     /// Closes the file finder.
     pub fn close_file_finder(&mut self) {
         self.browser.finder.open = false;
+    }
+
+    /// Clears scanned files and queues a reset of the native network capture.
+    pub fn clear_file_finder(&mut self) {
+        self.browser.finder.reset();
+        self.browser.commands.push(BrowserCommand::ClearFileFinder);
     }
 
     /// Returns whether the file finder window is shown.

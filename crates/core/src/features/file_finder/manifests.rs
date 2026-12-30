@@ -83,11 +83,12 @@ pub struct ManifestCapture {
 }
 
 impl ManifestCapture {
-    /// Starts or stops collection when the Videos filter changes.
+    /// Pauses or resumes collection without discarding results for the document.
     pub fn set_enabled(&mut self, enabled: bool) {
         if self.enabled != enabled {
             self.enabled = enabled;
-            self.clear();
+            self.id = self.id.wrapping_add(1);
+            self.changed();
         }
     }
 
@@ -256,7 +257,8 @@ impl ManifestCapture {
         self.gap
     }
 
-    fn clear(&mut self) {
+    /// Drops retained results and rejects observations from before the clear.
+    pub fn clear(&mut self) {
         self.id = self.id.wrapping_add(1);
         self.manifests.clear();
         self.json_subtitles.clear();

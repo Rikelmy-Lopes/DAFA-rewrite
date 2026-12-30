@@ -139,6 +139,10 @@ pub fn apply_browser_commands(webview: &mut Option<BrowserWebView>, commands: Ve
             BrowserCommand::Back => webview.back(),
             BrowserCommand::Forward => webview.forward(),
             BrowserCommand::Reload => webview.reload(),
+            BrowserCommand::ClearFileFinder => {
+                webview.clear_file_capture();
+                Ok(())
+            }
             BrowserCommand::FetchTitle(url) => webview.fetch_title(&url),
             BrowserCommand::FocusParent => {
                 webview.focus_parent();

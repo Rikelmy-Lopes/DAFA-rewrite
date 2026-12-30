@@ -266,6 +266,7 @@ mod tests {
             "browser.find_files.hls_subtitles",
             "browser.find_files.duration_value",
             "browser.find_files.failed",
+            "browser.find_files.clear",
             "browser.find_files.close",
         ] {
             assert!(catalog.translate(key).is_ok(), "missing key: {key}");
