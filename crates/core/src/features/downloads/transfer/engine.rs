@@ -29,13 +29,13 @@ const DEFAULT_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Bounded retry policy with exponential backoff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RetryPolicy {
+struct RetryPolicy {
     /// Maximum number of attempts, including the first.
-    pub max_attempts: u32,
+    max_attempts: u32,
     /// Backoff before the second attempt.
-    pub initial_backoff: Duration,
+    initial_backoff: Duration,
     /// Upper bound for backoff.
-    pub max_backoff: Duration,
+    max_backoff: Duration,
 }
 
 impl Default for RetryPolicy {
@@ -51,7 +51,7 @@ impl Default for RetryPolicy {
 impl RetryPolicy {
     /// Returns the backoff before attempt `attempt`, counting from one.
     #[must_use]
-    pub fn backoff_for(&self, attempt: u32) -> Duration {
+    fn backoff_for(&self, attempt: u32) -> Duration {
         let exponent = attempt.saturating_sub(2).min(16);
         self.initial_backoff
             .saturating_mul(1_u32 << exponent)
@@ -105,7 +105,6 @@ pub struct TransferEngine {
     progress_interval: time::Duration,
     retry: RetryPolicy,
     checkpoint: Option<Arc<dyn SegmentCheckpoint>>,
-    checkpoint_interval: Duration,
     resume: Option<Arc<dyn ResumeSource>>,
     pacing: Option<Arc<dyn Pacing>>,
     rate_limit_backoff: Duration,
@@ -138,7 +137,6 @@ impl TransferEngine {
             progress_interval: DEFAULT_PROGRESS_INTERVAL,
             retry: RetryPolicy::default(),
             checkpoint: None,
-            checkpoint_interval: DEFAULT_CHECKPOINT_INTERVAL,
             resume: None,
             pacing: None,
             rate_limit_backoff: segmented::DEFAULT_RATE_LIMIT_BACKOFF,
@@ -160,13 +158,6 @@ impl TransferEngine {
         self
     }
 
-    /// Replaces the interval between periodic segment checkpoint saves.
-    #[must_use]
-    pub fn with_checkpoint_interval(mut self, interval: Duration) -> Self {
-        self.checkpoint_interval = interval;
-        self
-    }
-
     /// Attaches the bandwidth pacer used before each chunk is written.
     #[must_use]
     pub fn with_pacing(mut self, pacing: Arc<dyn Pacing>) -> Self {
@@ -176,28 +167,32 @@ impl TransferEngine {
 
     /// Replaces the retry policy.
     #[must_use]
-    pub fn with_retry(mut self, retry: RetryPolicy) -> Self {
+    #[cfg(test)]
+    fn with_retry(mut self, retry: RetryPolicy) -> Self {
         self.retry = retry;
         self
     }
 
     /// Replaces the pause after a rate limit before retrying queued segments.
     #[must_use]
-    pub fn with_rate_limit_backoff(mut self, backoff: Duration) -> Self {
+    #[cfg(test)]
+    fn with_rate_limit_backoff(mut self, backoff: Duration) -> Self {
         self.rate_limit_backoff = backoff;
         self
     }
 
     /// Replaces the retry bound once the concurrency limit reached one.
     #[must_use]
-    pub fn with_rate_limit_retries_at_min(mut self, retries: u32) -> Self {
+    #[cfg(test)]
+    fn with_rate_limit_retries_at_min(mut self, retries: u32) -> Self {
         self.max_rate_limit_retries_at_min = retries;
         self
     }
 
     /// Replaces the progress coalescing interval.
     #[must_use]
-    pub fn with_progress_interval(mut self, interval: time::Duration) -> Self {
+    #[cfg(test)]
+    fn with_progress_interval(mut self, interval: time::Duration) -> Self {
         self.progress_interval = interval;
         self
     }
@@ -207,7 +202,8 @@ impl TransferEngine {
     /// # Errors
     ///
     /// Returns [`TransferError`] when the transfer fails or is cancelled.
-    pub async fn transfer(
+    #[cfg(test)]
+    async fn transfer(
         &self,
         request: &TransferRequest,
         cancel: Arc<AtomicBool>,
@@ -418,7 +414,7 @@ impl TransferEngine {
             segmented::SegmentOptions {
                 checkpoint: self.checkpoint.clone(),
                 pacing: self.pacing.clone(),
-                checkpoint_interval: self.checkpoint_interval,
+                checkpoint_interval: DEFAULT_CHECKPOINT_INTERVAL,
                 concurrency: Arc::clone(&request.concurrency),
                 rate_limit_backoff: self.rate_limit_backoff,
                 max_rate_limit_retries_at_min: self.max_rate_limit_retries_at_min,

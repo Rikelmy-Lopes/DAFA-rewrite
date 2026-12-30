@@ -1,8 +1,8 @@
 //! Transfer engine, single-stream and segmented transfers.
 
-pub mod engine;
-pub mod segmented;
-pub mod single_stream;
+mod engine;
+mod segmented;
+mod single_stream;
 
 use std::future::Future;
 use std::num::NonZeroUsize;
@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use thiserror::Error;
 
-pub use engine::{RetryPolicy, TransferEngine, TransferOutcome, TransferRequest};
+pub(super) use engine::{TransferEngine, TransferOutcome, TransferRequest};
 
 use crate::ids::DownloadId;
 use crate::ports::fs::StorageError;
@@ -106,6 +106,7 @@ pub struct SharedConcurrency {
     current: AtomicU32,
     configured: u32,
     running: AtomicU32,
+    #[cfg(test)]
     adjusted: AtomicBool,
 }
 
@@ -118,6 +119,7 @@ impl SharedConcurrency {
             current: AtomicU32::new(configured),
             configured,
             running: AtomicU32::new(0),
+            #[cfg(test)]
             adjusted: AtomicBool::new(false),
         }
     }
@@ -167,7 +169,8 @@ impl SharedConcurrency {
 
     /// Returns whether a rate limit reduced the limit.
     #[must_use]
-    pub fn adjusted(&self) -> bool {
+    #[cfg(test)]
+    fn adjusted(&self) -> bool {
         self.adjusted.load(Ordering::Relaxed)
     }
 
@@ -181,6 +184,7 @@ impl SharedConcurrency {
                 .compare_exchange(previous, next, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
             {
+                #[cfg(test)]
                 if next < previous {
                     self.adjusted.store(true, Ordering::Relaxed);
                 }

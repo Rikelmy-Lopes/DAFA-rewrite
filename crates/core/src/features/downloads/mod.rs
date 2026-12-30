@@ -18,5 +18,5 @@ pub mod service;
 pub mod state_store;
 #[cfg(test)]
 mod test_storage;
-pub mod transfer;
+mod transfer;
 pub mod url;
