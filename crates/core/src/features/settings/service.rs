@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::dispatch::{CommandError, CommandResult, Dispatcher, Event, EventBus, TypedCommand};
+use crate::dispatch::{CommandError, CommandEvents, Dispatcher, EventBus, TypedCommand};
 use crate::features::settings::commands::{
     SaveSettings, SetFileFinder, SetLocale, SetLogLevel, SetMaxConcurrentDownloads,
     SetMaxDownloadSpeed, SetSegmentCount, SetShowLibraryLogs, SetTheme, SetWebviewEnabled,
@@ -103,22 +103,14 @@ impl SettingsService {
         &self,
         command: &C,
         update: fn(&mut Config, &C) -> Result<ConfigChanges, CommandError>,
-    ) -> CommandResult {
+        events: CommandEvents<'_>,
+    ) -> Result<(), CommandError> {
         // The store updates fields with a read-modify-save cycle, so concurrent
         // settings commands must not overlap.
         let _mutation = self.mutation.lock().await;
         let load = load_config(Arc::clone(&self.store))
             .await
             .map_err(|error| config_read_error(&error))?;
-        let mut events: Vec<Arc<dyn Event>> = load
-            .warnings
-            .iter()
-            .map(|warning| {
-                Arc::new(ConfigWarning {
-                    key: warning.message_key().to_owned(),
-                }) as Arc<dyn Event>
-            })
-            .collect();
         let mut config = load.config;
         let changes = update(&mut config, command)?;
         save_config(Arc::clone(&self.store), config.clone())
@@ -163,11 +155,16 @@ impl SettingsService {
                 "logging settings changed at runtime"
             );
         }
-        events.push(Arc::new(SettingsChanged {
+        for warning in &load.warnings {
+            events.publish(ConfigWarning {
+                key: warning.message_key().to_owned(),
+            });
+        }
+        events.publish(SettingsChanged {
             snapshot: config.snapshot(),
-        }));
+        });
         tracing::info!(command = %C::ID, "settings updated");
-        Ok(events)
+        Ok(())
     }
 }
 
@@ -319,8 +316,8 @@ fn register<C: TypedCommand>(
     service: &Arc<SettingsService>,
     update: fn(&mut Config, &C) -> Result<ConfigChanges, CommandError>,
 ) {
-    dispatcher.register_typed(Arc::clone(service), move |service, command| {
-        Box::pin(service.apply(command, update))
+    dispatcher.register_typed(Arc::clone(service), move |service, command, events| {
+        Box::pin(service.apply(command, update, events))
     });
 }
 

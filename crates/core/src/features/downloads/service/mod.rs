@@ -15,7 +15,6 @@ use crate::clock::Clock;
 use crate::dispatch::EventBus;
 use crate::features::downloads::bandwidth::BandwidthGovernor;
 use crate::features::downloads::error::DownloadError;
-use crate::features::downloads::events::QueueChanged;
 use crate::features::downloads::model::download::Download;
 pub use crate::features::downloads::model::download::RetryAction;
 use crate::features::downloads::model::filename::part_path;
@@ -24,7 +23,7 @@ use crate::features::downloads::model::state::DownloadState;
 use crate::features::downloads::ports::DownloadStatePersistence;
 use crate::features::downloads::ports::{FileProbe, SegmentPersistence};
 use crate::features::downloads::service::checkpoint::StoreCheckpoint;
-use crate::features::downloads::service::runner::{counts_of, start_ready, Shared};
+use crate::features::downloads::service::runner::{queue_changed, start_ready, Shared};
 use crate::features::downloads::transfer::{
     Pacing, ResumeSource, SegmentCheckpoint, TransferEngine,
 };
@@ -266,24 +265,21 @@ impl DownloadsService {
             warning = restored.warning.unwrap_or("none"),
             "saved download queue loaded"
         );
-        let counts = {
+        let changed = {
             let Ok(mut queue) = self.shared.queue.lock() else {
                 return Err(DownloadError::Storage("queue lock poisoned".to_owned()));
             };
             *queue = restored.queue;
-            let counts = counts_of(&queue);
+            let changed = queue_changed(&queue);
             if let Err(error) = self.shared.state.save(&queue) {
                 tracing::warn!(
                     error = %format_error_chain(&error),
                     "restored queue could not be written back"
                 );
             }
-            counts
+            changed
         };
-        self.shared.publish(Arc::new(QueueChanged {
-            queued: counts.0,
-            running: counts.1,
-        }));
+        self.shared.publish(Arc::new(changed));
         Ok(RestoreReport {
             warning: restored.warning,
             restored: restored_count,

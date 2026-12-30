@@ -57,7 +57,7 @@ Add a folder under `crates/core/src/features/` for a new concern. A feature owns
 2. The dispatcher validates the command and dispatches it to the feature that owns it.
 3. The feature use case loads or updates its model, enforces invariants and calls the interfaces it needs.
 4. The feature's adapters perform network, filesystem, config, logging or i18n work.
-5. The feature emits events. The dispatcher publishes them to the GUI.
+5. The feature publishes committed command results through the dispatcher. Workers publish independent notifications directly to the event bus.
 6. The view model applies events and repaints. During normal operation, the UI thread polls results without waiting for network or disk I/O.
 
 Reads use queries; writes use commands. The webview is a GUI adapter: it reports links and messages to the composition root, and the app enqueues captures through a feature use case. `core` never sees `wry`.

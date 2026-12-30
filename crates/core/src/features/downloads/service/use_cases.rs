@@ -3,9 +3,8 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
-use crate::dispatch::CommandError;
+use crate::dispatch::{CommandError, CommandEvents};
 use crate::features::downloads::commands::{
     EnqueueDownload, EnqueueMode, RemoveDownloads, RemoveFiles, RetryVideoDownload,
 };
@@ -23,7 +22,9 @@ use crate::features::downloads::model::filename::{
 };
 use crate::features::downloads::model::progress::Progress;
 use crate::features::downloads::model::state::{DownloadState, TransitionError};
-use crate::features::downloads::service::runner::{checkpoint_bytes, start_ready, Shared};
+use crate::features::downloads::service::runner::{
+    checkpoint_bytes, queue_changed, start_ready, Shared,
+};
 use crate::features::downloads::service::{DownloadPreview, DownloadPreviewKind, DownloadsService};
 use crate::features::downloads::url::parse_source;
 use crate::features::video_downloads::{
@@ -202,7 +203,11 @@ impl DownloadsService {
         })
     }
 
-    pub(super) async fn enqueue(&self, command: &EnqueueDownload) -> Result<(), CommandError> {
+    pub(super) async fn enqueue(
+        &self,
+        command: &EnqueueDownload,
+        events: CommandEvents<'_>,
+    ) -> Result<(), CommandError> {
         if command
             .filename
             .as_deref()
@@ -333,12 +338,13 @@ impl DownloadsService {
                 }
                 return Err(command_error(error));
             }
+            // A worker can admit queued items as soon as this lock is released.
+            events.publish(DownloadQueued { id });
+            if let Some(id) = subtitle_id {
+                events.publish(DownloadQueued { id });
+            }
+            events.publish(queue_changed(&queue));
         }
-        self.shared.publish(Arc::new(DownloadQueued { id }));
-        if let Some(id) = subtitle_id {
-            self.shared.publish(Arc::new(DownloadQueued { id }));
-        }
-        self.shared.publish_queue_changed();
         if command.mode == EnqueueMode::Start {
             start_ready(&self.shared);
         }
@@ -445,9 +451,14 @@ impl DownloadsService {
         }))
     }
 
-    pub(super) fn pause(&self, id: DownloadId) -> Result<(), DownloadError> {
+    pub(super) fn pause(
+        &self,
+        id: DownloadId,
+        events: CommandEvents<'_>,
+    ) -> Result<(), DownloadError> {
         self.transition(
             id,
+            events,
             |previous| match previous {
                 DownloadState::Running => Ok(DownloadState::Pausing),
                 DownloadState::Queued => Ok(DownloadState::Paused),
@@ -460,7 +471,7 @@ impl DownloadsService {
                 if download.state == DownloadState::Pausing {
                     shared.request_cancel(id);
                 } else {
-                    shared.publish(Arc::new(DownloadPaused { id }));
+                    events.publish(DownloadPaused { id });
                 }
             },
         )?;
@@ -468,12 +479,17 @@ impl DownloadsService {
         Ok(())
     }
 
-    pub(super) fn resume(&self, id: DownloadId) -> Result<(), DownloadError> {
+    pub(super) fn resume(
+        &self,
+        id: DownloadId,
+        events: CommandEvents<'_>,
+    ) -> Result<(), DownloadError> {
         self.transition(
             id,
+            events,
             |_| Ok(DownloadState::Queued),
-            |shared, _download, _previous| {
-                shared.publish(Arc::new(DownloadResumed { id }));
+            |_shared, _download, _previous| {
+                events.publish(DownloadResumed { id });
             },
         )?;
         tracing::info!(id = %id, "download resumed");
@@ -481,24 +497,32 @@ impl DownloadsService {
         Ok(())
     }
 
-    pub(super) fn cancel(&self, id: DownloadId, publish: bool) -> Result<(), DownloadError> {
+    pub(super) fn cancel(
+        &self,
+        id: DownloadId,
+        events: CommandEvents<'_>,
+    ) -> Result<(), DownloadError> {
         self.transition(
             id,
+            events,
             |_| Ok(DownloadState::Cancelled),
             |shared, _download, _previous| {
                 shared.request_cancel(id);
-                if publish {
-                    shared.publish(Arc::new(DownloadCancelled { id }));
-                }
+                events.publish(DownloadCancelled { id });
             },
         )?;
-        tracing::info!(id = %id, cancelled_by_user = publish, "download cancelled");
+        tracing::info!(id = %id, cancelled_by_user = true, "download cancelled");
         Ok(())
     }
 
-    pub(super) fn retry(&self, id: DownloadId) -> Result<(), DownloadError> {
+    pub(super) fn retry(
+        &self,
+        id: DownloadId,
+        events: CommandEvents<'_>,
+    ) -> Result<(), DownloadError> {
         self.transition(
             id,
+            events,
             |_| Ok(DownloadState::Queued),
             |shared, download, _previous| {
                 let checkpoint = checkpoint_bytes(shared, download);
@@ -515,7 +539,7 @@ impl DownloadsService {
                 download.last_error = None;
                 download.retry_action = RetryAction::Retry;
                 shared.forget_cancel(id);
-                shared.publish(Arc::new(DownloadQueued { id }));
+                events.publish(DownloadQueued { id });
             },
         )?;
         tracing::info!(id = %id, "download queued for retry from its saved offset");
@@ -523,7 +547,11 @@ impl DownloadsService {
         Ok(())
     }
 
-    pub(super) fn retry_video(&self, command: &RetryVideoDownload) -> Result<(), DownloadError> {
+    pub(super) fn retry_video(
+        &self,
+        command: &RetryVideoDownload,
+        events: CommandEvents<'_>,
+    ) -> Result<(), DownloadError> {
         let id = command.id;
         {
             let mut queue = self
@@ -556,27 +584,33 @@ impl DownloadsService {
                 }
                 return Err(error);
             }
+            events.publish(DownloadQueued { id });
+            events.publish(queue_changed(&queue));
         }
-        self.shared.publish(Arc::new(DownloadQueued { id }));
-        self.shared.publish_queue_changed();
         start_ready(&self.shared);
         Ok(())
     }
 
-    pub(super) async fn remove(&self, id: DownloadId) -> Result<(), DownloadError> {
-        self.remove_with_policy(id, RemovalPolicy::Row).await
+    pub(super) async fn remove(
+        &self,
+        id: DownloadId,
+        events: CommandEvents<'_>,
+    ) -> Result<(), DownloadError> {
+        self.remove_with_policy(id, RemovalPolicy::Row, events)
+            .await
     }
 
     pub(super) async fn remove_selected(
         &self,
         command: &RemoveDownloads,
+        events: CommandEvents<'_>,
     ) -> Result<(), DownloadError> {
         let policy = match command.files {
             RemoveFiles::KeepDestination => RemovalPolicy::KeepDestination,
             RemoveFiles::DeleteDestination => RemovalPolicy::DeleteDestination,
         };
         for id in &command.ids {
-            self.remove_with_policy(*id, policy).await?;
+            self.remove_with_policy(*id, policy, events).await?;
         }
         Ok(())
     }
@@ -585,6 +619,7 @@ impl DownloadsService {
         &self,
         id: DownloadId,
         policy: RemovalPolicy,
+        events: CommandEvents<'_>,
     ) -> Result<(), DownloadError> {
         // Keep enqueue from reusing the destination until its files are cleaned up.
         let _enqueue = self.shared.enqueue_gate.lock().await;
@@ -625,8 +660,8 @@ impl DownloadsService {
         }
         self.shared.bandwidth.unregister(id);
         tracing::info!(id = %id, "download removed");
-        self.shared.publish(Arc::new(DownloadRemoved { id }));
-        self.shared.publish_queue_changed();
+        events.publish(DownloadRemoved { id });
+        events.publish(self.shared.queue_changed());
         start_ready(&self.shared);
         Ok(())
     }
@@ -702,34 +737,33 @@ impl DownloadsService {
         self.shared.save_queue(&queue)
     }
 
-    pub(super) fn transition(
+    fn transition(
         &self,
         id: DownloadId,
+        events: CommandEvents<'_>,
         next_state: impl FnOnce(DownloadState) -> Result<DownloadState, DownloadError>,
         after: impl FnOnce(&Shared, &mut Download, DownloadState),
     ) -> Result<(), DownloadError> {
-        {
-            let Ok(mut queue) = self.shared.queue.lock() else {
-                return Err(DownloadError::Storage("queue lock poisoned".to_owned()));
-            };
-            let now = self.shared.clock.now();
-            let Some(download) = queue.get_mut(id) else {
-                return Err(DownloadError::NotFound(id));
-            };
-            let previous = download.state;
-            let next = next_state(previous)?;
-            download.transition_to(next, now)?;
-            after(&self.shared, download, previous);
-            if let Err(error) = self.shared.save_queue(&queue) {
-                tracing::warn!(
-                    id = %id,
-                    state = ?next,
-                    error = %format_error_chain(&error),
-                    "download state could not be saved"
-                );
-            }
+        let Ok(mut queue) = self.shared.queue.lock() else {
+            return Err(DownloadError::Storage("queue lock poisoned".to_owned()));
+        };
+        let now = self.shared.clock.now();
+        let Some(download) = queue.get_mut(id) else {
+            return Err(DownloadError::NotFound(id));
+        };
+        let previous = download.state;
+        let next = next_state(previous)?;
+        download.transition_to(next, now)?;
+        after(&self.shared, download, previous);
+        if let Err(error) = self.shared.save_queue(&queue) {
+            tracing::warn!(
+                id = %id,
+                state = ?next,
+                error = %format_error_chain(&error),
+                "download state could not be saved"
+            );
         }
-        self.shared.publish_queue_changed();
+        events.publish(queue_changed(&queue));
         Ok(())
     }
 }
@@ -774,6 +808,8 @@ impl From<DownloadError> for CommandError {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use tokio::sync::{mpsc, Semaphore};
 
     use super::*;

@@ -228,18 +228,21 @@ impl Shared {
         }
     }
 
-    pub(super) fn publish_queue_changed(&self) {
-        let counts = match self.queue.lock() {
-            Ok(queue) => counts_of(&queue),
+    fn publish_queue_changed(&self) {
+        self.publish(Arc::new(self.queue_changed()));
+    }
+
+    pub(super) fn queue_changed(&self) -> QueueChanged {
+        match self.queue.lock() {
+            Ok(queue) => queue_changed(&queue),
             Err(_) => {
                 tracing::warn!("queue counts are unavailable because the queue lock is poisoned");
-                (0, 0)
+                QueueChanged {
+                    queued: 0,
+                    running: 0,
+                }
             }
-        };
-        self.publish(Arc::new(QueueChanged {
-            queued: counts.0,
-            running: counts.1,
-        }));
+        }
     }
 
     pub(super) fn save_queue(&self, queue: &Queue) -> Result<(), DownloadError> {
@@ -908,11 +911,11 @@ pub(super) fn checkpoint_bytes(shared: &Shared, download: &Download) -> u64 {
     total.map_or(bytes, |total| bytes.min(total))
 }
 
-pub(super) fn counts_of(queue: &Queue) -> (usize, usize) {
-    (
-        queue.count_in_state(DownloadState::Queued),
-        queue.occupied_slots(),
-    )
+pub(super) fn queue_changed(queue: &Queue) -> QueueChanged {
+    QueueChanged {
+        queued: queue.count_in_state(DownloadState::Queued),
+        running: queue.occupied_slots(),
+    }
 }
 
 fn transfer_error_key(error: &TransferError) -> &'static str {

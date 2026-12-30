@@ -1,8 +1,8 @@
 //! Command dispatch and event publication.
 //!
 //! Commands are values with a stable identifier. The [`Dispatcher`] routes a
-//! command to exactly one registered handler and publishes the events the
-//! handler returns. The UI never executes a command inline.
+//! command to exactly one registered handler and publishes its results.
+//! The UI never executes a command inline.
 
 pub mod event_bus;
 
@@ -67,7 +67,7 @@ impl<C: TypedCommand> Command for C {
     }
 }
 
-/// A result published to subscribers after a command execution.
+/// A result or state change published to subscribers.
 pub trait Event: Send + Sync + fmt::Debug {
     /// Returns a stable event name used in logs and tests.
     fn name(&self) -> &'static str;
@@ -79,16 +79,27 @@ pub trait Event: Send + Sync + fmt::Debug {
 /// Boxed future returned by asynchronous handlers.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Events produced by a command or the error that stopped it.
-pub type CommandResult = Result<Vec<Arc<dyn Event>>, CommandError>;
+/// Publishes committed command results through the dispatcher's event bus.
+#[derive(Clone, Copy)]
+pub struct CommandEvents<'a> {
+    bus: &'a EventBus,
+}
+
+impl CommandEvents<'_> {
+    /// Publishes a result before dependent work can emit its own notifications.
+    pub fn publish(&self, event: impl Event + 'static) {
+        self.bus.publish(Arc::new(event));
+    }
+}
 
 /// Handles one or more command types registered with a [`Dispatcher`].
 pub trait CommandHandler: Send + Sync {
-    /// Executes the command and returns the events to publish.
+    /// Executes the command, publishing results as they commit.
     fn handle<'a>(
         &'a self,
         command: &'a dyn Command,
-    ) -> BoxFuture<'a, Result<Vec<Arc<dyn Event>>, CommandError>>;
+        events: CommandEvents<'a>,
+    ) -> BoxFuture<'a, Result<(), CommandError>>;
 }
 
 struct TypedHandler<C, S, F> {
@@ -101,11 +112,17 @@ impl<C, S, F> CommandHandler for TypedHandler<C, S, F>
 where
     C: TypedCommand,
     S: Send + Sync,
-    F: for<'a> Fn(&'a S, &'a C) -> BoxFuture<'a, CommandResult> + Send + Sync,
+    F: for<'a> Fn(&'a S, &'a C, CommandEvents<'a>) -> BoxFuture<'a, Result<(), CommandError>>
+        + Send
+        + Sync,
 {
-    fn handle<'a>(&'a self, command: &'a dyn Command) -> BoxFuture<'a, CommandResult> {
+    fn handle<'a>(
+        &'a self,
+        command: &'a dyn Command,
+        events: CommandEvents<'a>,
+    ) -> BoxFuture<'a, Result<(), CommandError>> {
         match command.as_any().downcast_ref::<C>() {
-            Some(command) => (self.handle)(&self.state, command),
+            Some(command) => (self.handle)(&self.state, command, events),
             None => Box::pin(async { Err(CommandError::Unknown(C::ID)) }),
         }
     }
@@ -155,7 +172,7 @@ impl CommandError {
     }
 }
 
-/// Routes commands to registered handlers and publishes returned events.
+/// Routes commands to registered handlers and publishes their results.
 #[derive(Clone)]
 pub struct Dispatcher {
     handlers: Arc<Mutex<HashMap<CommandId, Arc<dyn CommandHandler>>>>,
@@ -185,7 +202,10 @@ impl Dispatcher {
     pub fn register_typed<C, S>(
         &self,
         state: Arc<S>,
-        handle: impl for<'a> Fn(&'a S, &'a C) -> BoxFuture<'a, CommandResult> + Send + Sync + 'static,
+        handle: impl for<'a> Fn(&'a S, &'a C, CommandEvents<'a>) -> BoxFuture<'a, Result<(), CommandError>>
+            + Send
+            + Sync
+            + 'static,
     ) where
         C: TypedCommand,
         S: Send + Sync + 'static,
@@ -200,12 +220,12 @@ impl Dispatcher {
         );
     }
 
-    /// Dispatches a command to its handler and publishes the returned events.
+    /// Dispatches a command to its handler with a publisher for committed results.
     ///
     /// # Errors
     ///
     /// Returns [`CommandError::Unknown`] when no handler is registered, or the
-    /// handler error unchanged. No success event is published on failure.
+    /// handler error unchanged. Results committed before a later failure are published.
     pub async fn dispatch(&self, command: &dyn Command) -> Result<(), CommandError> {
         let id = command.id();
         let handler = {
@@ -222,11 +242,9 @@ impl Dispatcher {
             tracing::warn!(command = %id, "no handler is registered for the command");
             return Err(CommandError::Unknown(id));
         };
-        let events = handler.handle(command).await?;
-        for event in events {
-            self.events.publish(event);
-        }
-        Ok(())
+        handler
+            .handle(command, CommandEvents { bus: &self.events })
+            .await
     }
 
     /// Returns the shared event bus.
@@ -281,8 +299,9 @@ mod tests {
         fn handle<'a>(
             &'a self,
             _command: &'a dyn Command,
-        ) -> BoxFuture<'a, Result<Vec<Arc<dyn Event>>, CommandError>> {
-            Box::pin(async move { Ok(Vec::new()) })
+            _events: CommandEvents<'a>,
+        ) -> BoxFuture<'a, Result<(), CommandError>> {
+            Box::pin(async { Ok(()) })
         }
     }
 
@@ -295,13 +314,15 @@ mod tests {
         fn handle<'a>(
             &'a self,
             _command: &'a dyn Command,
-        ) -> BoxFuture<'a, Result<Vec<Arc<dyn Event>>, CommandError>> {
+            events: CommandEvents<'a>,
+        ) -> BoxFuture<'a, Result<(), CommandError>> {
             Box::pin(async move {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 if self.fail {
                     return Err(CommandError::handler("errors.dispatch.handler", "boom"));
                 }
-                Ok(vec![Arc::new(Pong) as Arc<dyn Event>])
+                events.publish(Pong);
+                Ok(())
             })
         }
     }
@@ -323,7 +344,7 @@ mod tests {
                 calls: Arc::clone(&calls),
                 fail: false,
             }),
-            |handler, command: &Ping| handler.handle(command),
+            |handler, command: &Ping, events| handler.handle(command, events),
         );
 
         dispatcher.dispatch(&Ping).await.expect("dispatch succeeds");
@@ -344,7 +365,7 @@ mod tests {
                 calls: Arc::clone(&calls),
                 fail: false,
             }),
-            |handler, command: &Ping| handler.handle(command),
+            |handler, command: &Ping, events| handler.handle(command, events),
         );
 
         let result = dispatcher.dispatch(&NotPing).await;
