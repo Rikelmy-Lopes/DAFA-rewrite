@@ -11,7 +11,7 @@ use dafa_core::features::file_finder::{
 };
 use dafa_core::features::settings::commands::SetFileFinder;
 use dafa_core::features::settings::model::FileFinderSettings;
-use dafa_core::features::video_downloads::{HlsRole, SubtitleOption, VideoSource};
+use dafa_core::features::video_downloads::{HlsRole, SubtitleOption};
 use tokio::{runtime::Handle, task::JoinSet};
 
 use super::ViewModel;
@@ -187,9 +187,7 @@ impl ViewModel {
     pub fn download_found_file(&mut self, url: String) {
         let scan = &self.browser.finder.scan;
         let source = scan
-            .subtitle_results()
-            .get(url.as_str())
-            .map(|(_, origin)| VideoSource::subtitle(origin.cloned()))
+            .subtitle_source(&url)
             .or_else(|| scan.video_source(&url));
         self.close_file_finder();
         self.push_pending_with_title(url, source, self.browser.current_title.clone());

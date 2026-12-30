@@ -238,7 +238,7 @@ mod tests {
 
         assert_eq!(
             catalog.translate("browser.find_files"),
-            Ok("Find files ({count})")
+            Ok("Files ({count})")
         );
         for key in [
             "browser.find_files.images",

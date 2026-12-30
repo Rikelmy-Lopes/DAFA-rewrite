@@ -5,8 +5,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+use base64::prelude::{Engine as _, BASE64_STANDARD};
 use dafa_core::features::file_finder::{
-    CaptureId, FrameTargets, ManifestCapture, ManifestCaptureGap,
+    is_subtitle_json_mime, CaptureId, FrameTargets, ManifestCapture, ManifestCaptureGap,
+    MAX_SUBTITLE_JSON_BYTES,
 };
 use dafa_core::ports::net::HttpOrigin;
 use serde::de::IgnoredAny;
@@ -24,8 +26,8 @@ use wry::{WebView, WebViewExtWindows};
 
 const MAX_FRAMES: usize = 128;
 const MAX_REQUESTS: usize = 1024;
+const MAX_PENDING_JSON: usize = 32;
 const MAX_EVENT_BYTES: usize = 128 * 1024;
-const NETWORK: &str = r#"{"maxTotalBufferSize":0,"maxResourceBufferSize":0,"maxPostDataSize":0}"#;
 // shortcut: Early iframe requests can precede Network.enable; coordinate a
 // pause/resume handshake if startup requests need guaranteed coverage.
 const AUTO_ATTACH: &str = r#"{"autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true,"filter":[{"type":"iframe"}]}"#;
@@ -49,7 +51,22 @@ struct ChildTarget {
 struct Attribution {
     frames: BTreeMap<String, Frame>,
     requests: BTreeMap<String, RequestOrigin>,
+    json_responses: BTreeMap<String, JsonResponse>,
     document: Option<CaptureId>,
+}
+
+struct JsonResponse {
+    document: CaptureId,
+    url: String,
+    origin: Option<HttpOrigin>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JsonBody<'a> {
+    #[serde(borrow)]
+    body: Cow<'a, str>,
+    base64_encoded: bool,
 }
 
 #[derive(Deserialize)]
@@ -282,9 +299,10 @@ fn enable_child(
     capture: &Capture,
 ) -> Result<()> {
     let view = view.cast::<ICoreWebView2_11>()?;
+    let network = network_params();
     for (method, params) in [
         ("Page.enable", "{}"),
-        ("Network.enable", NETWORK),
+        ("Network.enable", network.as_str()),
         ("Target.setAutoAttach", AUTO_ATTACH),
     ] {
         let capture = Rc::clone(capture);
@@ -421,6 +439,7 @@ impl Attribution {
         if self.document != capture.document() {
             self.document = capture.document();
             self.requests.clear();
+            self.json_responses.clear();
         }
     }
 
@@ -448,7 +467,29 @@ impl Attribution {
                 }
                 RequestOrigin::Missing => None,
             };
-            capture.observe_with_origin(document, &response.url, response.mime_type, origin);
+            capture.observe_with_origin(
+                document,
+                &response.url,
+                response.mime_type,
+                origin.clone(),
+            );
+            if matches!(event.resource_type, "Fetch" | "XHR")
+                && !matches!(response.status, 204 | 205)
+                && is_subtitle_json_mime(response.mime_type)
+            {
+                if self.json_responses.len() < MAX_PENDING_JSON {
+                    self.json_responses.insert(
+                        event.request_id.to_owned(),
+                        JsonResponse {
+                            document,
+                            url: response.url.into_owned(),
+                            origin,
+                        },
+                    );
+                } else {
+                    capture.omit_json_body(document);
+                }
+            }
         } else if (frame.is_none() || event.loader_id.is_empty())
             && event.resource_type != "Document"
         {
@@ -499,15 +540,90 @@ fn subscribe_requests(view: &ICoreWebView2, targets: &Targets, capture: &Capture
     )?;
     for event in ["Network.loadingFinished", "Network.loadingFailed"] {
         let finished = Rc::clone(targets);
-        on_event(view, event, capture, true, move |_, session, json, _| {
-            if let Ok(event) = from_str::<RequestEvent<'_>>(json) {
-                if let Some(target) = finished.borrow_mut().get_mut(session) {
-                    target.requests.remove(event.request_id);
+        let loaded = event == "Network.loadingFinished";
+        let body_capture = Rc::clone(capture);
+        on_event(
+            view,
+            event,
+            capture,
+            true,
+            move |view, session, json, capture| {
+                let Ok(request) = from_str::<RequestEvent<'_>>(json) else {
+                    return;
+                };
+                let response = finished.borrow_mut().get_mut(session).and_then(|target| {
+                    target.requests.remove(request.request_id);
+                    target.json_responses.remove(request.request_id)
+                });
+                let Some(response) = response.filter(|_| loaded) else {
+                    return;
+                };
+                let document = response.document;
+                if capture.begin_json_response(document, 0)
+                    && read_json_body(view, session, request.request_id, response, &body_capture)
+                        .is_err()
+                {
+                    capture.omit_json_body(document);
                 }
-            }
-        })?;
+            },
+        )?;
     }
     Ok(())
+}
+
+fn read_json_body(
+    view: &ICoreWebView2,
+    session: &str,
+    request_id: &str,
+    response: JsonResponse,
+    capture: &Capture,
+) -> Result<()> {
+    let method = "Network.getResponseBody";
+    let params = serde_json::json!({ "requestId": request_id }).to_string();
+    let capture = Rc::clone(capture);
+    let complete = move |status: Result<()>, reply: String| {
+        let mut capture = capture.borrow_mut();
+        if capture.accepts(response.document) {
+            let body = status.ok().and_then(|()| decode_json_body(&reply));
+            if let Some(body) = body {
+                capture.observe_json(
+                    response.document,
+                    &response.url,
+                    &body,
+                    response.origin.clone(),
+                );
+            } else {
+                capture.omit_json_body(response.document);
+            }
+        }
+        Ok(())
+    };
+    if !session.is_empty() {
+        return call_child(&view.cast()?, session, method, &params, complete);
+    }
+    let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(complete));
+    // SAFETY: The UI-thread webview retains its completion handler.
+    unsafe {
+        view.CallDevToolsProtocolMethod(&HSTRING::from(method), &HSTRING::from(params), &handler)
+    }
+}
+
+fn decode_json_body(reply: &str) -> Option<Cow<'_, [u8]>> {
+    // A byte in the decoded body can take up to six bytes in the CDP JSON envelope.
+    if reply.len() > MAX_SUBTITLE_JSON_BYTES * 6 + 128 {
+        return None;
+    }
+    let body: JsonBody<'_> = from_str(reply).ok()?;
+    if body.base64_encoded {
+        if body.body.len() > MAX_SUBTITLE_JSON_BYTES.div_ceil(3) * 4 {
+            return None;
+        }
+        return BASE64_STANDARD.decode(&*body.body).ok().map(Cow::Owned);
+    }
+    Some(match body.body {
+        Cow::Borrowed(text) => Cow::Borrowed(text.as_bytes()),
+        Cow::Owned(text) => Cow::Owned(text.into_bytes()),
+    })
 }
 
 fn subscribe_responses(view: &ICoreWebView2, targets: &Targets, capture: &Capture) -> Result<()> {
@@ -569,7 +685,8 @@ fn on_event(
 }
 
 fn enable_events(view: &ICoreWebView2, capture: &Capture) -> Result<Rc<Cell<u8>>> {
-    let commands = [("Page.enable", "{}"), ("Network.enable", NETWORK)];
+    let network = network_params();
+    let commands = [("Page.enable", "{}"), ("Network.enable", network.as_str())];
     let pending = Rc::new(Cell::new(2u8));
     for (method, params) in commands {
         let pending = Rc::clone(&pending);
@@ -597,4 +714,13 @@ fn enable_events(view: &ICoreWebView2, capture: &Capture) -> Result<Rc<Cell<u8>>
         }?;
     }
     Ok(pending)
+}
+
+fn network_params() -> String {
+    serde_json::json!({
+        "maxTotalBufferSize": MAX_SUBTITLE_JSON_BYTES * MAX_PENDING_JSON,
+        "maxResourceBufferSize": MAX_SUBTITLE_JSON_BYTES,
+        "maxPostDataSize": 0
+    })
+    .to_string()
 }

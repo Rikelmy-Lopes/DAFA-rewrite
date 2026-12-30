@@ -10,6 +10,7 @@ use url::Url;
 use crate::features::video_downloads::{HlsPlaylist, HlsRole, SubtitleOption, VideoSource};
 use crate::ports::net::HttpOrigin;
 
+use super::subtitle_json::SubtitleFormat;
 use super::{FileScan, ManifestKind, ScanResults};
 
 const CONCURRENT_INSPECTIONS: usize = 4;
@@ -146,7 +147,7 @@ impl FileScan {
         )
     }
 
-    /// Lists distinct subtitle resources announced by currently inspected HLS masters.
+    /// Lists distinct subtitle resources found in HLS playlists or API responses.
     pub fn subtitle_results(&self) -> BTreeMap<&str, (&SubtitleOption, Option<&HttpOrigin>)> {
         let mut subtitles = BTreeMap::new();
         let Some(results) = self.results() else {
@@ -164,7 +165,27 @@ impl FileScan {
                 subtitles.entry(url).or_insert((option, origin));
             }
         }
+        for (url, entry) in &results.json_subtitles {
+            subtitles
+                .entry(url)
+                .and_modify(|(_, origin)| *origin = origin.or(entry.origin.as_ref()))
+                .or_insert((&entry.option, entry.origin.as_ref()));
+        }
         subtitles
+    }
+
+    /// Builds a WebVTT download source for a subtitle result. SubRip uses a direct download.
+    pub fn subtitle_source(&self, url: &str) -> Option<VideoSource> {
+        if self
+            .results()?
+            .json_subtitles
+            .get(url)
+            .is_some_and(|entry| entry.format == SubtitleFormat::SubRip)
+        {
+            return None;
+        }
+        let (_, origin) = self.subtitle_results().remove(url)?;
+        Some(VideoSource::subtitle(origin.cloned()))
     }
 
     /// Builds a video source for a manifest selected in File Finder.
@@ -241,6 +262,55 @@ mod tests {
         let (option, request_origin) = subtitles["https://cdn.example/redirected/en.m3u8"];
         assert_eq!(option.name, "English");
         assert_eq!(request_origin, Some(&origin));
+    }
+
+    #[test]
+    fn publishes_api_only_subtitles_once_per_url_with_their_download_source() {
+        let mut scan = FileScan::default();
+        let mut capture = capture();
+        let origin = HttpOrigin::parse("https://player.example").unwrap();
+        let document = capture.document().unwrap();
+        let vtt = "https://cdn.example/pt.vtt?token=1";
+        let srt = "https://cdn.example/pt-eu.srt";
+
+        capture.observe_json(
+            document,
+            URL,
+            br#"{"tracks":[
+                {"url":"https://cdn.example/pt.vtt?token=1","language":"pt","display":"Portuguese"},
+                {"url":"https://cdn.example/pt.vtt?token=1#duplicate"},
+                {"url":"https://cdn.example/pt-eu.srt","language":"pt","display":"European Portuguese"}
+            ]}"#,
+            Some(origin.clone()),
+        );
+        scan.sync_manifests(&capture);
+
+        let subtitles = scan.subtitle_results();
+        assert_eq!(subtitles.len(), 2);
+        assert_eq!(subtitles[vtt].0.name, "Portuguese");
+        assert_eq!(subtitles[vtt].0.language.as_deref(), Some("pt"));
+        assert_eq!(
+            scan.subtitle_source(vtt),
+            Some(VideoSource::subtitle(Some(origin)))
+        );
+        assert_eq!(scan.subtitle_source(srt), None);
+    }
+
+    #[test]
+    fn discards_api_subtitles_after_navigation_and_ignores_late_bodies() {
+        let mut scan = FileScan::default();
+        let mut capture = capture();
+        let document = capture.document().unwrap();
+        let body = br#"["https://cdn.example/pt.vtt"]"#;
+        capture.observe_json(document, URL, body, None);
+        scan.sync_manifests(&capture);
+        assert_eq!(scan.subtitle_results().len(), 1);
+
+        capture.commit_document();
+        capture.observe_json(document, URL, body, None);
+        scan.sync_manifests(&capture);
+
+        assert!(scan.subtitle_results().is_empty());
     }
 
     #[test]

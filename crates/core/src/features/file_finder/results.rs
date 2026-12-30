@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::http_url::parse_http_url;
 use crate::ports::net::HttpOrigin;
 
+use super::subtitle_json::JsonSubtitle;
 use super::{ManifestCapture, ManifestKind};
 
 /// Candidate URLs from a successfully scanned document.
@@ -23,7 +24,7 @@ pub enum ScanCoverage {
     Complete,
     /// Some results may be missing from a scan that yielded usable data.
     Partial,
-    /// No document could be scanned and no manifests were observed.
+    /// No document could be scanned and no network media was found.
     Failed,
 }
 
@@ -35,6 +36,7 @@ pub struct ScanResults {
     /// How much of the requested sources could be scanned.
     pub coverage: ScanCoverage,
     manifests: BTreeMap<String, (ManifestKind, Option<HttpOrigin>)>,
+    pub(super) json_subtitles: BTreeMap<String, JsonSubtitle>,
 }
 
 impl ScanResults {
@@ -49,7 +51,9 @@ impl ScanResults {
     }
 
     pub(super) fn with_manifests(dom: Option<&Self>, capture: &ManifestCapture) -> Option<Self> {
-        if !capture.enabled || (dom.is_none() && capture.manifests.is_empty()) {
+        let has_network_results =
+            !capture.manifests.is_empty() || !capture.json_subtitles.is_empty();
+        if !capture.enabled || (dom.is_none() && !has_network_results) {
             return None;
         }
         let mut merged = dom.cloned().unwrap_or_else(|| combine(std::iter::empty()));
@@ -59,7 +63,8 @@ impl ScanResults {
                 .iter()
                 .map(|(url, manifest)| (url.clone(), (manifest.kind, manifest.origin.clone()))),
         );
-        if (merged.coverage == ScanCoverage::Failed && !capture.manifests.is_empty())
+        merged.json_subtitles.clone_from(&capture.json_subtitles);
+        if (merged.coverage == ScanCoverage::Failed && has_network_results)
             || (merged.coverage == ScanCoverage::Complete && capture.gap().is_some())
         {
             if merged.coverage == ScanCoverage::Failed {
@@ -79,7 +84,7 @@ impl ScanResults {
             {
                 merged.manifests.insert(base.to_owned(), (kind, None));
                 urls.insert(base.to_owned());
-            } else {
+            } else if !merged.json_subtitles.contains_key(base) {
                 urls.insert(url);
             }
         }
@@ -117,6 +122,7 @@ pub(super) fn combine(replies: impl IntoIterator<Item = Option<DocumentFiles>>) 
         urls: urls.into_iter().collect(),
         coverage,
         manifests: BTreeMap::new(),
+        json_subtitles: BTreeMap::new(),
     }
 }
 

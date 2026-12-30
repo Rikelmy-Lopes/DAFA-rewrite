@@ -5,6 +5,7 @@ mod frame_targets;
 mod inspections;
 mod manifests;
 mod results;
+mod subtitle_json;
 
 pub use crate::manifest_format::VideoFormat as ManifestKind;
 pub use file_kind::{file_kind, FileKind};
@@ -12,6 +13,7 @@ pub use frame_targets::FrameTargets;
 pub use inspections::{InspectionRequest, ManifestInspection};
 pub use manifests::{CaptureId, ManifestCapture, ManifestCaptureGap};
 pub use results::{DocumentFiles, ScanCoverage, ScanResults};
+pub use subtitle_json::{is_subtitle_json_mime, MAX_SUBTITLE_JSON_BYTES};
 
 use std::{
     collections::BTreeMap,
@@ -215,7 +217,7 @@ impl FileScan {
         }
     }
 
-    /// Publishes manifest updates without scheduling another DOM scan.
+    /// Publishes network media updates without scheduling another DOM scan.
     pub fn sync_manifests(&mut self, capture: &ManifestCapture) {
         if self.capture_version != Some(capture.version) {
             self.capture_version = Some(capture.version);

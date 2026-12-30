@@ -3,7 +3,8 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use dafa_core::features::file_finder::{CaptureId, ManifestCapture};
+use dafa_core::features::file_finder::{is_subtitle_json_mime, CaptureId, ManifestCapture};
+use webkit2gtk::gio;
 use webkit2gtk::{LoadEvent, URIResponseExt, WebResource, WebResourceExt, WebViewExt};
 use wry::{WebView, WebViewExtUnix};
 
@@ -42,6 +43,45 @@ fn watch(resource: &WebResource, document: CaptureId, capture: &Rc<RefCell<Manif
     let notify = Rc::clone(capture);
     resource.connect_response_notify(move |resource| observe(resource, document, &notify));
     observe(resource, document, capture);
+    let finished = Rc::clone(capture);
+    resource.connect_finished(move |resource| read_json_body(resource, document, &finished));
+}
+
+fn read_json_body(
+    resource: &WebResource,
+    document: CaptureId,
+    capture: &Rc<RefCell<ManifestCapture>>,
+) {
+    let Some(response) = resource.response() else {
+        return;
+    };
+    if !(200..300).contains(&response.status_code()) && response.status_code() != 304 {
+        return;
+    }
+    if matches!(response.status_code(), 204 | 205)
+        || !response
+            .mime_type()
+            .is_some_and(|mime| is_subtitle_json_mime(&mime))
+    {
+        return;
+    }
+    let Some(url) = response.uri() else {
+        return;
+    };
+    if !capture
+        .borrow_mut()
+        .begin_json_response(document, response.content_length())
+    {
+        return;
+    }
+    let capture = Rc::clone(capture);
+    resource.data(None::<&gio::Cancellable>, move |result| {
+        let mut capture = capture.borrow_mut();
+        match result {
+            Ok(data) => capture.observe_json(document, url.as_str(), &data, None),
+            Err(_) => capture.omit_json_body(document),
+        }
+    });
 }
 
 fn observe(resource: &WebResource, document: CaptureId, capture: &RefCell<ManifestCapture>) {

@@ -27,6 +27,7 @@ wry.workspace = true
 rfd.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
+base64 = "0.23"
 webview2-com = "0.39"
 windows-core = "0.62"
 

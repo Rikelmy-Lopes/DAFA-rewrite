@@ -1,4 +1,4 @@
-//! Classification and bounded collection of stream manifests for one document.
+//! Bounded collection of network media for one document.
 
 use std::collections::BTreeMap;
 
@@ -7,10 +7,13 @@ use url::Url;
 use crate::http_url::parse_http_url;
 use crate::ports::net::HttpOrigin;
 
+use super::subtitle_json::{visit_tracks, JsonSubtitle, MAX_SUBTITLE_JSON_BYTES};
 use super::ManifestKind;
 
 const MAX_MANIFESTS: usize = 64;
 const MAX_URL_BYTES: usize = 4096;
+const MAX_JSON_RESPONSES: usize = 128;
+const MAX_JSON_SUBTITLES: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Manifest {
@@ -57,6 +60,12 @@ pub enum ManifestCaptureGap {
     UrlSizeLimit,
     /// The observer reached its manifest count limit.
     ManifestLimit,
+    /// A JSON response body could not be read within the capture limits.
+    JsonBodyUnavailable,
+    /// The observer reached its JSON response count limit.
+    JsonResponseLimit,
+    /// The observer reached its JSON subtitle count limit.
+    JsonSubtitleLimit,
 }
 
 /// Collects validated response candidates from a native browser observer.
@@ -68,6 +77,8 @@ pub struct ManifestCapture {
     id: u64,
     pub(super) version: u64,
     pub(super) manifests: BTreeMap<String, Manifest>,
+    pub(super) json_subtitles: BTreeMap<String, JsonSubtitle>,
+    json_responses: usize,
     gap: Option<ManifestCaptureGap>,
 }
 
@@ -102,6 +113,74 @@ impl ManifestCapture {
     /// Returns whether a previously attributed observation is still current.
     pub fn accepts(&self, document: CaptureId) -> bool {
         self.document() == Some(document)
+    }
+
+    /// Reserves one bounded JSON response read for the current capture period.
+    pub fn begin_json_response(&mut self, document: CaptureId, size: u64) -> bool {
+        if !self.accepts(document) {
+            return false;
+        }
+        if size > MAX_SUBTITLE_JSON_BYTES as u64 {
+            self.mark_incomplete(ManifestCaptureGap::JsonBodyUnavailable);
+            return false;
+        }
+        if self.json_responses >= MAX_JSON_RESPONSES {
+            self.mark_incomplete(ManifestCaptureGap::JsonResponseLimit);
+            return false;
+        }
+        self.json_responses += 1;
+        true
+    }
+
+    /// Records subtitle tracks in a JSON response attributed to the current document.
+    pub fn observe_json(
+        &mut self,
+        document: CaptureId,
+        url: &str,
+        body: &[u8],
+        origin: Option<HttpOrigin>,
+    ) {
+        if !self.accepts(document) {
+            return;
+        }
+        if body.len() > MAX_SUBTITLE_JSON_BYTES {
+            self.omit_json_body(document);
+            return;
+        }
+        let mut changed = false;
+        let mut limited = false;
+        visit_tracks(url, body, |option, format| {
+            let key = option.url.as_str();
+            if self.json_subtitles.contains_key(key) {
+                return;
+            }
+            if self.json_subtitles.len() >= MAX_JSON_SUBTITLES {
+                limited = true;
+                return;
+            }
+            self.json_subtitles.insert(
+                key.to_owned(),
+                JsonSubtitle {
+                    option,
+                    origin: origin.clone(),
+                    format,
+                },
+            );
+            changed = true;
+        });
+        if changed {
+            self.changed();
+        }
+        if limited {
+            self.mark_incomplete(ManifestCaptureGap::JsonSubtitleLimit);
+        }
+    }
+
+    /// Records a JSON body read failure only if its capture period is still current.
+    pub fn omit_json_body(&mut self, document: CaptureId) {
+        if self.accepts(document) {
+            self.mark_incomplete(ManifestCaptureGap::JsonBodyUnavailable);
+        }
     }
 
     /// Records a manifest response attributed to the active document.
@@ -180,6 +259,8 @@ impl ManifestCapture {
     fn clear(&mut self) {
         self.id = self.id.wrapping_add(1);
         self.manifests.clear();
+        self.json_subtitles.clear();
+        self.json_responses = 0;
         self.gap = None;
         self.changed();
     }
@@ -199,6 +280,19 @@ mod tests {
         capture.set_available(true);
         capture.commit_document();
         capture
+    }
+
+    #[test]
+    fn ignores_oversized_json_bodies_even_with_a_subtitle_url() {
+        let mut capture = capture();
+        let document = capture.document().unwrap();
+        let mut body = br#"["https://cdn.example/sub.vtt"]"#.to_vec();
+        body.resize(MAX_SUBTITLE_JSON_BYTES + 1, b' ');
+
+        capture.observe_json(document, "https://player.example/api", &body, None);
+
+        assert!(capture.json_subtitles.is_empty());
+        assert_eq!(capture.gap(), Some(ManifestCaptureGap::JsonBodyUnavailable));
     }
 
     #[test]
