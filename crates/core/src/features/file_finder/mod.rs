@@ -13,7 +13,7 @@ pub use file_kind::file_kind;
 pub use frame_targets::FrameTargets;
 pub use inspections::{InspectionRequest, ManifestInspection};
 pub use manifests::{CaptureId, ManifestCapture, ManifestCaptureGap};
-pub use results::{DocumentFiles, ScanCoverage, ScanResults};
+pub use results::{DocumentFiles, FileResult, FileResultKind, ScanCoverage, ScanResults};
 pub use subtitle_json::{is_subtitle_json_mime, MAX_SUBTITLE_JSON_BYTES};
 
 use std::{

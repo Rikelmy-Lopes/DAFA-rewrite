@@ -3,9 +3,9 @@
 use std::num::NonZeroU32;
 
 use dafa_core::features::downloads::model::filename::preview_filename;
-use dafa_core::features::file_finder::{file_kind, FileKind, ManifestKind, ScanCoverage};
+use dafa_core::features::file_finder::{FileKind, FileResult, FileResultKind, ScanCoverage};
 use dafa_core::features::settings::model::FileFinderSettings;
-use dafa_core::features::video_downloads::{is_video_url, HlsRole};
+use dafa_core::features::video_downloads::HlsRole;
 use eframe::egui::{self, text::LayoutJob, TextFormat, TextStyle};
 
 use crate::{format::format_video_duration, theme::Theme, viewmodel::ViewModel};
@@ -99,14 +99,12 @@ fn show_results(ui: &mut egui::Ui, view_model: &ViewModel) -> Option<String> {
             ui.label(view_model.translate("browser.find_files.scanning"));
         });
     }
-    let results = view_model.file_scan_results()?;
-    let subtitles = view_model.found_subtitles();
-    let status = match results.coverage {
+    let coverage = view_model.file_scan_coverage()?;
+    let results = view_model.file_scan_results();
+    let status = match coverage {
         ScanCoverage::Failed => Some("browser.find_files.failed"),
         ScanCoverage::Partial => Some("browser.find_files.partial"),
-        ScanCoverage::Complete if results.urls.is_empty() && subtitles.is_empty() => {
-            Some("browser.find_files.empty")
-        }
+        ScanCoverage::Complete if results.len() == 0 => Some("browser.find_files.empty"),
         ScanCoverage::Complete => None,
     };
     if let Some(status) = status {
@@ -122,74 +120,71 @@ fn show_results(ui: &mut egui::Ui, view_model: &ViewModel) -> Option<String> {
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let mut selected = None;
-            for url in &results.urls {
-                if subtitles.contains_key(url.as_str()) {
-                    continue;
-                }
-                let (detail, downloadable, may_omit_audio) = match results.manifest_kind(url) {
-                    Some(ManifestKind::Hls) => hls_detail(view_model, url),
-                    Some(ManifestKind::Dash) => (
-                        Some(view_model.translate("browser.find_files.dash_manifest")),
-                        true,
-                        false,
-                    ),
-                    None => (None, true, false),
-                };
-                let mut filename = preview_filename(url);
-                if let Some(detail) = detail {
-                    filename = format!("{filename} · {detail}");
-                }
-                let is_video = results.manifest_kind(url).is_some() || is_video_url(url);
-                let kind = if matches!(view_model.hls_role(url), HlsRole::Audio) {
-                    FileKind::Audio
-                } else if matches!(view_model.hls_role(url), HlsRole::Subtitles) {
-                    FileKind::Text
-                } else if is_video {
-                    FileKind::Video
-                } else {
-                    file_kind(url)
-                };
-                let duration = is_video.then(|| {
-                    let value = format_video_duration(view_model.video_duration(url));
-                    view_model
-                        .translate("browser.find_files.duration_value")
-                        .replace("{duration}", &value)
-                });
-                let row_height = row_height + if is_video { video_row_extra } else { 0.0 };
-                let warning = may_omit_audio
-                    .then(|| view_model.translate("browser.find_files.hls_may_omit_audio"));
+            for result in results {
+                let (filename, downloadable, warning) = result_label(view_model, &result);
+                let duration = result_duration(view_model, &result);
+                let row_height = row_height
+                    + if duration.is_some() {
+                        video_row_extra
+                    } else {
+                        0.0
+                    };
                 let title = result_title(ui, &theme, &filename, warning.as_deref());
                 if show_result(
                     ui,
                     &theme,
-                    url,
+                    result.url,
                     title,
                     row_height,
                     downloadable,
-                    (duration.as_deref(), kind, view_model),
+                    (duration.as_deref(), result.file_kind, view_model),
                 ) {
-                    selected = Some(url.clone());
-                }
-            }
-            for (url, option) in subtitles {
-                let detail = view_model.translate("browser.find_files.hls_subtitles");
-                let filename = format!("{} · {detail}", option.name);
-                let title = result_title(ui, &theme, &filename, None);
-                if show_result(
-                    ui,
-                    &theme,
-                    url,
-                    title,
-                    row_height,
-                    true,
-                    (None, FileKind::Text, view_model),
-                ) {
-                    selected = Some(url.to_owned());
+                    selected = Some(result.url.to_owned());
                 }
             }
             selected
         })
         .inner
+}
+
+fn result_label(view_model: &ViewModel, result: &FileResult<'_>) -> (String, bool, Option<String>) {
+    let (detail, downloadable, warning) = match &result.kind {
+        FileResultKind::Hls(role) => (
+            hls_detail(view_model, role),
+            role.is_downloadable(),
+            matches!(role, HlsRole::Media(_))
+                .then(|| view_model.translate("browser.find_files.hls_may_omit_audio")),
+        ),
+        FileResultKind::Dash => (
+            view_model.translate("browser.find_files.dash_manifest"),
+            true,
+            None,
+        ),
+        FileResultKind::Subtitle(option) => {
+            let detail = view_model.translate("browser.find_files.hls_subtitles");
+            return (format!("{} · {detail}", option.name), true, None);
+        }
+        FileResultKind::File | FileResultKind::Video => {
+            return (preview_filename(result.url), true, None);
+        }
+    };
+    let filename = preview_filename(result.url);
+    (format!("{filename} · {detail}"), downloadable, warning)
+}
+
+fn result_duration(view_model: &ViewModel, result: &FileResult<'_>) -> Option<String> {
+    if !matches!(
+        result.kind,
+        FileResultKind::Video | FileResultKind::Hls(_) | FileResultKind::Dash
+    ) {
+        return None;
+    }
+    let value = format_video_duration(result.duration);
+    Some(
+        view_model
+            .translate("browser.find_files.duration_value")
+            .replace("{duration}", &value),
+    )
 }
 
 fn result_title(ui: &egui::Ui, theme: &Theme, filename: &str, warning: Option<&str>) -> LayoutJob {
@@ -313,8 +308,7 @@ fn result_icon(kind: FileKind) -> (egui::ImageSource<'static>, &'static str) {
     }
 }
 
-fn hls_detail(view_model: &ViewModel, url: &str) -> (Option<String>, bool, bool) {
-    let role = view_model.hls_role(url);
+fn hls_detail(view_model: &ViewModel, role: &HlsRole<'_>) -> String {
     let key = match role {
         HlsRole::Master(Some(_)) => "browser.find_files.hls_master_audio",
         HlsRole::Master(None) => "browser.find_files.hls_master",
@@ -323,13 +317,9 @@ fn hls_detail(view_model: &ViewModel, url: &str) -> (Option<String>, bool, bool)
         HlsRole::Subtitles => "browser.find_files.hls_subtitles",
         HlsRole::Unknown => "browser.find_files.hls_manifest",
     };
-    let mut detail = view_model.translate(key);
+    let detail = view_model.translate(key);
     if let HlsRole::Master(Some(name)) = role {
-        detail = detail.replace("{language}", name);
+        return detail.replace("{language}", name);
     }
-    (
-        Some(detail),
-        role.is_downloadable(),
-        matches!(role, HlsRole::Media(_)),
-    )
+    detail
 }

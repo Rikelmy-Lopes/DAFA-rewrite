@@ -1,16 +1,13 @@
 //! File finder modal and preference intents.
 
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{sync::Arc, time::Instant};
 
 use dafa_core::features::file_finder::{
-    FileScan, InspectionRequest, ManifestInspection, ManifestKind, ScanResults,
+    FileResult, FileScan, InspectionRequest, ManifestInspection, ManifestKind, ScanCoverage,
 };
 use dafa_core::features::settings::commands::SetFileFinder;
 use dafa_core::features::settings::model::FileFinderSettings;
-use dafa_core::features::video_downloads::{HlsRole, ManifestInspector, SubtitleOption};
+use dafa_core::features::video_downloads::ManifestInspector;
 use tokio::{runtime::Handle, task::JoinSet};
 
 use super::{BrowserCommand, ViewModel};
@@ -138,22 +135,19 @@ impl ViewModel {
         self.dispatch(Box::new(SetFileFinder { value: settings }), None);
     }
 
-    /// Returns the latest completed scan, if any.
-    pub fn file_scan_results(&self) -> Option<&ScanResults> {
-        self.browser.finder.scan.results()
+    /// Returns the latest completed scan's coverage, if any.
+    pub fn file_scan_coverage(&self) -> Option<ScanCoverage> {
+        self.browser.finder.scan.results().map(|scan| scan.coverage)
+    }
+
+    /// Returns the distinct resources shown in File Finder.
+    pub fn file_scan_results(&self) -> impl ExactSizeIterator<Item = FileResult<'_>> {
+        self.browser.finder.scan.distinct_results()
     }
 
     /// Returns the localized file finder label with the current result count.
     pub fn file_finder_label(&self) -> String {
-        let subtitles = self.browser.finder.scan.subtitle_results();
-        let count = subtitles.len()
-            + self.file_scan_results().map_or(0, |results| {
-                results
-                    .urls
-                    .iter()
-                    .filter(|url| !subtitles.contains_key(url.as_str()))
-                    .count()
-            });
+        let count = self.file_scan_results().len();
         self.translate("browser.find_files")
             .replace("{count}", &count.to_string())
     }
@@ -165,27 +159,6 @@ impl ViewModel {
 
     pub(super) fn poll_inspections(&mut self) {
         self.browser.finder.poll_inspections(&self.runtime);
-    }
-
-    /// Returns a manifest result's inspected media duration.
-    pub fn video_duration(&self, url: &str) -> Option<Duration> {
-        self.browser.finder.scan.video_duration(url)
-    }
-
-    /// Returns an inspected HLS result's role and its verified master, when available.
-    pub fn hls_role(&self, url: &str) -> HlsRole<'_> {
-        self.browser.finder.scan.hls_role(url)
-    }
-
-    /// Lists subtitle resources for the current Find Files results.
-    pub fn found_subtitles(&self) -> std::collections::BTreeMap<&str, &SubtitleOption> {
-        self.browser
-            .finder
-            .scan
-            .subtitle_results()
-            .into_iter()
-            .map(|(url, (option, _))| (url, option))
-            .collect()
     }
 
     /// Opens the download dialog for the selected URL.
