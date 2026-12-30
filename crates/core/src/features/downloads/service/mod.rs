@@ -12,12 +12,8 @@ use std::sync::{Arc, Mutex};
 use time::OffsetDateTime;
 
 use crate::clock::Clock;
-use crate::dispatch::{Command, CommandError, EventBus};
+use crate::dispatch::EventBus;
 use crate::features::downloads::bandwidth::BandwidthGovernor;
-use crate::features::downloads::commands::{
-    CancelDownload, EnqueueDownload, PauseDownload, RemoveDownload, RemoveDownloads,
-    ResumeDownload, RetryDownload, SetDownloadBandwidthLimit,
-};
 use crate::features::downloads::error::DownloadError;
 use crate::features::downloads::events::QueueChanged;
 use crate::features::downloads::model::download::Download;
@@ -47,7 +43,7 @@ mod use_cases;
 mod test_support;
 
 use crate::features::video_downloads::{VideoOption, VideoSource, VideoTransfer};
-pub use handlers::{command_ids, register_handlers};
+pub use handlers::register_handlers;
 
 /// Ports and settings that the downloads service needs.
 pub struct DownloadsPorts {
@@ -359,49 +355,6 @@ impl DownloadsService {
         self.shared.state.save(&queue)
     }
 
-    /// Applies one command. Events are published before the call returns;
-    /// transfers continue in the background.
-    ///
-    /// # Errors
-    ///
-    /// Returns a typed [`CommandError`] and changes nothing when the command is
-    /// unknown, references a missing download or is illegal in its state.
-    pub async fn apply(&self, command: &dyn Command) -> Result<(), CommandError> {
-        let any = command.as_any();
-        if let Some(enqueue) = any.downcast_ref::<EnqueueDownload>() {
-            self.enqueue(enqueue).await?;
-            Ok(())
-        } else if let Some(pause) = any.downcast_ref::<PauseDownload>() {
-            self.pause(pause.id)?;
-            Ok(())
-        } else if let Some(resume) = any.downcast_ref::<ResumeDownload>() {
-            self.resume(resume.id)?;
-            Ok(())
-        } else if let Some(cancel) = any.downcast_ref::<CancelDownload>() {
-            self.cancel(cancel.id, true)?;
-            Ok(())
-        } else if let Some(retry) = any.downcast_ref::<RetryDownload>() {
-            self.retry(retry.id)?;
-            Ok(())
-        } else if let Some(retry) =
-            any.downcast_ref::<crate::features::downloads::commands::RetryVideoDownload>()
-        {
-            self.retry_video(retry)?;
-            Ok(())
-        } else if let Some(remove) = any.downcast_ref::<RemoveDownload>() {
-            self.remove(remove.id).await?;
-            Ok(())
-        } else if let Some(remove) = any.downcast_ref::<RemoveDownloads>() {
-            self.remove_selected(remove).await?;
-            Ok(())
-        } else if let Some(limit) = any.downcast_ref::<SetDownloadBandwidthLimit>() {
-            self.set_bandwidth_limit(limit.id, limit.limit)?;
-            Ok(())
-        } else {
-            Err(CommandError::Unknown(command.id()))
-        }
-    }
-
     /// Stops every transfer, waits for the workers and persists the queue.
     ///
     /// # Errors
@@ -440,6 +393,7 @@ mod tests {
     use url::Url;
 
     use super::*;
+    use crate::features::downloads::commands::ResumeDownload;
     use crate::features::downloads::service::test_support::*;
 
     #[test]

@@ -23,4 +23,4 @@ pub use ports::{
     ConcurrencyLimitSink, ConfigLoad, ConfigStore, ConfigWarningKind, LogLevelSink,
     SegmentCountSink, SpeedLimitSink,
 };
-pub use service::{command_ids, register_handlers, SettingsLoad, SettingsService};
+pub use service::{register_handlers, SettingsLoad, SettingsService};

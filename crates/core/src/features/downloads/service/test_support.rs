@@ -13,6 +13,8 @@ use url::Url;
 
 use super::*;
 use crate::clock::Clock;
+use crate::dispatch::{Command, CommandError, Dispatcher};
+use crate::features::downloads::commands::EnqueueDownload;
 use crate::features::downloads::model::filename::{filename_from_url, FALLBACK_FILENAME};
 use crate::features::downloads::model::queue::Queue;
 use crate::features::downloads::model::segment::Segment;
@@ -27,6 +29,14 @@ use crate::ports::fs::StorageError;
 use crate::ports::net::{
     ByteRange, HeadResponse, HttpError, HttpFuture, HttpOrigin, HttpResponse, ResponseBody,
 };
+
+impl DownloadsService {
+    pub(super) async fn apply(&self, command: &dyn Command) -> Result<(), CommandError> {
+        let dispatcher = Dispatcher::new(Arc::clone(&self.shared.events));
+        register_handlers(&dispatcher, self.clone());
+        dispatcher.dispatch(command).await
+    }
+}
 
 #[derive(Debug)]
 pub(super) struct FixedClock(pub(super) OffsetDateTime);

@@ -1,9 +1,8 @@
 //! Commands owned by the downloads feature.
 
-use std::any::Any;
 use std::path::PathBuf;
 
-use crate::dispatch::{Command, CommandId};
+use crate::dispatch::{CommandId, TypedCommand};
 use crate::features::video_downloads::VideoSource;
 use crate::ids::DownloadId;
 
@@ -58,14 +57,8 @@ impl EnqueueDownload {
     }
 }
 
-impl Command for EnqueueDownload {
-    fn id(&self) -> CommandId {
-        Self::ID
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
+impl TypedCommand for EnqueueDownload {
+    const ID: CommandId = EnqueueDownload::ID;
 }
 
 /// Pauses a queued or running download.
@@ -80,14 +73,8 @@ impl PauseDownload {
     pub const ID: CommandId = CommandId::new("downloads.pause");
 }
 
-impl Command for PauseDownload {
-    fn id(&self) -> CommandId {
-        Self::ID
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
+impl TypedCommand for PauseDownload {
+    const ID: CommandId = PauseDownload::ID;
 }
 
 /// Starts an added download or resumes a paused one.
@@ -102,14 +89,8 @@ impl ResumeDownload {
     pub const ID: CommandId = CommandId::new("downloads.resume");
 }
 
-impl Command for ResumeDownload {
-    fn id(&self) -> CommandId {
-        Self::ID
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
+impl TypedCommand for ResumeDownload {
+    const ID: CommandId = ResumeDownload::ID;
 }
 
 /// Cancels a download and keeps partial data.
@@ -124,14 +105,8 @@ impl CancelDownload {
     pub const ID: CommandId = CommandId::new("downloads.cancel");
 }
 
-impl Command for CancelDownload {
-    fn id(&self) -> CommandId {
-        Self::ID
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
+impl TypedCommand for CancelDownload {
+    const ID: CommandId = CancelDownload::ID;
 }
 
 /// Retries a failed download from the beginning.
@@ -146,14 +121,8 @@ impl RetryDownload {
     pub const ID: CommandId = CommandId::new("downloads.retry");
 }
 
-impl Command for RetryDownload {
-    fn id(&self) -> CommandId {
-        Self::ID
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
+impl TypedCommand for RetryDownload {
+    const ID: CommandId = RetryDownload::ID;
 }
 
 /// Queues a failed video again with a newly selected resolution.
@@ -172,14 +141,8 @@ impl RetryVideoDownload {
     pub const ID: CommandId = CommandId::new("downloads.retry_video");
 }
 
-impl Command for RetryVideoDownload {
-    fn id(&self) -> CommandId {
-        Self::ID
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
+impl TypedCommand for RetryVideoDownload {
+    const ID: CommandId = RetryVideoDownload::ID;
 }
 
 /// Removes a download and deletes its partial data.
@@ -194,14 +157,8 @@ impl RemoveDownload {
     pub const ID: CommandId = CommandId::new("downloads.remove");
 }
 
-impl Command for RemoveDownload {
-    fn id(&self) -> CommandId {
-        Self::ID
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
+impl TypedCommand for RemoveDownload {
+    const ID: CommandId = RemoveDownload::ID;
 }
 
 /// File policy for removing selected downloads.
@@ -227,14 +184,8 @@ impl RemoveDownloads {
     pub const ID: CommandId = CommandId::new("downloads.remove_selected");
 }
 
-impl Command for RemoveDownloads {
-    fn id(&self) -> CommandId {
-        Self::ID
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
+impl TypedCommand for RemoveDownloads {
+    const ID: CommandId = RemoveDownloads::ID;
 }
 
 /// Changes the optional per-download bandwidth limit.
@@ -251,49 +202,33 @@ impl SetDownloadBandwidthLimit {
     pub const ID: CommandId = CommandId::new("downloads.set_bandwidth_limit");
 }
 
-impl Command for SetDownloadBandwidthLimit {
-    fn id(&self) -> CommandId {
-        Self::ID
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
-/// Returns every download command identifier.
-#[must_use]
-pub fn command_ids() -> [CommandId; 9] {
-    [
-        EnqueueDownload::ID,
-        PauseDownload::ID,
-        ResumeDownload::ID,
-        CancelDownload::ID,
-        RetryDownload::ID,
-        RetryVideoDownload::ID,
-        RemoveDownload::ID,
-        RemoveDownloads::ID,
-        SetDownloadBandwidthLimit::ID,
-    ]
+impl TypedCommand for SetDownloadBandwidthLimit {
+    const ID: CommandId = SetDownloadBandwidthLimit::ID;
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-
     use super::*;
 
     #[test]
     fn command_ids_are_unique_and_stable() {
-        let ids = command_ids();
-        let unique: HashSet<_> = ids.iter().copied().collect();
+        let expected = [
+            (EnqueueDownload::ID, "downloads.enqueue"),
+            (PauseDownload::ID, "downloads.pause"),
+            (ResumeDownload::ID, "downloads.resume"),
+            (CancelDownload::ID, "downloads.cancel"),
+            (RetryDownload::ID, "downloads.retry"),
+            (RetryVideoDownload::ID, "downloads.retry_video"),
+            (RemoveDownload::ID, "downloads.remove"),
+            (RemoveDownloads::ID, "downloads.remove_selected"),
+            (
+                SetDownloadBandwidthLimit::ID,
+                "downloads.set_bandwidth_limit",
+            ),
+        ];
 
-        assert_eq!(unique.len(), ids.len());
-        assert_eq!(EnqueueDownload::ID.as_str(), "downloads.enqueue");
-        assert_eq!(
-            SetDownloadBandwidthLimit::ID.as_str(),
-            "downloads.set_bandwidth_limit"
-        );
-        assert_eq!(RemoveDownloads::ID.as_str(), "downloads.remove_selected");
+        for (id, name) in expected {
+            assert_eq!(id.as_str(), name);
+        }
     }
 }

@@ -10,6 +10,7 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
+use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
@@ -50,6 +51,22 @@ pub trait Command: Send + Sync + fmt::Debug {
     fn as_any(&self) -> &dyn Any;
 }
 
+/// A concrete command with an identifier available at registration time.
+pub trait TypedCommand: Any + Send + Sync + fmt::Debug {
+    /// Stable identifier used for registration and dispatch.
+    const ID: CommandId;
+}
+
+impl<C: TypedCommand> Command for C {
+    fn id(&self) -> CommandId {
+        C::ID
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
 /// A result published to subscribers after a command execution.
 pub trait Event: Send + Sync + fmt::Debug {
     /// Returns a stable event name used in logs and tests.
@@ -62,6 +79,9 @@ pub trait Event: Send + Sync + fmt::Debug {
 /// Boxed future returned by asynchronous handlers.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Events produced by a command or the error that stopped it.
+pub type CommandResult = Result<Vec<Arc<dyn Event>>, CommandError>;
+
 /// Handles one or more command types registered with a [`Dispatcher`].
 pub trait CommandHandler: Send + Sync {
     /// Executes the command and returns the events to publish.
@@ -69,6 +89,26 @@ pub trait CommandHandler: Send + Sync {
         &'a self,
         command: &'a dyn Command,
     ) -> BoxFuture<'a, Result<Vec<Arc<dyn Event>>, CommandError>>;
+}
+
+struct TypedHandler<C, S, F> {
+    state: Arc<S>,
+    handle: F,
+    command: PhantomData<C>,
+}
+
+impl<C, S, F> CommandHandler for TypedHandler<C, S, F>
+where
+    C: TypedCommand,
+    S: Send + Sync,
+    F: for<'a> Fn(&'a S, &'a C) -> BoxFuture<'a, CommandResult> + Send + Sync,
+{
+    fn handle<'a>(&'a self, command: &'a dyn Command) -> BoxFuture<'a, CommandResult> {
+        match command.as_any().downcast_ref::<C>() {
+            Some(command) => (self.handle)(&self.state, command),
+            None => Box::pin(async { Err(CommandError::Unknown(C::ID)) }),
+        }
+    }
 }
 
 /// Failure while dispatching or executing a command.
@@ -141,6 +181,25 @@ impl Dispatcher {
         handlers.insert(id, handler);
     }
 
+    /// Registers a concrete command handler using the command type's stable identifier.
+    pub fn register_typed<C, S>(
+        &self,
+        state: Arc<S>,
+        handle: impl for<'a> Fn(&'a S, &'a C) -> BoxFuture<'a, CommandResult> + Send + Sync + 'static,
+    ) where
+        C: TypedCommand,
+        S: Send + Sync + 'static,
+    {
+        self.register(
+            C::ID,
+            Arc::new(TypedHandler {
+                state,
+                handle,
+                command: PhantomData,
+            }),
+        );
+    }
+
     /// Dispatches a command to its handler and publishes the returned events.
     ///
     /// # Errors
@@ -186,9 +245,16 @@ mod tests {
     #[derive(Debug)]
     struct Ping;
 
-    impl Command for Ping {
+    impl TypedCommand for Ping {
+        const ID: CommandId = CommandId::new("test.ping");
+    }
+
+    #[derive(Debug)]
+    struct NotPing;
+
+    impl Command for NotPing {
         fn id(&self) -> CommandId {
-            CommandId::new("test.ping")
+            Ping::ID
         }
 
         fn as_any(&self) -> &dyn Any {
@@ -252,12 +318,12 @@ mod tests {
         let mut subscription = bus.subscribe();
         let dispatcher = Dispatcher::new(Arc::clone(&bus));
         let calls = Arc::new(AtomicUsize::new(0));
-        dispatcher.register(
-            Ping.id(),
+        dispatcher.register_typed(
             Arc::new(CountingHandler {
                 calls: Arc::clone(&calls),
                 fail: false,
             }),
+            |handler, command: &Ping| handler.handle(command),
         );
 
         dispatcher.dispatch(&Ping).await.expect("dispatch succeeds");
@@ -265,6 +331,27 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         let event = subscription.recv().await.expect("event arrives");
         assert_eq!(event.name(), "Pong");
+    }
+
+    #[tokio::test]
+    async fn typed_handler_rejects_a_different_type_with_the_same_id() {
+        let bus = Arc::new(EventBus::new(4));
+        let mut subscription = bus.subscribe();
+        let dispatcher = Dispatcher::new(bus);
+        let calls = Arc::new(AtomicUsize::new(0));
+        dispatcher.register_typed(
+            Arc::new(CountingHandler {
+                calls: Arc::clone(&calls),
+                fail: false,
+            }),
+            |handler, command: &Ping| handler.handle(command),
+        );
+
+        let result = dispatcher.dispatch(&NotPing).await;
+
+        assert!(matches!(result, Err(CommandError::Unknown(id)) if id == Ping::ID));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(subscription.try_recv().is_none());
     }
 
     #[tokio::test]

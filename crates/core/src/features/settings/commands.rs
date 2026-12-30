@@ -1,8 +1,6 @@
 //! Commands owned by the settings feature.
 
-use std::any::Any;
-
-use crate::dispatch::{Command, CommandId};
+use crate::dispatch::{CommandId, TypedCommand};
 use crate::features::settings::model::{FileFinderSettings, LogLevel, Theme};
 
 /// Changes the interface language.
@@ -17,14 +15,8 @@ impl SetLocale {
     pub const ID: CommandId = CommandId::new("settings.set_locale");
 }
 
-impl Command for SetLocale {
-    fn id(&self) -> CommandId {
-        Self::ID
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
+impl TypedCommand for SetLocale {
+    const ID: CommandId = SetLocale::ID;
 }
 
 /// Changes the colour theme.
@@ -39,14 +31,8 @@ impl SetTheme {
     pub const ID: CommandId = CommandId::new("settings.set_theme");
 }
 
-impl Command for SetTheme {
-    fn id(&self) -> CommandId {
-        Self::ID
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
+impl TypedCommand for SetTheme {
+    const ID: CommandId = SetTheme::ID;
 }
 
 /// Changes the running download limit.
@@ -61,14 +47,8 @@ impl SetMaxConcurrentDownloads {
     pub const ID: CommandId = CommandId::new("settings.set_max_concurrent_downloads");
 }
 
-impl Command for SetMaxConcurrentDownloads {
-    fn id(&self) -> CommandId {
-        Self::ID
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
+impl TypedCommand for SetMaxConcurrentDownloads {
+    const ID: CommandId = SetMaxConcurrentDownloads::ID;
 }
 
 /// Changes the aggregate bandwidth cap.
@@ -83,14 +63,8 @@ impl SetMaxDownloadSpeed {
     pub const ID: CommandId = CommandId::new("settings.set_max_download_speed");
 }
 
-impl Command for SetMaxDownloadSpeed {
-    fn id(&self) -> CommandId {
-        Self::ID
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
+impl TypedCommand for SetMaxDownloadSpeed {
+    const ID: CommandId = SetMaxDownloadSpeed::ID;
 }
 
 /// Changes the segment count.
@@ -105,14 +79,8 @@ impl SetSegmentCount {
     pub const ID: CommandId = CommandId::new("settings.set_segment_count");
 }
 
-impl Command for SetSegmentCount {
-    fn id(&self) -> CommandId {
-        Self::ID
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
+impl TypedCommand for SetSegmentCount {
+    const ID: CommandId = SetSegmentCount::ID;
 }
 
 /// Shows or hides the embedded browser.
@@ -127,14 +95,8 @@ impl SetWebviewEnabled {
     pub const ID: CommandId = CommandId::new("settings.set_webview_enabled");
 }
 
-impl Command for SetWebviewEnabled {
-    fn id(&self) -> CommandId {
-        Self::ID
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
+impl TypedCommand for SetWebviewEnabled {
+    const ID: CommandId = SetWebviewEnabled::ID;
 }
 
 /// Saves the browser file finder filters and scan depth.
@@ -149,14 +111,8 @@ impl SetFileFinder {
     pub const ID: CommandId = CommandId::new("settings.set_file_finder");
 }
 
-impl Command for SetFileFinder {
-    fn id(&self) -> CommandId {
-        Self::ID
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
+impl TypedCommand for SetFileFinder {
+    const ID: CommandId = SetFileFinder::ID;
 }
 
 /// Changes the minimum log level.
@@ -171,14 +127,8 @@ impl SetLogLevel {
     pub const ID: CommandId = CommandId::new("settings.set_log_level");
 }
 
-impl Command for SetLogLevel {
-    fn id(&self) -> CommandId {
-        Self::ID
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
+impl TypedCommand for SetLogLevel {
+    const ID: CommandId = SetLogLevel::ID;
 }
 
 /// Saves every field edited in the settings form in one operation.
@@ -205,14 +155,8 @@ impl SaveSettings {
     pub const ID: CommandId = CommandId::new("settings.save");
 }
 
-impl Command for SaveSettings {
-    fn id(&self) -> CommandId {
-        Self::ID
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
+impl TypedCommand for SaveSettings {
+    const ID: CommandId = SaveSettings::ID;
 }
 
 /// Changes the visibility of dependency logs.
@@ -227,20 +171,37 @@ impl SetShowLibraryLogs {
     pub const ID: CommandId = CommandId::new("settings.set_show_library_logs");
 }
 
-impl Command for SetShowLibraryLogs {
-    fn id(&self) -> CommandId {
-        Self::ID
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
+impl TypedCommand for SetShowLibraryLogs {
+    const ID: CommandId = SetShowLibraryLogs::ID;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dispatch::Command;
 
+    #[test]
+    fn command_ids_are_unique_and_stable() {
+        let expected = [
+            (SetLocale::ID, "settings.set_locale"),
+            (SetTheme::ID, "settings.set_theme"),
+            (
+                SetMaxConcurrentDownloads::ID,
+                "settings.set_max_concurrent_downloads",
+            ),
+            (SetMaxDownloadSpeed::ID, "settings.set_max_download_speed"),
+            (SetSegmentCount::ID, "settings.set_segment_count"),
+            (SetWebviewEnabled::ID, "settings.set_webview_enabled"),
+            (SetFileFinder::ID, "settings.set_file_finder"),
+            (SetLogLevel::ID, "settings.set_log_level"),
+            (SetShowLibraryLogs::ID, "settings.set_show_library_logs"),
+            (SaveSettings::ID, "settings.save"),
+        ];
+
+        for (id, name) in expected {
+            assert_eq!(id.as_str(), name);
+        }
+    }
     #[test]
     fn show_library_logs_command_has_a_stable_id() {
         assert_eq!(
