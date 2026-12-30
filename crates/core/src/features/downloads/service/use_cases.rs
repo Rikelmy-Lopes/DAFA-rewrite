@@ -21,6 +21,7 @@ use crate::features::downloads::model::filename::{
     filename_from_url, is_valid_explicit_filename, split_extension,
 };
 use crate::features::downloads::model::progress::Progress;
+use crate::features::downloads::model::queue::Queue;
 use crate::features::downloads::model::state::{DownloadState, TransitionError};
 use crate::features::downloads::service::runner::{
     checkpoint_bytes, queue_changed, start_ready, Shared,
@@ -42,6 +43,15 @@ enum DownloadSource {
         source: VideoSource,
         estimated_bytes: Option<u64>,
     },
+}
+
+struct PreparedEnqueue {
+    url: Url,
+    directory: PathBuf,
+    requested_filename: Option<String>,
+    suggested_filename: String,
+    source: DownloadSource,
+    companion: Option<(Url, VideoSource)>,
 }
 
 /// File cleanup selected for one removal.
@@ -186,6 +196,34 @@ impl DownloadsService {
         command: &EnqueueDownload,
         events: CommandEvents<'_>,
     ) -> Result<(), CommandError> {
+        // A stalled server must not block another enqueue's queue update.
+        let prepared = self.prepare_enqueue(command).await?;
+        let _enqueue = self.shared.enqueue_gate.lock().await;
+        // Another enqueue may have claimed a path during discovery.
+        let occupied = self.occupied_paths().map_err(command_error)?;
+        let (download, subtitle) = self.build_enqueue_downloads(prepared, command, &occupied)?;
+        {
+            let Ok(mut queue) = self.shared.queue.lock() else {
+                return Err(DownloadError::Storage("queue lock poisoned".to_owned()).into());
+            };
+            let (id, subtitle_id) = self.commit_enqueue(&mut queue, download, subtitle)?;
+            // A worker can admit queued items as soon as this lock is released.
+            events.publish(DownloadQueued { id });
+            if let Some(id) = subtitle_id {
+                events.publish(DownloadQueued { id });
+            }
+            events.publish(queue_changed(&queue));
+        }
+        if command.mode == EnqueueMode::Start {
+            start_ready(&self.shared);
+        }
+        Ok(())
+    }
+
+    async fn prepare_enqueue(
+        &self,
+        command: &EnqueueDownload,
+    ) -> Result<PreparedEnqueue, CommandError> {
         if command
             .filename
             .as_deref()
@@ -199,8 +237,6 @@ impl DownloadsService {
             .clone()
             .unwrap_or_else(|| self.shared.directory.clone());
         let occupied = self.occupied_paths().map_err(command_error)?;
-        // The HEAD runs outside the gate so one unresponsive server cannot stall
-        // every later enqueue. The gate is taken only for the queue mutation.
         let (format, head) = self
             .classify_source(&url, command.video.as_ref().map(|source| source.format))
             .await?;
@@ -227,47 +263,82 @@ impl DownloadsService {
             )
             .into());
         }
-        let video_extension = video.as_ref().map_or("mp4", VideoSource::file_extension);
-        let target = if video.is_some() {
-            ResolvedTarget {
-                filename: video_filename(&url, video_extension),
-                total_size: None,
-                supports_ranges: false,
-                representation: None,
+        let companion = companion.map(|url| {
+            let origin = video.as_ref().and_then(|source| source.origin.clone());
+            (url, VideoSource::subtitle(origin))
+        });
+        let (source, suggested_filename, requested_filename) = match video {
+            Some(source) => {
+                let extension = source.file_extension();
+                let requested = command
+                    .filename
+                    .as_deref()
+                    .map(|name| with_extension(name, extension));
+                if requested
+                    .as_deref()
+                    .is_some_and(|name| !is_valid_explicit_filename(name))
+                {
+                    return Err(DownloadError::InvalidFilename.into());
+                }
+                (
+                    DownloadSource::Video {
+                        source,
+                        estimated_bytes,
+                    },
+                    video_filename(&url, extension),
+                    requested,
+                )
             }
-        } else {
-            self.resolve_direct_file(&url, &directory, &occupied, head)
-                .await?
+            None => {
+                let target = self
+                    .resolve_direct_file(&url, &directory, &occupied, head)
+                    .await?;
+                let suggested = target.filename.clone();
+                (
+                    DownloadSource::File(target),
+                    suggested,
+                    command.filename.clone(),
+                )
+            }
         };
-        let _enqueue = self.shared.enqueue_gate.lock().await;
-        // Re-read the queue because another enqueue may have finished while the
-        // HEAD was in flight.
-        let occupied = self.occupied_paths().map_err(command_error)?;
+        Ok(PreparedEnqueue {
+            url,
+            directory,
+            requested_filename,
+            suggested_filename,
+            source,
+            companion,
+        })
+    }
+
+    fn build_enqueue_downloads(
+        &self,
+        prepared: PreparedEnqueue,
+        command: &EnqueueDownload,
+        occupied: &HashSet<PathBuf>,
+    ) -> Result<(Download, Option<Download>), CommandError> {
+        let PreparedEnqueue {
+            url,
+            directory,
+            requested_filename,
+            suggested_filename,
+            source,
+            companion,
+        } = prepared;
         let id = self.shared.ids.next_id();
-        let video_name = command
-            .filename
-            .as_deref()
-            .filter(|_| video.is_some())
-            .map(|name| with_extension(name, video_extension));
-        if video_name
-            .as_deref()
-            .is_some_and(|name| !is_valid_explicit_filename(name))
-        {
-            return Err(DownloadError::InvalidFilename.into());
-        }
-        let requested = video_name.as_deref().or(command.filename.as_deref());
+        let requested = requested_filename.as_deref();
         let filename = if companion.is_some() {
             resolve_video_with_subtitle(
-                requested.unwrap_or(&target.filename),
+                requested.unwrap_or(&suggested_filename),
                 &directory,
                 &*self.shared.probe,
-                &occupied,
+                occupied,
             )?
         } else {
-            self.resolve_queue_filename(requested, &target.filename, &directory, &occupied)?
+            self.resolve_queue_filename(requested, &suggested_filename, &directory, occupied)?
         };
         let subtitle = companion
-            .map(|url| {
+            .map(|(url, source)| {
                 let (stem, _) = split_extension(&filename);
                 self.create_download(
                     self.shared.ids.next_id(),
@@ -276,23 +347,24 @@ impl DownloadsService {
                     format!("{stem}.{SUBTITLE_EXTENSION}"),
                     command,
                     DownloadSource::Video {
-                        source: VideoSource::subtitle(
-                            video.as_ref().and_then(|source| source.origin.clone()),
-                        ),
+                        source,
                         estimated_bytes: None,
                     },
                 )
             })
             .transpose()?;
-        let subtitle_id = subtitle.as_ref().map(|download| download.id);
-        let source = match video {
-            Some(source) => DownloadSource::Video {
-                source,
-                estimated_bytes,
-            },
-            None => DownloadSource::File(target),
-        };
         let download = self.create_download(id, url, &directory, filename, command, source)?;
+        Ok((download, subtitle))
+    }
+
+    fn commit_enqueue(
+        &self,
+        queue: &mut Queue,
+        download: Download,
+        subtitle: Option<Download>,
+    ) -> Result<(DownloadId, Option<DownloadId>), CommandError> {
+        let id = download.id;
+        let subtitle_id = subtitle.as_ref().map(|download| download.id);
         tracing::info!(
             id = %id,
             url = %redact_url(&download.source_url),
@@ -301,32 +373,18 @@ impl DownloadsService {
             state = ?download.state,
             "adding download to queue"
         );
-        {
-            let Ok(mut queue) = self.shared.queue.lock() else {
-                return Err(DownloadError::Storage("queue lock poisoned".to_owned()).into());
-            };
-            queue.add(download);
-            if let Some(subtitle) = subtitle {
-                queue.add(subtitle);
-            }
-            if let Err(error) = self.shared.save_queue(&queue) {
-                queue.remove(id);
-                if let Some(id) = subtitle_id {
-                    queue.remove(id);
-                }
-                return Err(command_error(error));
-            }
-            // A worker can admit queued items as soon as this lock is released.
-            events.publish(DownloadQueued { id });
+        queue.add(download);
+        if let Some(subtitle) = subtitle {
+            queue.add(subtitle);
+        }
+        if let Err(error) = self.shared.save_queue(queue) {
+            queue.remove(id);
             if let Some(id) = subtitle_id {
-                events.publish(DownloadQueued { id });
+                queue.remove(id);
             }
-            events.publish(queue_changed(&queue));
+            return Err(command_error(error));
         }
-        if command.mode == EnqueueMode::Start {
-            start_ready(&self.shared);
-        }
-        Ok(())
+        Ok((id, subtitle_id))
     }
 
     fn resolve_queue_filename(
@@ -902,6 +960,21 @@ mod tests {
             .await
             .is_err());
         assert!(fixture.service.downloads().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_enqueue_commit_publishes_no_events() {
+        let fixture = video_fixture();
+        let mut events = fixture.events.subscribe();
+        fixture.state.fail_save.store(true, Ordering::SeqCst);
+
+        assert!(fixture
+            .service
+            .apply(&enqueue_hls_with_subtitle())
+            .await
+            .is_err());
+
+        assert!(drain(&mut events).is_empty());
     }
 
     #[tokio::test]
