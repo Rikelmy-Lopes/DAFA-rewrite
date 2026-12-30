@@ -192,7 +192,7 @@ impl VideoEngine {
             cancel,
             origin: request.source.origin.as_ref(),
         };
-        if request.source.subtitle_only {
+        if request.source.is_subtitle() {
             return self
                 .transfer_subtitle(request, cancel, progress, &manifests, started)
                 .await;
@@ -780,12 +780,8 @@ mod tests {
             id: DownloadId::from_uuid(uuid::Uuid::nil()),
             url: Url::parse(manifest).unwrap(),
             source: VideoSource {
-                format: VideoFormat::Hls,
-                resolution: None,
                 origin: Some(origin),
-                hls_variant: None,
-                audio_only: false,
-                subtitle_only: false,
+                ..VideoSource::new(VideoFormat::Hls)
             },
             output: root.join("video.mp4.part"),
             parallelism: 1,
@@ -837,12 +833,9 @@ mod tests {
             id: DownloadId::from_uuid(uuid::Uuid::nil()),
             url,
             source: VideoSource {
-                format: VideoFormat::Hls,
                 resolution: resolutions.last().copied(),
-                origin: None,
                 hls_variant: Some(variant),
-                audio_only: false,
-                subtitle_only: false,
+                ..VideoSource::new(VideoFormat::Hls)
             },
             output: directory.path().join("paired.mp4.part"),
             parallelism: 2,
@@ -873,12 +866,9 @@ mod tests {
             id: DownloadId::from_uuid(uuid::Uuid::nil()),
             url,
             source: VideoSource {
-                format: VideoFormat::Hls,
                 resolution: Some(360),
-                origin: None,
                 hls_variant: Some(variant),
-                audio_only: false,
-                subtitle_only: false,
+                ..VideoSource::new(VideoFormat::Hls)
             },
             output: directory.path().join("video.mp4.part"),
             parallelism: 2,
@@ -986,12 +976,9 @@ mod tests {
             id: DownloadId::from_uuid(uuid::Uuid::nil()),
             url: Url::parse("https://example.test/master").unwrap(),
             source: VideoSource {
-                format: VideoFormat::Hls,
                 resolution: Some(720),
                 origin: Some(origin),
-                hls_variant: None,
-                audio_only: false,
-                subtitle_only: false,
+                ..VideoSource::new(VideoFormat::Hls)
             },
             output: directory.path().join("video.mp4.part"),
             parallelism: 1,

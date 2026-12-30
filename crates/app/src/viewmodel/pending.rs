@@ -197,7 +197,7 @@ impl PendingDownload {
     /// Returns whether the dialog shows a duration field for this item.
     pub(crate) fn shows_duration(&self) -> bool {
         self.video()
-            .map_or_else(|| is_video_url(&self.url), |source| !source.subtitle_only)
+            .map_or_else(|| is_video_url(&self.url), VideoSource::supports_duration)
     }
 
     /// Returns the catalog key for a failed video preview.
@@ -229,7 +229,7 @@ impl PendingDownload {
         let PendingKind::Video(video) = &mut self.kind else {
             return None;
         };
-        if video.source.audio_only || video.retry.is_some() {
+        if !video.source.supports_companion_subtitles() || video.retry.is_some() {
             return None;
         }
         let options = video
@@ -459,12 +459,8 @@ mod tests {
             None,
         );
         let source = VideoSource {
-            format: VideoFormat::Hls,
             resolution: Some(480),
-            origin: None,
-            hls_variant: None,
-            audio_only: false,
-            subtitle_only: false,
+            ..VideoSource::new(VideoFormat::Hls)
         };
         let preview = DownloadPreview {
             filename: "1.mp4".to_owned(),
@@ -508,14 +504,7 @@ mod tests {
         let preview = DownloadPreview {
             filename: "1.mp4".to_owned(),
             kind: DownloadPreviewKind::Video {
-                source: VideoSource {
-                    format: VideoFormat::Hls,
-                    resolution: None,
-                    origin: None,
-                    hls_variant: None,
-                    audio_only: false,
-                    subtitle_only: false,
-                },
+                source: VideoSource::new(VideoFormat::Hls),
                 options: Vec::new(),
             },
         };

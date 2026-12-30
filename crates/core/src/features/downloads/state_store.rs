@@ -217,6 +217,7 @@ impl<F: FileSystem + 'static> DownloadStatePersistence for DownloadStateStore<F>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::features::video_downloads::{VideoFormat, VideoOutputKind};
     use crate::ports::fs::StdFileSystem;
 
     fn download(seed: u128, state: DownloadState, created: i64) -> Download {
@@ -298,25 +299,40 @@ mod tests {
     }
 
     #[test]
-    fn restore_keeps_the_selected_video_resolution_origin_and_variant() {
+    fn round_trip_preserves_each_video_output_kind_and_its_source() {
         let (_directory, store) = store();
         let mut queue = Queue::new();
-        let mut item = download(1, DownloadState::Paused, 10);
-        let source = VideoSource {
-            format: crate::features::video_downloads::VideoFormat::Hls,
-            resolution: Some(720),
-            origin: crate::ports::net::HttpOrigin::parse("https://player.example"),
-            hls_variant: Some(url::Url::parse("https://cdn.example/video.m3u8").unwrap()),
-            audio_only: true,
-            subtitle_only: false,
-        };
-        item.video = Some(source.clone());
-        queue.add(item);
+        let origin = crate::ports::net::HttpOrigin::parse("https://player.example");
+        let sources = [
+            VideoSource {
+                resolution: Some(720),
+                origin: origin.clone(),
+                hls_variant: Some(Url::parse("https://cdn.example/video.m3u8").unwrap()),
+                ..VideoSource::new(VideoFormat::Hls)
+            },
+            VideoSource {
+                origin: origin.clone(),
+                output_kind: VideoOutputKind::Audio,
+                ..VideoSource::new(VideoFormat::Hls)
+            },
+            VideoSource::subtitle(origin),
+        ];
+        for (seed, source) in (1..).zip(&sources) {
+            let mut item = download(seed, DownloadState::Paused, 10);
+            item.video = Some(source.clone());
+            queue.add(item);
+        }
 
         store.save(&queue).expect("save");
         let restored = store.load().expect("load");
 
-        assert_eq!(restored.queue.ordered()[0].video, Some(source));
+        let actual: Vec<_> = restored
+            .queue
+            .ordered()
+            .iter()
+            .map(|item| item.video.as_ref().unwrap())
+            .collect();
+        assert_eq!(actual, sources.iter().collect::<Vec<_>>());
     }
 
     #[test]
@@ -342,6 +358,36 @@ mod tests {
 
         assert_eq!(source.origin, None);
         assert_eq!(source.hls_variant, None);
+        assert_eq!(source.output_kind, VideoOutputKind::Video);
+    }
+
+    #[test]
+    fn video_record_keeps_the_legacy_output_fields() {
+        for (audio_only, subtitle_only, kind) in [
+            (false, false, VideoOutputKind::Video),
+            (true, false, VideoOutputKind::Audio),
+            (false, true, VideoOutputKind::Subtitle),
+        ] {
+            let legacy = serde_json::json!({
+                "format": "hls",
+                "resolution": null,
+                "audio_only": audio_only,
+                "subtitle_only": subtitle_only,
+            });
+            let source: VideoSource = serde_json::from_value(legacy.clone()).unwrap();
+
+            assert_eq!(source.output_kind, kind);
+            assert_eq!(serde_json::to_value(source).unwrap(), legacy);
+        }
+    }
+
+    #[test]
+    fn legacy_video_record_with_both_flags_keeps_subtitle_precedence() {
+        let source: VideoSource =
+            serde_json::from_str(r#"{"format":"hls","audio_only":true,"subtitle_only":true}"#)
+                .unwrap();
+
+        assert_eq!(source.output_kind, VideoOutputKind::Subtitle);
     }
 
     #[test]

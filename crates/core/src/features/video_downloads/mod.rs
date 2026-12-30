@@ -26,7 +26,48 @@ pub use subtitles::{SubtitleOption, SUBTITLE_EXTENSION};
 /// Output container extensions supported for video downloads.
 pub const OUTPUT_EXTENSIONS: [&str; 2] = ["mp4", "m4a"];
 
-/// Video source and the resolution selected in the dialog.
+/// The kind of file a media source produces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "SavedOutputFlags", into = "SavedOutputFlags")]
+pub enum VideoOutputKind {
+    /// An MP4 video.
+    Video,
+    /// An M4A audio file.
+    Audio,
+    /// A standalone WebVTT subtitle file.
+    Subtitle,
+}
+
+// Keep the queue format readable by older versions.
+#[derive(Serialize, Deserialize)]
+struct SavedOutputFlags {
+    audio_only: bool,
+    #[serde(default)]
+    subtitle_only: bool,
+}
+
+impl From<SavedOutputFlags> for VideoOutputKind {
+    fn from(flags: SavedOutputFlags) -> Self {
+        if flags.subtitle_only {
+            Self::Subtitle
+        } else if flags.audio_only {
+            Self::Audio
+        } else {
+            Self::Video
+        }
+    }
+}
+
+impl From<VideoOutputKind> for SavedOutputFlags {
+    fn from(kind: VideoOutputKind) -> Self {
+        Self {
+            audio_only: kind == VideoOutputKind::Audio,
+            subtitle_only: kind == VideoOutputKind::Subtitle,
+        }
+    }
+}
+
+/// Media source and the resolution selected in the dialog.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VideoSource {
     /// Manifest format.
@@ -39,11 +80,9 @@ pub struct VideoSource {
     /// Exact child playlist required when downloading a matched HLS variant with audio.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hls_variant: Option<Url>,
-    /// Whether the selected source contains only an audio track.
-    pub audio_only: bool,
-    /// Whether this source produces a standalone WebVTT file.
-    #[serde(default)]
-    pub subtitle_only: bool,
+    /// The kind of file to produce.
+    #[serde(flatten)]
+    pub output_kind: VideoOutputKind,
 }
 
 impl VideoSource {
@@ -55,8 +94,7 @@ impl VideoSource {
             resolution: None,
             origin: None,
             hls_variant: None,
-            audio_only: false,
-            subtitle_only: false,
+            output_kind: VideoOutputKind::Video,
         }
     }
 
@@ -65,20 +103,37 @@ impl VideoSource {
     pub fn subtitle(origin: Option<HttpOrigin>) -> Self {
         Self {
             origin,
-            subtitle_only: true,
+            output_kind: VideoOutputKind::Subtitle,
             ..Self::new(VideoFormat::Hls)
         }
+    }
+
+    /// Returns whether this source downloads a standalone subtitle.
+    #[must_use]
+    pub const fn is_subtitle(&self) -> bool {
+        matches!(self.output_kind, VideoOutputKind::Subtitle)
+    }
+
+    /// Returns whether the source can provide a media duration.
+    #[must_use]
+    pub const fn supports_duration(&self) -> bool {
+        !self.is_subtitle()
+    }
+
+    /// Returns whether a subtitle rendition can be queued with this source.
+    #[must_use]
+    pub const fn supports_companion_subtitles(&self) -> bool {
+        matches!(self.format, VideoFormat::Hls)
+            && matches!(self.output_kind, VideoOutputKind::Video)
     }
 
     /// Returns the extension matching the output container's content.
     #[must_use]
     pub const fn file_extension(&self) -> &'static str {
-        if self.subtitle_only {
-            SUBTITLE_EXTENSION
-        } else if self.audio_only {
-            OUTPUT_EXTENSIONS[1]
-        } else {
-            OUTPUT_EXTENSIONS[0]
+        match self.output_kind {
+            VideoOutputKind::Video => OUTPUT_EXTENSIONS[0],
+            VideoOutputKind::Audio => OUTPUT_EXTENSIONS[1],
+            VideoOutputKind::Subtitle => SUBTITLE_EXTENSION,
         }
     }
 }
@@ -338,6 +393,18 @@ fn supported_codecs(codecs: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_hls_video_supports_companion_subtitles() {
+        assert!(VideoSource::new(VideoFormat::Hls).supports_companion_subtitles());
+        assert!(!VideoSource::new(VideoFormat::Dash).supports_companion_subtitles());
+        assert!(!VideoSource {
+            output_kind: VideoOutputKind::Audio,
+            ..VideoSource::new(VideoFormat::Hls)
+        }
+        .supports_companion_subtitles());
+        assert!(!VideoSource::subtitle(None).supports_companion_subtitles());
+    }
 
     #[test]
     fn recognizes_video_file_and_manifest_urls() {

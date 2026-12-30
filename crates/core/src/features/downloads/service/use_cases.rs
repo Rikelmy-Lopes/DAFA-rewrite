@@ -96,7 +96,7 @@ impl DownloadsService {
     ) -> Result<DownloadPreview, CommandError> {
         let url = parse_source(url)?;
         let occupied = self.occupied_paths().map_err(command_error)?;
-        if let Some(source) = source.filter(|source| source.subtitle_only) {
+        if let Some(source) = source.filter(|source| source.is_subtitle()) {
             let filename = self.resolve_queue_filename(
                 None,
                 &video_filename(&url, SUBTITLE_EXTENSION),
@@ -218,9 +218,9 @@ impl DownloadsService {
             .map(|url| parse_source(url.as_str()))
             .transpose()?;
         if companion.is_some()
-            && !video.as_ref().is_some_and(|source| {
-                source.format == VideoFormat::Hls && !source.subtitle_only && !source.audio_only
-            })
+            && !video
+                .as_ref()
+                .is_some_and(VideoSource::supports_companion_subtitles)
         {
             return Err(DownloadError::InvalidValue(
                 "a subtitle rendition requires an HLS video".to_owned(),
@@ -799,6 +799,7 @@ mod tests {
     use crate::features::downloads::ports::SegmentLoad;
     use crate::features::downloads::ports::SegmentPersistence;
     use crate::features::downloads::service::test_support::*;
+    use crate::features::video_downloads::VideoOutputKind;
     use crate::ports::fs::StoragePort;
 
     fn enqueue_hls_with_subtitle() -> EnqueueDownload {
@@ -828,7 +829,7 @@ mod tests {
         assert_eq!(rows[1].filename, "movie-1.vtt");
         assert_ne!(rows[0].id, rows[1].id);
         assert!(rows.iter().all(|row| row.state == DownloadState::Added));
-        assert!(rows[1].video.as_ref().unwrap().subtitle_only);
+        assert!(rows[1].video.as_ref().unwrap().is_subtitle());
         assert_eq!(fixture.state.saves.load(Ordering::SeqCst), 1);
     }
 
@@ -967,12 +968,8 @@ mod tests {
         started.recv().await.expect("direct download started");
         let mut video = enqueue("https://example.test/watch");
         video.video = Some(VideoSource {
-            format: VideoFormat::Dash,
             resolution: Some(720),
-            origin: None,
-            hls_variant: None,
-            audio_only: false,
-            subtitle_only: false,
+            ..VideoSource::new(VideoFormat::Dash)
         });
         video.video_estimated_bytes = Some(720_000);
 
@@ -1123,14 +1120,7 @@ mod tests {
             DownloadPreview {
                 filename: "stream.mp4".to_owned(),
                 kind: DownloadPreviewKind::Video {
-                    source: VideoSource {
-                        format: VideoFormat::Hls,
-                        resolution: None,
-                        origin: None,
-                        hls_variant: None,
-                        audio_only: false,
-                        subtitle_only: false,
-                    },
+                    source: VideoSource::new(VideoFormat::Hls),
                     options: vec![VideoOption {
                         resolution: None,
                         estimated_bytes: None,
@@ -1204,12 +1194,8 @@ mod tests {
             #EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1,\npart.m4s\n#EXT-X-ENDLIST\n";
         let fixture = fixture(MemoryHttp::new(vec![manifest.to_vec()]), 1);
         let source = VideoSource {
-            format: VideoFormat::Hls,
-            resolution: None,
-            origin: None,
-            hls_variant: None,
-            audio_only: true,
-            subtitle_only: false,
+            output_kind: VideoOutputKind::Audio,
+            ..VideoSource::new(VideoFormat::Hls)
         };
 
         let preview = fixture
@@ -1243,12 +1229,8 @@ mod tests {
         let mut command = enqueue("https://example.test/song.m3u8");
         command.mode = EnqueueMode::Hold;
         command.video = Some(VideoSource {
-            format: VideoFormat::Hls,
-            resolution: None,
-            origin: None,
-            hls_variant: None,
-            audio_only: true,
-            subtitle_only: false,
+            output_kind: VideoOutputKind::Audio,
+            ..VideoSource::new(VideoFormat::Hls)
         });
         command.filename = Some("song.mp3".to_owned());
 
@@ -1281,14 +1263,7 @@ mod tests {
         assert_eq!(
             preview.kind,
             DownloadPreviewKind::Video {
-                source: VideoSource {
-                    format: VideoFormat::Hls,
-                    resolution: None,
-                    origin: None,
-                    hls_variant: None,
-                    audio_only: false,
-                    subtitle_only: false,
-                },
+                source: VideoSource::new(VideoFormat::Hls),
                 options: vec![VideoOption {
                     resolution: None,
                     estimated_bytes: Some(8192),

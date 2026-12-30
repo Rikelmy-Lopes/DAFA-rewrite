@@ -448,12 +448,8 @@ impl VideoTransfer for MemoryVideo {
 pub(super) fn enqueue_video() -> EnqueueDownload {
     let mut command = enqueue("https://example.test/watch");
     command.video = Some(VideoSource {
-        format: VideoFormat::Dash,
         resolution: Some(720),
-        origin: None,
-        hls_variant: None,
-        audio_only: false,
-        subtitle_only: false,
+        ..VideoSource::new(VideoFormat::Dash)
     });
     command
 }

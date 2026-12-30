@@ -7,7 +7,9 @@ use std::{
 
 use url::Url;
 
-use crate::features::video_downloads::{HlsPlaylist, HlsRole, SubtitleOption, VideoSource};
+use crate::features::video_downloads::{
+    HlsPlaylist, HlsRole, SubtitleOption, VideoOutputKind, VideoSource,
+};
 use crate::ports::net::HttpOrigin;
 
 use super::subtitle_json::SubtitleFormat;
@@ -192,13 +194,15 @@ impl FileScan {
     pub fn video_source(&self, url: &str) -> Option<VideoSource> {
         let results = self.results()?;
         let format = results.manifest_kind(url)?;
+        let output_kind = if format == ManifestKind::Hls && self.hls_role(url).is_audio_only() {
+            VideoOutputKind::Audio
+        } else {
+            VideoOutputKind::Video
+        };
         Some(VideoSource {
-            format,
-            resolution: None,
             origin: results.manifest_origin(url).cloned(),
-            hls_variant: None,
-            audio_only: format == ManifestKind::Hls && self.hls_role(url).is_audio_only(),
-            subtitle_only: false,
+            output_kind,
+            ..VideoSource::new(format)
         })
     }
 
