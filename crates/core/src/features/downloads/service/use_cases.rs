@@ -1643,19 +1643,8 @@ mod tests {
 
     #[tokio::test]
     async fn pause_keeps_partial_data_and_state_for_resume() {
-        let (signal, mut first_chunk) = mpsc::unbounded_channel();
-        let gate = Arc::new(Semaphore::new(0));
-        let fixture = fixture(
-            MemoryHttp::new(vec![b"hello".to_vec(), b"world".to_vec()])
-                .gated(signal, Arc::clone(&gate)),
-            1,
-        );
-        fixture
-            .service
-            .apply(&enqueue("https://example.test/file.bin"))
-            .await
-            .expect("enqueue");
-        first_chunk.recv().await.expect("first chunk");
+        let http = MemoryHttp::new(vec![b"hello".to_vec(), b"world".to_vec()]);
+        let (fixture, gate) = fixture_with_gated_download(http).await;
         let id = fixture.service.downloads()[0].id;
 
         fixture
@@ -1681,19 +1670,8 @@ mod tests {
 
     #[tokio::test]
     async fn pausing_rejects_resume_cancel_and_remove() {
-        let (signal, mut first_chunk) = mpsc::unbounded_channel();
-        let gate = Arc::new(Semaphore::new(0));
-        let fixture = fixture(
-            MemoryHttp::new(vec![b"hello".to_vec(), b"world".to_vec()])
-                .gated(signal, Arc::clone(&gate)),
-            1,
-        );
-        fixture
-            .service
-            .apply(&enqueue("https://example.test/file.bin"))
-            .await
-            .expect("enqueue");
-        first_chunk.recv().await.expect("first chunk");
+        let http = MemoryHttp::new(vec![b"hello".to_vec(), b"world".to_vec()]);
+        let (fixture, gate) = fixture_with_gated_download(http).await;
         let id = fixture.service.downloads()[0].id;
         fixture
             .service

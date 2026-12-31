@@ -126,7 +126,9 @@ fn clear_destination(storage: &dyn StoragePort, destination: &Path) -> Result<()
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicU64;
     use std::sync::Arc;
 
     use super::*;
@@ -293,96 +295,94 @@ mod tests {
         ));
     }
 
+    struct PacedStream {
+        storage: MemoryStorage,
+        http: FakeHttp,
+        pacing: SlicedPacing,
+        request: TransferRequest,
+        bytes: AtomicU64,
+    }
+
+    impl PacedStream {
+        fn new() -> Self {
+            Self {
+                storage: MemoryStorage::default(),
+                http: FakeHttp {
+                    status: 200,
+                    total_size: Some(8),
+                    body: b"abcdefgh".to_vec(),
+                    requested_range: std::sync::Mutex::new(None),
+                },
+                pacing: SlicedPacing {
+                    calls: std::sync::atomic::AtomicUsize::new(0),
+                    gate: tokio::sync::Semaphore::new(0),
+                },
+                request: request(Some(8), 0),
+                bytes: AtomicU64::new(0),
+            }
+        }
+
+        async fn run_to_pacing_gate(
+            &self,
+        ) -> impl Future<Output = Result<u64, TransferError>> + '_ {
+            let mut transfer = Box::pin(async {
+                run(
+                    &self.http,
+                    &self.storage,
+                    &self.request,
+                    &AtomicBool::new(false),
+                    Some(&self.pacing),
+                    None,
+                    &mut |length| {
+                        self.bytes.fetch_add(length, Ordering::SeqCst);
+                    },
+                )
+                .await
+            });
+            tokio::select! {
+                biased;
+                result = &mut transfer => panic!("transfer finished prematurely: {result:?}"),
+                _ = tokio::task::yield_now() => {}
+            }
+            transfer
+        }
+    }
+
     #[tokio::test]
     async fn progress_is_recorded_before_the_whole_http_chunk_is_authorized() {
-        let storage = MemoryStorage::default();
-        let http = FakeHttp {
-            status: 200,
-            total_size: Some(8),
-            body: b"abcdefgh".to_vec(),
-            requested_range: std::sync::Mutex::new(None),
-        };
-        let pacing = SlicedPacing {
-            calls: std::sync::atomic::AtomicUsize::new(0),
-            gate: tokio::sync::Semaphore::new(0),
-        };
-        let cancel = AtomicBool::new(false);
-        let bytes = std::sync::atomic::AtomicU64::new(0);
-        let request = request(Some(8), 0);
-        let mut on_chunk = |length| {
-            bytes.fetch_add(length, Ordering::SeqCst);
-        };
-        let run = run(
-            &http,
-            &storage,
-            &request,
-            &cancel,
-            Some(&pacing),
-            None,
-            &mut on_chunk,
-        );
-        tokio::pin!(run);
+        let stream = PacedStream::new();
+        let transfer = stream.run_to_pacing_gate().await;
 
-        tokio::select! {
-            biased;
-            result = &mut run => panic!("transfer finished prematurely: {result:?}"),
-            _ = tokio::task::yield_now() => {}
-        }
-        assert_eq!(bytes.load(Ordering::SeqCst), 4);
+        assert_eq!(stream.bytes.load(Ordering::SeqCst), 4);
         assert_eq!(
-            storage.contents(&request.destination),
+            stream.storage.contents(&stream.request.destination),
             Some(b"abcd".to_vec())
         );
-        pacing.gate.add_permits(1);
-        assert_eq!(run.await.expect("transfer"), 8);
-        assert_eq!(bytes.load(Ordering::SeqCst), 8);
+        stream.pacing.gate.add_permits(1);
+        assert_eq!(transfer.await.expect("transfer"), 8);
+        assert_eq!(stream.bytes.load(Ordering::SeqCst), 8);
         assert_eq!(
-            storage.contents(&request.destination),
+            stream.storage.contents(&stream.request.destination),
             Some(b"abcdefgh".to_vec())
         );
     }
 
     #[tokio::test]
     async fn failed_write_does_not_advance_progress() {
-        let storage = MemoryStorage::default();
-        let http = FakeHttp {
-            status: 200,
-            total_size: Some(8),
-            body: b"abcdefgh".to_vec(),
-            requested_range: std::sync::Mutex::new(None),
-        };
-        let pacing = SlicedPacing {
-            calls: std::sync::atomic::AtomicUsize::new(0),
-            gate: tokio::sync::Semaphore::new(0),
-        };
-        let cancel = AtomicBool::new(false);
-        let bytes = std::sync::atomic::AtomicU64::new(0);
-        let request = request(Some(8), 0);
-        let mut on_chunk = |length| {
-            bytes.fetch_add(length, Ordering::SeqCst);
-        };
-        let run = run(
-            &http,
-            &storage,
-            &request,
-            &cancel,
-            Some(&pacing),
-            None,
-            &mut on_chunk,
-        );
-        tokio::pin!(run);
-        tokio::select! {
-            biased;
-            result = &mut run => panic!("transfer finished prematurely: {result:?}"),
-            _ = tokio::task::yield_now() => {}
-        }
-        storage.hooks.fail_writes.store(true, Ordering::SeqCst);
-        pacing.gate.add_permits(1);
+        let stream = PacedStream::new();
+        let transfer = stream.run_to_pacing_gate().await;
 
-        assert!(matches!(run.await, Err(TransferError::Storage(_))));
-        assert_eq!(bytes.load(Ordering::SeqCst), 4);
+        stream
+            .storage
+            .hooks
+            .fail_writes
+            .store(true, Ordering::SeqCst);
+        stream.pacing.gate.add_permits(1);
+
+        assert!(matches!(transfer.await, Err(TransferError::Storage(_))));
+        assert_eq!(stream.bytes.load(Ordering::SeqCst), 4);
         assert_eq!(
-            storage.contents(&request.destination),
+            stream.storage.contents(&stream.request.destination),
             Some(b"abcd".to_vec())
         );
     }

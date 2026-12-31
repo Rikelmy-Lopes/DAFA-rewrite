@@ -1608,23 +1608,7 @@ mod tests {
 
     #[tokio::test]
     async fn concurrency_limit_keeps_extra_downloads_queued() {
-        let (signal, mut first_chunk) = mpsc::unbounded_channel();
-        let gate = Arc::new(Semaphore::new(0));
-        let fixture = fixture(
-            MemoryHttp::new(vec![b"hello".to_vec()]).gated(signal, Arc::clone(&gate)),
-            1,
-        );
-        fixture
-            .service
-            .apply(&enqueue("https://example.test/file.bin"))
-            .await
-            .expect("first");
-        first_chunk.recv().await.expect("first chunk");
-        fixture
-            .service
-            .apply(&enqueue("https://example.test/second.bin"))
-            .await
-            .expect("second");
+        let (fixture, gate) = fixture_with_queued_download().await;
 
         let states: Vec<DownloadState> = fixture
             .service
@@ -1650,23 +1634,7 @@ mod tests {
 
     #[tokio::test]
     async fn raising_concurrency_limit_starts_queued_downloads_immediately() {
-        let (signal, mut first_chunk) = mpsc::unbounded_channel();
-        let gate = Arc::new(Semaphore::new(0));
-        let fixture = fixture(
-            MemoryHttp::new(vec![b"hello".to_vec()]).gated(signal, Arc::clone(&gate)),
-            1,
-        );
-        fixture
-            .service
-            .apply(&enqueue("https://example.test/file.bin"))
-            .await
-            .expect("first");
-        first_chunk.recv().await.expect("first chunk");
-        fixture
-            .service
-            .apply(&enqueue("https://example.test/second.bin"))
-            .await
-            .expect("second");
+        let (fixture, gate) = fixture_with_queued_download().await;
 
         let states: Vec<DownloadState> = fixture
             .service

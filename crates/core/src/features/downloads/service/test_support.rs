@@ -509,6 +509,32 @@ pub(super) fn fixture(http: MemoryHttp, max_concurrent: u32) -> Fixture {
     fixture_with_segment_count(http, max_concurrent, 1)
 }
 
+/// Starts a download and waits for its first chunk before returning its closed gate.
+pub(super) async fn fixture_with_gated_download(http: MemoryHttp) -> (Fixture, Arc<Semaphore>) {
+    let (signal, mut first_chunk) = mpsc::unbounded_channel();
+    let gate = Arc::new(Semaphore::new(0));
+    let fixture = fixture(http.gated(signal, Arc::clone(&gate)), 1);
+    fixture
+        .service
+        .apply(&enqueue("https://example.test/file.bin"))
+        .await
+        .expect("first download");
+    first_chunk.recv().await.expect("first chunk");
+    (fixture, gate)
+}
+
+/// Queues a second download while the first occupies the only slot.
+pub(super) async fn fixture_with_queued_download() -> (Fixture, Arc<Semaphore>) {
+    let http = MemoryHttp::new(vec![b"hello".to_vec()]);
+    let (fixture, gate) = fixture_with_gated_download(http).await;
+    fixture
+        .service
+        .apply(&enqueue("https://example.test/second.bin"))
+        .await
+        .expect("second download");
+    (fixture, gate)
+}
+
 pub(super) fn destination() -> PathBuf {
     PathBuf::from("downloads").join("file.bin")
 }
