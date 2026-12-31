@@ -13,7 +13,7 @@ use crate::clock::Clock;
 use crate::dispatch::EventBus;
 use crate::features::downloads::error::DownloadError;
 use crate::features::downloads::events::DownloadProgress;
-use crate::features::downloads::model::segment::{split, uses_segmented_mode, Segment};
+use crate::features::downloads::model::segment::{ResumeState, TransferPlan};
 use crate::features::downloads::model::speed::{SpeedMeter, DEFAULT_SPEED_WINDOW};
 use crate::features::downloads::transfer::{
     segmented, single_stream, Pacing, ProgressListener, ProgressUpdate, ResumeSource,
@@ -71,20 +71,35 @@ pub struct TransferRequest {
     pub destination: PathBuf,
     /// Total size reported by the server.
     pub total: Option<u64>,
-    /// Sequential resume offset for single-stream transfers.
-    pub resume_from: u64,
+    /// Layout and starting byte count for the next attempt.
+    pub plan: TransferPlan,
     /// Target segment count.
     pub segment_count: u32,
     /// Whether the server advertises range support.
     pub supports_ranges: bool,
     /// Strong validator for all requests that can reuse existing bytes.
     pub representation: Option<Representation>,
-    /// Saved segments for a segmented resume.
-    pub saved_segments: Vec<Segment>,
     /// Active elapsed time accumulated before this transfer run.
     pub elapsed_base: time::Duration,
     /// Adaptive concurrency limit shared by all attempts of this transfer.
     pub concurrency: Arc<SharedConcurrency>,
+}
+
+impl TransferRequest {
+    /// Reports whether the server's metadata permits reuse of existing bytes.
+    pub fn can_resume(&self) -> bool {
+        self.supports_ranges || self.representation.is_some()
+    }
+
+    /// Selects the next attempt's layout from validated checkpoint data.
+    pub fn plan_resume(&mut self, checkpoint: ResumeState) {
+        self.plan = checkpoint.plan_transfer(
+            self.total,
+            self.segment_count,
+            self.supports_ranges,
+            self.can_resume(),
+        );
+    }
 }
 
 /// Result of a successful transfer.
@@ -223,17 +238,8 @@ impl TransferEngine {
         listener: Option<&dyn ProgressListener>,
     ) -> Result<TransferOutcome, TransferError> {
         let mut current = request.clone();
-        if current.representation.is_none() && !current.supports_ranges {
-            current.resume_from = 0;
-            current.saved_segments.clear();
-            current.supports_ranges = false;
+        if !current.can_resume() {
             current.total = None;
-        }
-        if !current
-            .total
-            .is_some_and(|total| current.resume_from < total)
-        {
-            current.resume_from = 0;
         }
         let mut attempt = 1;
         loop {
@@ -254,7 +260,7 @@ impl TransferEngine {
                         destination = %request.destination.display(),
                         attempt,
                         delay = ?delay,
-                        resume_from = current.resume_from,
+                        resume_from = current.plan.start_offset,
                         error = %format_error_chain(&error),
                         "retrying transfer after a retryable failure"
                     );
@@ -274,7 +280,7 @@ impl TransferEngine {
     }
 
     fn refresh_resume(&self, request: &mut TransferRequest) {
-        if request.representation.is_none() && !request.supports_ranges {
+        if !request.can_resume() {
             return;
         }
         let Some(source) = &self.resume else {
@@ -283,18 +289,13 @@ impl TransferEngine {
         let Some(state) = source.resume(request.id, &request.destination) else {
             return;
         };
+        request.plan_resume(state);
         tracing::debug!(
             id = %request.id,
-            resume_from = state.resume_from,
-            segments = state.segments.len(),
+            resume_from = request.plan.start_offset,
+            segments = request.plan.segments.len(),
             "resume point refreshed before the next attempt"
         );
-        request.resume_from = if request.total.is_some_and(|total| state.resume_from < total) {
-            state.resume_from
-        } else {
-            0
-        };
-        request.saved_segments = state.segments;
     }
 
     async fn attempt(
@@ -303,23 +304,9 @@ impl TransferEngine {
         cancel: &Arc<AtomicBool>,
         listener: Option<&dyn ProgressListener>,
     ) -> Result<TransferOutcome, TransferError> {
-        let segments = if request
-            .saved_segments
-            .iter()
-            .all(|segment| segment.remaining() == 0)
-        {
-            split(request.total, request.segment_count)
-        } else {
-            request.saved_segments.clone()
-        };
-        if uses_segmented_mode(
-            request.total,
-            &segments,
-            &request.saved_segments,
-            request.supports_ranges,
-        ) {
+        if !request.plan.segments.is_empty() {
             return self
-                .attempt_segmented(request, segments, Arc::clone(cancel), listener)
+                .attempt_segmented(request, Arc::clone(cancel), listener)
                 .await;
         }
         request.concurrency.set_running(1);
@@ -337,7 +324,7 @@ impl TransferEngine {
         listener: Option<&dyn ProgressListener>,
     ) -> Result<TransferOutcome, TransferError> {
         let started_at = self.clock.now();
-        let downloaded = Arc::new(AtomicU64::new(request.resume_from));
+        let downloaded = Arc::new(AtomicU64::new(request.plan.start_offset));
         let session_downloaded = Arc::new(AtomicU64::new(0));
         let mut ticker = tokio::time::interval(tick_period(self.progress_interval));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -386,7 +373,6 @@ impl TransferEngine {
     async fn attempt_segmented(
         &self,
         request: &TransferRequest,
-        segments: Vec<Segment>,
         cancel: Arc<AtomicBool>,
         listener: Option<&dyn ProgressListener>,
     ) -> Result<TransferOutcome, TransferError> {
@@ -398,7 +384,7 @@ impl TransferEngine {
         self.storage.preallocate(&request.destination, total)?;
         let started_at = self.clock.now();
         let (sender, mut receiver) = unbounded_channel();
-        let baseline: u64 = segments.iter().map(|segment| segment.offset).sum();
+        let baseline = request.plan.start_offset;
         let run = segmented::run(
             Arc::clone(&self.http),
             Arc::clone(&self.storage),
@@ -406,7 +392,7 @@ impl TransferEngine {
                 id: request.id,
                 url: request.url.clone(),
                 destination: request.destination.clone(),
-                segments,
+                segments: request.plan.segments.clone(),
                 representation: request.representation.clone(),
             },
             Arc::clone(&cancel),
@@ -518,9 +504,8 @@ mod tests {
 
     use super::*;
     use crate::clock::Clock;
-    use crate::features::downloads::model::segment::SegmentStatus;
+    use crate::features::downloads::model::segment::{Segment, SegmentStatus};
     use crate::features::downloads::test_storage::{self, StorageHooks, StorageOperation};
-    use crate::features::downloads::transfer::ResumeState;
     use crate::ports::fs::StorageError;
     use crate::ports::net::{
         ByteRange, HeadResponse, HttpError, HttpFuture, HttpResponse, ResponseBody,
@@ -686,22 +671,23 @@ mod tests {
     }
 
     fn request(total: Option<u64>, supports_ranges: bool) -> TransferRequest {
-        TransferRequest {
+        let mut request = TransferRequest {
             id: DownloadId::from_uuid(uuid::Uuid::from_u128(1)),
             url: Url::parse("https://example.test/file.bin").expect("url"),
             destination: PathBuf::from("file.bin"),
             total,
-            resume_from: 0,
+            plan: TransferPlan::default(),
             segment_count: 4,
             supports_ranges,
             representation: Representation::new(
                 Url::parse("https://example.test/file.bin").expect("url"),
                 "\"test\"",
             ),
-            saved_segments: Vec::new(),
             elapsed_base: time::Duration::ZERO,
             concurrency: Arc::new(SharedConcurrency::new(4)),
-        }
+        };
+        request.plan_resume(ResumeState::default());
+        request
     }
 
     fn engine(http: Arc<dyn HttpPort>, storage: Arc<MemoryStorage>) -> TransferEngine {
@@ -814,10 +800,11 @@ mod tests {
         }
         storage.seed(PathBuf::from("file.bin"), part);
         let cancel = Arc::new(AtomicBool::new(false));
-        let request = TransferRequest {
-            saved_segments: saved,
-            ..request(Some(16), false)
-        };
+        let mut request = request(Some(16), false);
+        request.plan_resume(ResumeState {
+            file_len: 16,
+            segments: saved,
+        });
 
         engine(Arc::clone(&http) as Arc<dyn HttpPort>, Arc::clone(&storage))
             .transfer(&request, cancel)
@@ -893,10 +880,11 @@ mod tests {
         let storage = Arc::new(MemoryStorage::default());
         storage.seed(PathBuf::from("file.bin"), b"abc".to_vec());
         let cancel = Arc::new(AtomicBool::new(false));
-        let request = TransferRequest {
-            resume_from: 3,
-            ..request(Some(6), true)
-        };
+        let mut request = request(Some(6), true);
+        request.plan_resume(ResumeState {
+            file_len: 3,
+            ..Default::default()
+        });
 
         engine(Arc::clone(&http) as Arc<dyn HttpPort>, Arc::clone(&storage))
             .transfer(&request, cancel)
@@ -1040,7 +1028,7 @@ mod tests {
     impl ResumeSource for DiskResume {
         fn resume(&self, _id: DownloadId, destination: &Path) -> Option<ResumeState> {
             Some(ResumeState {
-                resume_from: self.storage.len(destination).unwrap_or(0),
+                file_len: self.storage.len(destination).unwrap_or(0),
                 segments: Vec::new(),
             })
         }
@@ -1087,9 +1075,8 @@ mod tests {
     impl ResumeSource for SavedSegments {
         fn resume(&self, _id: DownloadId, _destination: &Path) -> Option<ResumeState> {
             let segments = self.0.lock().expect("lock").clone();
-            let resume_from = segments.iter().map(|segment| segment.offset).sum();
             Some(ResumeState {
-                resume_from,
+                file_len: segments.last().map_or(0, |segment| segment.range.end),
                 segments,
             })
         }
@@ -1192,10 +1179,13 @@ mod tests {
         });
 
         let mut request = request(Some(10), true);
-        request.saved_segments = vec![
-            Segment::new(0, ByteRange::new(0, 5)),
-            Segment::new(1, ByteRange::new(5, 10)),
-        ];
+        request.plan_resume(ResumeState {
+            file_len: 10,
+            segments: vec![
+                Segment::new(0, ByteRange::new(0, 5)),
+                Segment::new(1, ByteRange::new(5, 10)),
+            ],
+        });
         let outcome = engine.transfer(&request, cancel).await.expect("transfer");
 
         assert_eq!(outcome.downloaded, 10);
@@ -1298,10 +1288,11 @@ mod tests {
         let engine = TransferEngine::new(http, storage, bus, clock)
             .with_progress_interval(time::Duration::ZERO);
 
-        let req = TransferRequest {
-            resume_from: 16,
-            ..request(Some(26), true)
-        };
+        let mut req = request(Some(26), true);
+        req.plan_resume(ResumeState {
+            file_len: 16,
+            ..Default::default()
+        });
 
         engine.transfer(&req, cancel).await.expect("transfer");
 

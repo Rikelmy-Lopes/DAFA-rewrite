@@ -171,6 +171,65 @@ pub fn resume_plan(saved: &[Segment], file_len: u64) -> ResumePlan {
     }
 }
 
+/// Validated checkpoint data for planning a transfer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(in crate::features::downloads) struct ResumeState {
+    /// Length of the usable partial file.
+    pub file_len: u64,
+    /// Saved segments with validated ranges and offsets.
+    pub segments: Vec<Segment>,
+}
+
+/// Selected transfer layout and its starting byte count.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(in crate::features::downloads) struct TransferPlan {
+    /// Segmented layout, or empty for a single stream.
+    pub segments: Vec<Segment>,
+    /// Sequential start offset or the sum of offsets in the segmented layout.
+    pub start_offset: u64,
+}
+
+impl ResumeState {
+    /// Chooses which checkpoint bytes the transfer can reuse.
+    pub fn plan_transfer(
+        self,
+        total: Option<u64>,
+        segment_count: u32,
+        supports_ranges: bool,
+        can_resume: bool,
+    ) -> TransferPlan {
+        let Some(total) = total.filter(|_| can_resume) else {
+            return TransferPlan::default();
+        };
+        let saved = self.segments;
+        let matches_total = saved.last().is_some_and(|last| last.range.end == total);
+        let saved_layout = if matches_total { saved.as_slice() } else { &[] };
+        let fresh = saved_layout
+            .iter()
+            .all(|segment| segment.remaining() == 0)
+            .then(|| split(Some(total), segment_count));
+        let chosen = fresh.as_deref().unwrap_or(saved_layout);
+        if uses_segmented_mode(Some(total), chosen, saved_layout, supports_ranges) {
+            let start_offset = chosen.iter().map(Segment::written).sum();
+            return TransferPlan {
+                segments: fresh.unwrap_or(saved),
+                start_offset,
+            };
+        }
+
+        // A preallocated segmented file does not represent a contiguous prefix.
+        let prefix = match saved.as_slice() {
+            [] => self.file_len,
+            [single] if matches_total => single.written(),
+            _ => 0,
+        };
+        TransferPlan {
+            segments: Vec::new(),
+            start_offset: if prefix < total { prefix } else { 0 },
+        }
+    }
+}
+
 fn ranges_are_contiguous(segments: &[Segment], file_len: u64) -> bool {
     if segments.is_empty() {
         return file_len == 0;
@@ -251,6 +310,63 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn single_stream_resumes_only_from_a_prefix_below_a_known_total() {
+        for (total, can_resume, expected) in [
+            (Some(5), true, 3),
+            (Some(3), true, 0),
+            (Some(2), true, 0),
+            (None, true, 0),
+            (Some(5), false, 0),
+        ] {
+            let state = ResumeState {
+                file_len: 3,
+                ..ResumeState::default()
+            };
+
+            let plan = state.plan_transfer(total, 1, false, can_resume);
+
+            assert_eq!(plan.start_offset, expected, "{total:?}, {can_resume}");
+            assert!(plan.segments.is_empty());
+        }
+    }
+
+    #[test]
+    fn segmented_checkpoint_for_a_different_total_cannot_supply_a_prefix() {
+        let saved = [segment(0, 0, 4, 1), segment(1, 4, 8, 2)];
+        let state = ResumeState {
+            file_len: 8,
+            segments: resume_plan(&saved, 8).segments,
+        };
+
+        let plan = state.plan_transfer(Some(10), 1, true, true);
+
+        assert_eq!(plan, TransferPlan::default());
+    }
+
+    #[test]
+    fn completed_checkpoint_uses_the_fresh_layout_baseline() {
+        let total = 2 * MIN_SEGMENT_SIZE;
+        let mut complete = split(Some(total), 2);
+        for segment in &mut complete {
+            assert!(segment.advance(segment.range.len()));
+        }
+        let state = ResumeState {
+            file_len: total,
+            segments: complete,
+        };
+
+        let plan = state.plan_transfer(Some(total), 2, true, true);
+
+        assert_eq!(
+            plan,
+            TransferPlan {
+                segments: split(Some(total), 2),
+                start_offset: 0,
+            }
+        );
     }
 
     #[test]

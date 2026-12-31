@@ -3,9 +3,9 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::features::downloads::model::segment::{resume_plan, ResumePlan, Segment};
+use crate::features::downloads::model::segment::{resume_plan, ResumeState, Segment};
 use crate::features::downloads::ports::{SegmentLoad, SegmentPersistence};
-use crate::features::downloads::transfer::{ResumeSource, ResumeState, SegmentCheckpoint};
+use crate::features::downloads::transfer::{ResumeSource, SegmentCheckpoint};
 use crate::ids::DownloadId;
 use crate::logging::format_error_chain;
 use crate::ports::fs::{StorageError, StoragePort};
@@ -31,36 +31,25 @@ impl SegmentCheckpoint for StoreCheckpoint {
 impl ResumeSource for StoreCheckpoint {
     fn resume(&self, id: DownloadId, destination: &Path) -> Option<ResumeState> {
         let ReadCheckpoint {
-            file_len,
-            plan,
-            has_saved_segments,
+            state,
+            invalid_layout,
         } = read_checkpoint(
             self.segments.as_ref(),
             self.storage.as_ref(),
             id,
             destination,
         );
-        if plan.restart_all && has_saved_segments {
-            return Some(self.restart(destination, id));
+        if invalid_layout {
+            self.truncate_partial(destination, id);
         }
-        let segments = plan.segments;
-        let resume_from = if segments.is_empty() {
-            file_len
-        } else {
-            segments.iter().map(|segment| segment.offset).sum()
-        };
-        Some(ResumeState {
-            resume_from,
-            segments,
-        })
+        Some(state)
     }
 }
 
 /// On-disk data used to choose a resume offset.
 pub(super) struct ReadCheckpoint {
-    pub(super) file_len: u64,
-    pub(super) plan: ResumePlan,
-    pub(super) has_saved_segments: bool,
+    pub(super) state: ResumeState,
+    invalid_layout: bool,
 }
 
 /// Reads and validates a checkpoint without modifying the partial file.
@@ -84,10 +73,19 @@ pub(super) fn read_checkpoint(
             0
         }
     };
+    let plan = resume_plan(&saved, file_len);
+    let invalid_layout = !saved.is_empty() && plan.restart_all;
+    let state = if invalid_layout {
+        ResumeState::default()
+    } else {
+        ResumeState {
+            file_len,
+            segments: plan.segments,
+        }
+    };
     ReadCheckpoint {
-        file_len,
-        plan: resume_plan(&saved, file_len),
-        has_saved_segments: !saved.is_empty(),
+        state,
+        invalid_layout,
     }
 }
 
@@ -115,7 +113,7 @@ pub(super) fn load_saved_segments(
 }
 
 impl StoreCheckpoint {
-    fn restart(&self, destination: &Path, id: DownloadId) -> ResumeState {
+    fn truncate_partial(&self, destination: &Path, id: DownloadId) {
         if let Err(error) = self.storage.truncate(destination, 0) {
             tracing::warn!(
                 id = %id,
@@ -123,10 +121,6 @@ impl StoreCheckpoint {
                 error = %format_error_chain(&error),
                 "incompatible partial data could not be truncated; restarting from zero"
             );
-        }
-        ResumeState {
-            resume_from: 0,
-            segments: Vec::new(),
         }
     }
 }
@@ -649,10 +643,33 @@ mod tests {
         let prepared = fixture.service.shared.prepare(id).expect("prepare");
 
         let request = prepared.file_request().expect("direct-file request");
-        assert_eq!(request.resume_from, 9);
+        assert_eq!(request.plan.start_offset, 9);
         assert_eq!(
             fixture.service.download(id).expect("download").downloaded,
             9
+        );
+    }
+
+    #[tokio::test]
+    async fn shortened_segmented_file_restarts_without_reusing_a_sparse_prefix() {
+        let fixture = restored_segmented_fixture(true);
+        let id = fixture.service.downloads()[0].id;
+        fixture
+            .storage
+            .truncate(&part_destination(), 8)
+            .expect("shorten partial file");
+
+        fixture
+            .service
+            .apply(&ResumeDownload { id })
+            .await
+            .expect("resume");
+        fixture.service.wait_for_idle().await;
+
+        assert_eq!(*fixture.http.requests.lock().expect("lock"), vec![None]);
+        assert_eq!(
+            fixture.storage.contents(&destination()).as_deref(),
+            Some(RESTART_DATA)
         );
     }
 }

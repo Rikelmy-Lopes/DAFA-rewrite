@@ -34,7 +34,7 @@ pub async fn run(
     let url = &request.url;
     let destination = &request.destination;
     let total = request.total;
-    let resume_from = request.resume_from;
+    let resume_from = request.plan.start_offset;
     let range = (resume_from > 0)
         .then(|| total.map(|total| ByteRange::new(resume_from, total)))
         .flatten();
@@ -144,14 +144,16 @@ mod tests {
             url: Url::parse("https://example.test/file.bin").expect("url"),
             destination: PathBuf::from("file.bin"),
             total,
-            resume_from,
+            plan: crate::features::downloads::model::segment::TransferPlan {
+                start_offset: resume_from,
+                ..Default::default()
+            },
             segment_count: 4,
             supports_ranges: false,
             representation: crate::ports::net::Representation::new(
                 Url::parse("https://example.test/file.bin").expect("url"),
                 "\"test\"",
             ),
-            saved_segments: Vec::new(),
             elapsed_base: time::Duration::ZERO,
             concurrency: Arc::new(crate::features::downloads::transfer::SharedConcurrency::new(4)),
         }

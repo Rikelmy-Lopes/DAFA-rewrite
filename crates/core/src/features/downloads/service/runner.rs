@@ -16,9 +16,7 @@ use crate::features::downloads::model::segment::{split, uses_segmented_mode};
 use crate::features::downloads::model::state::DownloadState;
 use crate::features::downloads::ports::{DownloadStatePersistence, FileProbe, SegmentPersistence};
 use crate::features::downloads::scheduler::Scheduler;
-use crate::features::downloads::service::checkpoint::{
-    load_saved_segments, read_checkpoint, ReadCheckpoint,
-};
+use crate::features::downloads::service::checkpoint::{load_saved_segments, read_checkpoint};
 use crate::features::downloads::service::completion::{self, CompletionCleanup, CompletionOutcome};
 use crate::features::downloads::service::run_bookkeeping::{RegisteredRun, RunBookkeeping, RunId};
 use crate::features::downloads::service::DownloadView;
@@ -252,41 +250,25 @@ impl Shared {
     ) -> TransferRequest {
         let id = download.id;
         let part = download.part_path();
-        let ReadCheckpoint { file_len, plan, .. } =
-            read_checkpoint(self.segments.as_ref(), self.storage.as_ref(), id, &part);
-        let can_resume = download.supports_ranges || download.representation.is_some();
-        let saved_segments = if plan.restart_all || !can_resume {
-            Vec::new()
-        } else {
-            plan.segments
-        };
-        // Single-stream resumes only from bytes verified on disk. Persisted
-        // progress can lag a hard kill or lead a shortened partial file, and
-        // segmented mode ignores this field because it derives offsets from
-        // its own segments.
+        let checkpoint = read_checkpoint(self.segments.as_ref(), self.storage.as_ref(), id, &part);
         let total = download.progress.total();
-        let fresh_segments;
-        let segments = if saved_segments.is_empty() {
-            fresh_segments = split(total, download.segment_count);
-            &fresh_segments
-        } else {
-            &saved_segments
-        };
-        let segmented =
-            uses_segmented_mode(total, segments, &saved_segments, download.supports_ranges);
-        // Segmented parts are preallocated to their full size, so disk length
-        // is the total size rather than the completed byte count.
-        let resume_from = if segmented {
-            saved_segments.iter().map(|segment| segment.offset).sum()
-        } else {
-            match total {
-                Some(total) if can_resume && file_len < total => file_len,
-                _ => 0,
-            }
-        };
         let elapsed = download.progress.elapsed();
-        let speed = download.progress.speed();
+        let mut request = TransferRequest {
+            id,
+            url: download.source_url.clone(),
+            destination: part,
+            total,
+            plan: Default::default(),
+            segment_count: download.segment_count,
+            supports_ranges: download.supports_ranges,
+            representation: download.representation.clone(),
+            elapsed_base: elapsed,
+            concurrency,
+        };
+        request.plan_resume(checkpoint.state);
+        let resume_from = request.plan.start_offset;
         if download.progress.downloaded() != resume_from {
+            let speed = download.progress.speed();
             if let Err(error) = download.progress.reset(resume_from, total, elapsed, speed) {
                 tracing::warn!(
                     id = %id,
@@ -295,19 +277,7 @@ impl Shared {
                 );
             }
         }
-        TransferRequest {
-            id,
-            url: download.source_url.clone(),
-            destination: part,
-            total,
-            resume_from,
-            segment_count: download.segment_count,
-            supports_ranges: download.supports_ranges,
-            representation: download.representation.clone(),
-            saved_segments,
-            elapsed_base: elapsed,
-            concurrency,
-        }
+        request
     }
 
     fn finish(
@@ -614,7 +584,7 @@ async fn run_file(
     if !matches!(
         result,
         Err(TransferError::Http(HttpError::Status(412 | 416)))
-    ) || (request.representation.is_none() && !request.supports_ranges)
+    ) || !request.can_resume()
     {
         return result;
     }
@@ -623,6 +593,7 @@ async fn run_file(
     }
     request.representation = None;
     request.supports_ranges = false;
+    request.plan_resume(Default::default());
     shared
         .engine
         .transfer_with_progress(&request, cancel, Some(progress))

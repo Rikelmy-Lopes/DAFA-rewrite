@@ -14,6 +14,7 @@ use thiserror::Error;
 
 pub(super) use engine::{TransferEngine, TransferOutcome, TransferRequest};
 
+use crate::features::downloads::model::segment::ResumeState;
 use crate::ids::DownloadId;
 use crate::ports::fs::StorageError;
 use crate::ports::net::HttpError;
@@ -85,18 +86,9 @@ pub trait SegmentCheckpoint: Send + Sync {
     );
 }
 
-/// Resume point recovered from persisted state between attempts.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResumeState {
-    /// Bytes already written, used by single-stream transfers.
-    pub resume_from: u64,
-    /// Segment snapshot, used by segmented transfers.
-    pub segments: Vec<crate::features::downloads::model::segment::Segment>,
-}
-
-/// Recovers the resume point persisted by earlier checkpoints.
+/// Recovers validated checkpoint data between attempts.
 pub trait ResumeSource: Send + Sync {
-    /// Returns the resume point for a download, or `None` when none is stored.
+    /// Returns checkpoint data for a download, or `None` when unavailable.
     fn resume(&self, id: DownloadId, destination: &Path) -> Option<ResumeState>;
 }
 
