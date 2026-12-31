@@ -1,35 +1,14 @@
 //! Settings screen: preferences with save as the only primary action.
 
-use dafa_core::features::settings::model::{LogLevel, Theme as CoreTheme};
+use dafa_core::features::settings::model::{
+    LogLevel, Theme as CoreTheme, MAX_CONCURRENT_DOWNLOADS_RANGE, SEGMENT_COUNT_RANGE, SPEED_LIMITS,
+};
 use eframe::egui::{self, RichText};
 
 use crate::format::format_speed;
 use crate::theme::Theme;
 use crate::ui::common::primary_button;
 use crate::viewmodel::ViewModel;
-
-/// Largest concurrent download count offered in the form.
-const MAX_CONCURRENT_LIMIT: u32 = 32;
-
-/// Largest segment count offered in the form.
-const SEGMENT_LIMIT: u32 = 32;
-
-/// Global speed limits offered in the form, in bytes per second.
-const SPEED_LIMITS: [u64; 13] = [
-    128 * 1024,
-    512 * 1024,
-    1024 * 1024,
-    2 * 1024 * 1024,
-    3 * 1024 * 1024,
-    4 * 1024 * 1024,
-    5 * 1024 * 1024,
-    10 * 1024 * 1024,
-    20 * 1024 * 1024,
-    25 * 1024 * 1024,
-    50 * 1024 * 1024,
-    100 * 1024 * 1024,
-    0,
-];
 
 /// Renders the settings form.
 pub fn show(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) {
@@ -45,11 +24,7 @@ pub fn show(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) {
     let segments = view_model.translate("settings.segment_count");
     let webview = view_model.translate("settings.webview");
     let log_label = view_model.translate("settings.log_level");
-    let log_error = view_model.translate("settings.log_level.error");
-    let log_warn = view_model.translate("settings.log_level.warn");
-    let log_info = view_model.translate("settings.log_level.info");
-    let log_debug = view_model.translate("settings.log_level.debug");
-    let log_trace = view_model.translate("settings.log_level.trace");
+    let log_levels = LogLevel::ALL.map(|level| (level, view_model.translate(&level.label_key())));
     let show_library_logs = view_model.translate("settings.show_library_logs");
     let save = view_model.translate("settings.save");
     let cancel = view_model.translate("dialog.cancel");
@@ -79,7 +54,7 @@ pub fn show(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) {
                 ui.add(
                     egui::Slider::new(
                         &mut draft.max_concurrent_downloads,
-                        1..=MAX_CONCURRENT_LIMIT,
+                        MAX_CONCURRENT_DOWNLOADS_RANGE,
                     )
                     .show_value(false),
                 );
@@ -109,25 +84,15 @@ pub fn show(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) {
             ui.end_row();
 
             ui.label(log_label);
+            let selected_level_label = log_levels
+                .iter()
+                .find(|(level, _)| *level == draft.log_level)
+                .map(|(_, label)| label.as_str())
+                .unwrap_or_default();
             egui::ComboBox::from_id_salt("settings.log_level")
-                .selected_text(log_level_label(
-                    draft.log_level,
-                    &[
-                        (LogLevel::Error, &log_error),
-                        (LogLevel::Warn, &log_warn),
-                        (LogLevel::Info, &log_info),
-                        (LogLevel::Debug, &log_debug),
-                        (LogLevel::Trace, &log_trace),
-                    ],
-                ))
+                .selected_text(selected_level_label)
                 .show_ui(ui, |ui| {
-                    for (level, label) in [
-                        (LogLevel::Error, &log_error),
-                        (LogLevel::Warn, &log_warn),
-                        (LogLevel::Info, &log_info),
-                        (LogLevel::Debug, &log_debug),
-                        (LogLevel::Trace, &log_trace),
-                    ] {
+                    for (level, label) in log_levels {
                         ui.selectable_value(&mut draft.log_level, level, label);
                     }
                 });
@@ -156,17 +121,9 @@ pub fn show(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) {
 /// Shows the segment count control shared by Settings and the download dialog.
 pub(super) fn segment_slider(ui: &mut egui::Ui, count: &mut u32) {
     ui.horizontal(|ui| {
-        ui.add(egui::Slider::new(count, 1..=SEGMENT_LIMIT).show_value(false));
+        ui.add(egui::Slider::new(count, SEGMENT_COUNT_RANGE).show_value(false));
         ui.label(count.to_string());
     });
-}
-
-fn log_level_label<'a>(level: LogLevel, options: &[(LogLevel, &'a String); 5]) -> &'a str {
-    options
-        .iter()
-        .find(|(candidate, _)| *candidate == level)
-        .map(|(_, label)| label.as_str())
-        .unwrap_or_default()
 }
 
 /// Returns the label for a global speed limit; zero means unlimited.
@@ -201,18 +158,6 @@ mod tests {
     fn positive_speed_uses_binary_units_per_second() {
         assert_eq!(speed_text(128 * 1024, "Unlimited"), "128 KB/s");
         assert_eq!(speed_text(1024 * 1024, "Unlimited"), "1 MB/s");
-    }
-
-    #[test]
-    fn speed_options_are_sorted_with_unlimited_last() {
-        assert_eq!(SPEED_LIMITS.last(), Some(&0));
-
-        let mut limits = SPEED_LIMITS[..SPEED_LIMITS.len() - 1].to_vec();
-        limits.sort_unstable();
-        limits.dedup();
-
-        assert_eq!(limits.as_slice(), &SPEED_LIMITS[..SPEED_LIMITS.len() - 1]);
-        assert_eq!(SPEED_LIMITS.len(), 13);
     }
 
     #[test]

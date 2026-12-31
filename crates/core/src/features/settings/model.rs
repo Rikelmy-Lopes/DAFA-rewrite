@@ -1,9 +1,33 @@
 //! Configuration model and validation.
 
 use std::num::NonZeroU32;
+use std::ops::RangeInclusive;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+/// Supported limits on concurrent downloads.
+pub const MAX_CONCURRENT_DOWNLOADS_RANGE: RangeInclusive<u32> = 1..=32;
+
+/// Supported segment counts per download.
+pub const SEGMENT_COUNT_RANGE: RangeInclusive<u32> = 1..=32;
+
+/// Preset global speed limits in bytes per second, with unlimited (`0`) last.
+pub const SPEED_LIMITS: [u64; 13] = [
+    128 * 1024,
+    512 * 1024,
+    1024 * 1024,
+    2 * 1024 * 1024,
+    3 * 1024 * 1024,
+    4 * 1024 * 1024,
+    5 * 1024 * 1024,
+    10 * 1024 * 1024,
+    20 * 1024 * 1024,
+    25 * 1024 * 1024,
+    50 * 1024 * 1024,
+    100 * 1024 * 1024,
+    0,
+];
 
 /// Colour theme preference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -36,6 +60,15 @@ pub enum LogLevel {
 }
 
 impl LogLevel {
+    /// All selectable log levels, from least to most verbose.
+    pub const ALL: [Self; 5] = [
+        Self::Error,
+        Self::Warn,
+        Self::Info,
+        Self::Debug,
+        Self::Trace,
+    ];
+
     /// Returns the lowercase catalog and configuration name.
     #[must_use]
     pub const fn as_str(&self) -> &'static str {
@@ -179,12 +212,12 @@ impl Config {
 
 /// Returns whether a concurrent download limit is within the supported range.
 pub(super) fn valid_max_concurrent_downloads(value: u32) -> bool {
-    (1..=32).contains(&value)
+    MAX_CONCURRENT_DOWNLOADS_RANGE.contains(&value)
 }
 
 /// Returns whether a segment count is within the supported range.
 pub(super) fn valid_segment_count(value: u32) -> bool {
-    (1..=32).contains(&value)
+    SEGMENT_COUNT_RANGE.contains(&value)
 }
 
 /// Plain data view of the configuration for the UI.
@@ -256,6 +289,19 @@ pub const fn default_show_library_logs() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::Catalog;
+
+    #[test]
+    fn speed_options_are_sorted_with_unlimited_last() {
+        assert_eq!(SPEED_LIMITS.last(), Some(&0));
+
+        let mut limits = SPEED_LIMITS[..SPEED_LIMITS.len() - 1].to_vec();
+        limits.sort_unstable();
+        limits.dedup();
+
+        assert_eq!(limits.as_slice(), &SPEED_LIMITS[..SPEED_LIMITS.len() - 1]);
+        assert_eq!(SPEED_LIMITS.len(), 13);
+    }
 
     #[test]
     fn round_trip_preserves_every_field() {
@@ -290,9 +336,21 @@ mod tests {
     }
 
     #[test]
-    fn segment_count_must_be_positive() {
+    fn segment_count_must_be_within_the_supported_range() {
+        let max = *SEGMENT_COUNT_RANGE.end();
+
         assert!(!valid_segment_count(0));
         assert!(valid_segment_count(1));
+        assert!(valid_segment_count(max));
+        assert!(!valid_segment_count(max + 1));
+    }
+
+    #[test]
+    fn concurrent_downloads_cannot_exceed_the_supported_maximum() {
+        let max = *MAX_CONCURRENT_DOWNLOADS_RANGE.end();
+
+        assert!(valid_max_concurrent_downloads(max));
+        assert!(!valid_max_concurrent_downloads(max + 1));
     }
 
     #[test]
@@ -325,5 +383,16 @@ mod tests {
     fn log_level_labels_have_catalog_keys() {
         assert_eq!(LogLevel::Warn.label_key(), "settings.log_level.warn");
         assert_eq!(LogLevel::Trace.as_str(), "trace");
+    }
+
+    #[test]
+    fn all_selectable_log_levels_have_translations() {
+        let catalog = Catalog::english().expect("English catalog loads");
+
+        for level in LogLevel::ALL {
+            catalog
+                .translate(&level.label_key())
+                .expect("log level label resolves");
+        }
     }
 }
