@@ -619,36 +619,9 @@ impl ViewModel {
     }
 }
 
-/// Maps a command failure to its catalog key.
-fn command_error_key(error: &CommandError) -> &str {
-    match error {
-        CommandError::Unknown(_) => "errors.dispatch.unknown_command",
-        CommandError::Rejected { message_key, .. } | CommandError::Handler { message_key, .. } => {
-            message_key
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dafa_core::dispatch::CommandId;
-
-    #[test]
-    fn edited_name_and_extension_form_the_filename() {
-        let mut pending = PendingDownload::from_url(
-            "https://example.test/file.bin".to_owned(),
-            PathBuf::from("downloads"),
-            1,
-            4,
-            None,
-        );
-
-        pending.set_file_name("renamed");
-        pending.set_extension(".rar");
-
-        assert_eq!(pending.filename(), "renamed.rar");
-    }
 
     #[test]
     fn dialog_edits_do_not_restore_a_consumed_focus_request() {
@@ -667,36 +640,6 @@ mod tests {
 
         assert_eq!(current.filename(), "file.rar");
         assert!(!current.focus);
-    }
-
-    #[test]
-    fn empty_extension_leaves_the_name_unchanged() {
-        let mut pending = PendingDownload::from_url(
-            "https://example.test/file".to_owned(),
-            PathBuf::from("downloads"),
-            1,
-            4,
-            None,
-        );
-
-        pending.set_file_name("renamed");
-        pending.set_extension("");
-
-        assert_eq!(pending.filename(), "renamed");
-    }
-
-    #[test]
-    fn unknown_command_maps_to_its_catalog_key() {
-        let error = CommandError::Unknown(CommandId::new("test.unknown"));
-
-        assert_eq!(command_error_key(&error), "errors.dispatch.unknown_command");
-    }
-
-    #[test]
-    fn rejected_command_maps_to_the_carried_key() {
-        let error = CommandError::rejected("errors.browser.invalid_url", "detail");
-
-        assert_eq!(command_error_key(&error), "errors.browser.invalid_url");
     }
 
     #[test]

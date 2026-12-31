@@ -132,11 +132,23 @@ impl SelectedFilename {
     /// Returns the complete filename with its extension, when present.
     #[must_use]
     pub fn full(&self) -> String {
-        if self.extension.is_empty() {
-            self.stem.clone()
-        } else {
-            format!("{}.{}", self.stem, self.extension)
-        }
+        compose_filename(&self.stem, &self.extension)
+    }
+}
+
+/// Removes surrounding whitespace and leading dots from an edited extension.
+#[must_use]
+pub fn normalize_extension(extension: &str) -> &str {
+    extension.trim().trim_start_matches('.')
+}
+
+/// Joins a filename stem with an optional extension that has no leading dot.
+#[must_use]
+pub fn compose_filename(stem: &str, extension: &str) -> String {
+    if extension.is_empty() {
+        stem.to_owned()
+    } else {
+        format!("{stem}.{extension}")
     }
 }
 
@@ -624,5 +636,32 @@ mod tests {
         );
 
         assert_eq!(selected, "Custom.pdf");
+    }
+
+    #[test]
+    fn edited_name_and_extension_form_the_filename() {
+        assert_eq!(
+            compose_filename("renamed", normalize_extension(" .rar ")),
+            "renamed.rar"
+        );
+    }
+
+    #[test]
+    fn empty_extension_leaves_the_name_unchanged() {
+        assert_eq!(compose_filename("renamed", ""), "renamed");
+    }
+
+    #[test]
+    fn video_preview_filename_preserves_an_edited_stem() {
+        let selected = select(
+            FilenameMedia::Video("mp4"),
+            "1",
+            None,
+            Some("1.mp4"),
+            "Custom.mp4",
+            true,
+        );
+
+        assert_eq!(selected, "Custom.mp4");
     }
 }

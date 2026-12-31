@@ -158,6 +158,20 @@ impl VideoOption {
     pub(crate) fn preferred(options: &[Self]) -> Option<&Self> {
         options.iter().max_by_key(|option| option.resolution)
     }
+
+    /// Finds the option for the selected resolution, including an undeclared resolution.
+    #[must_use]
+    pub fn for_resolution(options: &[Self], resolution: Option<u32>) -> Option<&Self> {
+        options
+            .iter()
+            .find(|option| option.resolution == resolution)
+    }
+}
+
+/// Returns whether the known source or direct URL can have a media duration.
+#[must_use]
+pub fn supports_media_duration(url: &str, source: Option<&VideoSource>) -> bool {
+    source.map_or_else(|| is_video_url(url), VideoSource::supports_duration)
 }
 
 /// Returns whether a URL path has a recognized video file or manifest extension.
@@ -393,6 +407,39 @@ fn supported_codecs(codecs: &str) -> bool {
 mod tests {
     use super::*;
     use crate::file_extensions::LinkFilter;
+
+    #[test]
+    fn media_duration_support_follows_the_source_when_known() {
+        let direct_video = "https://example.test/movie.mp4";
+        let archive = "https://example.test/archive.zip";
+        let manifest = VideoSource::new(VideoFormat::Hls);
+        let subtitle = VideoSource::subtitle(None);
+
+        assert!(supports_media_duration(direct_video, None));
+        assert!(!supports_media_duration(archive, None));
+        assert!(supports_media_duration(archive, Some(&manifest)));
+        assert!(!supports_media_duration(direct_video, Some(&subtitle)));
+    }
+
+    #[test]
+    fn selected_resolution_provides_its_own_duration() {
+        let options = [None, Some(480), Some(720)].map(|resolution| VideoOption {
+            resolution,
+            estimated_bytes: None,
+            duration: resolution.map(|height| std::time::Duration::from_secs(u64::from(height))),
+            subtitles: Vec::new(),
+        });
+
+        assert_eq!(
+            VideoOption::for_resolution(&options, Some(480)).and_then(|option| option.duration),
+            Some(std::time::Duration::from_secs(480))
+        );
+        assert_eq!(
+            VideoOption::for_resolution(&options, None),
+            Some(&options[0])
+        );
+        assert_eq!(VideoOption::for_resolution(&options, Some(1080)), None);
+    }
 
     #[test]
     fn only_hls_video_supports_companion_subtitles() {

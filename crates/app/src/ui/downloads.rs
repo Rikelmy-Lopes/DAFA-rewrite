@@ -2,13 +2,12 @@
 
 use dafa_core::features::downloads::actions::{download_row_actions, DownloadAction};
 use dafa_core::features::downloads::commands::RemoveFiles;
+use dafa_core::features::downloads::model::progress::completion_fraction;
 use dafa_core::features::downloads::model::state::DownloadState;
 use dafa_core::features::downloads::service::DownloadView;
 use eframe::egui::{self, Id, RichText};
 
-use crate::format::{
-    format_elapsed, format_speed, fraction, progress_label, video_fraction, video_progress_label,
-};
+use crate::format::{format_elapsed, format_speed, progress_label, video_progress_label};
 use crate::theme::{Columns, Theme};
 use crate::ui::common::{icon_button, icon_button_size, primary_button, state_color, RowIcon};
 use crate::viewmodel::{action_confirmation, ViewModel};
@@ -312,7 +311,10 @@ fn show_progress(ui: &mut egui::Ui, view_model: &ViewModel, download: &DownloadV
     let unknown = view_model.translate("downloads.progress.unknown");
     let (fraction, progress_text) = if download.video.is_some() {
         (
-            video_fraction(download.completed_parts, download.total_parts),
+            completion_fraction(
+                u64::from(download.completed_parts),
+                Some(u64::from(download.total_parts)),
+            ),
             video_progress_label(
                 download.completed_parts,
                 download.total_parts,
@@ -322,7 +324,7 @@ fn show_progress(ui: &mut egui::Ui, view_model: &ViewModel, download: &DownloadV
         )
     } else {
         (
-            fraction(download.downloaded, download.total),
+            completion_fraction(download.downloaded, download.total),
             progress_label(
                 download.downloaded,
                 download.total,

@@ -1,6 +1,6 @@
 //! Background event and outcome handling.
 
-use super::{command_error_key, Screen, ToastKind, ViewModel};
+use super::{Screen, ToastKind, ViewModel};
 use dafa_core::features::downloads::events::{DownloadCompleted, DownloadFailed, QueueChanged};
 use dafa_core::features::downloads::model::state::DownloadState;
 use dafa_core::features::settings::events::{ConfigWarning, SettingsChanged};
@@ -58,8 +58,7 @@ impl ViewModel {
                         error = %format_error_chain(&error),
                         "command failed"
                     );
-                    let key = command_error_key(&error).to_owned();
-                    self.show_toast(&key, ToastKind::Error);
+                    self.show_toast(error.message_key(), ToastKind::Error);
                 }
             }
         }
@@ -83,7 +82,7 @@ impl ViewModel {
                     error = %format_error_chain(&error),
                     "download preview failed"
                 );
-                let key = command_error_key(&error);
+                let key = error.message_key();
                 if !pending.is_video() {
                     failures.push(key.to_owned());
                 }

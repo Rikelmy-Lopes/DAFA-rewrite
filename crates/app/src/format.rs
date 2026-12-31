@@ -91,24 +91,6 @@ pub fn domain(url: &str) -> String {
     host.strip_prefix("www.").unwrap_or(host).to_owned()
 }
 
-/// Returns the completed fraction, clamped to the unit interval.
-#[must_use]
-pub fn fraction(downloaded: u64, total: Option<u64>) -> f32 {
-    match total {
-        Some(total) if total > 0 => (downloaded as f32 / total as f32).clamp(0.0, 1.0),
-        _ => 0.0,
-    }
-}
-
-/// Returns the completed video-part fraction, clamped to the unit interval.
-#[must_use]
-pub fn video_fraction(completed_parts: u32, total_parts: u32) -> f32 {
-    if total_parts == 0 {
-        return 0.0;
-    }
-    (completed_parts as f32 / total_parts as f32).clamp(0.0, 1.0)
-}
-
 /// Formats the video progress-bar label from parts and downloaded bytes.
 #[must_use]
 pub fn video_progress_label(
@@ -210,13 +192,6 @@ mod tests {
     }
 
     #[test]
-    fn fraction_is_clamped_and_zero_without_a_total() {
-        assert_eq!(fraction(50, Some(100)), 0.5);
-        assert_eq!(fraction(200, Some(100)), 1.0);
-        assert_eq!(fraction(50, None), 0.0);
-    }
-
-    #[test]
     fn hour_minute_uses_the_given_offset() {
         let visited_at = OffsetDateTime::from_unix_timestamp(3_600 + 38 * 60).expect("time");
 
@@ -249,9 +224,6 @@ mod tests {
 
     #[test]
     fn video_progress_uses_completed_parts_and_omits_the_total_size() {
-        assert_eq!(video_fraction(1, 4), 0.25);
-        assert_eq!(video_fraction(5, 4), 1.0);
-        assert_eq!(video_fraction(1, 0), 0.0);
         assert_eq!(
             video_progress_label(1, 4, 500, "?"),
             "25% \u{00B7} 1 / 4 parts \u{00B7} 500 B"

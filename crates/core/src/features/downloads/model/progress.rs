@@ -234,9 +234,28 @@ impl Progress {
     }
 }
 
+/// Returns the completed fraction of bytes or parts, clamped to the unit interval.
+#[must_use]
+pub fn completion_fraction(completed: u64, total: Option<u64>) -> f32 {
+    match total {
+        Some(total) if total > 0 => (completed as f32 / total as f32).clamp(0.0, 1.0),
+        _ => 0.0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fraction_is_clamped_and_zero_without_a_positive_total() {
+        assert_eq!(completion_fraction(50, Some(100)), 0.5);
+        assert_eq!(completion_fraction(1, Some(4)), 0.25);
+        assert_eq!(completion_fraction(5, Some(4)), 1.0);
+        assert_eq!(completion_fraction(200, Some(100)), 1.0);
+        assert_eq!(completion_fraction(1, Some(0)), 0.0);
+        assert_eq!(completion_fraction(50, None), 0.0);
+    }
 
     #[test]
     fn progress_never_decreases_within_a_run() {

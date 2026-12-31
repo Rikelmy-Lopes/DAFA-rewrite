@@ -153,6 +153,15 @@ pub enum CommandError {
 }
 
 impl CommandError {
+    /// Returns the catalog key for this failure.
+    #[must_use]
+    pub fn message_key(&self) -> &str {
+        match self {
+            Self::Unknown(_) => "errors.dispatch.unknown_command",
+            Self::Rejected { message_key, .. } | Self::Handler { message_key, .. } => message_key,
+        }
+    }
+
     /// Builds a rejection carrying a catalog key.
     #[must_use]
     pub fn rejected(message_key: impl Into<String>, detail: impl Into<String>) -> Self {
@@ -259,6 +268,22 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+
+    #[test]
+    fn unknown_command_maps_to_its_catalog_key() {
+        let error = CommandError::Unknown(CommandId::new("test.unknown"));
+
+        assert_eq!(error.message_key(), "errors.dispatch.unknown_command");
+    }
+
+    #[test]
+    fn command_failures_use_their_carried_catalog_keys() {
+        let rejection = CommandError::rejected("errors.browser.invalid_url", "detail");
+        let failure = CommandError::handler("errors.dispatch.handler", "detail");
+
+        assert_eq!(rejection.message_key(), "errors.browser.invalid_url");
+        assert_eq!(failure.message_key(), "errors.dispatch.handler");
+    }
 
     #[derive(Debug)]
     struct Ping;

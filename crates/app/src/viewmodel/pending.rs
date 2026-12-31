@@ -4,12 +4,12 @@ use std::sync::Arc;
 
 use dafa_core::dispatch::CommandError;
 use dafa_core::features::downloads::model::filename::{
-    filename_from_title, preview_filename, select_filename, split_extension, FilenameCandidates,
-    FilenameMedia, SelectedFilename,
+    compose_filename, filename_from_title, normalize_extension, preview_filename, select_filename,
+    split_extension, FilenameCandidates, FilenameMedia, SelectedFilename,
 };
 use dafa_core::features::downloads::service::{DownloadPreviewKind, DownloadView};
 use dafa_core::features::video_downloads::{
-    is_video_url, SubtitleOption, VideoFormat, VideoOption, VideoSource,
+    supports_media_duration, SubtitleOption, VideoFormat, VideoOption, VideoSource,
 };
 use dafa_core::ids::DownloadId;
 use url::Url;
@@ -175,7 +175,7 @@ impl PendingDownload {
         match &self.kind {
             PendingKind::File(file) => file.size_bytes,
             PendingKind::Video(video) => {
-                PendingVideo::selected_option(&video.options, video.source.resolution)
+                VideoOption::for_resolution(&video.options, video.source.resolution)
                     .and_then(|option| option.estimated_bytes)
             }
         }
@@ -186,7 +186,7 @@ impl PendingDownload {
         match &self.kind {
             PendingKind::File(_) => None,
             PendingKind::Video(video) => {
-                PendingVideo::selected_option(&video.options, video.source.resolution)
+                VideoOption::for_resolution(&video.options, video.source.resolution)
                     .and_then(|option| option.duration)
             }
         }
@@ -194,8 +194,7 @@ impl PendingDownload {
 
     /// Returns whether the dialog shows a duration field for this item.
     pub(crate) fn shows_duration(&self) -> bool {
-        self.video()
-            .map_or_else(|| is_video_url(&self.url), VideoSource::supports_duration)
+        supports_media_duration(&self.url, self.video())
     }
 
     /// Returns the catalog key for a failed video preview.
@@ -231,7 +230,7 @@ impl PendingDownload {
             return None;
         }
         let subtitle = &mut video.subtitle;
-        let options = PendingVideo::selected_option(&video.options, video.source.resolution)
+        let options = VideoOption::for_resolution(&video.options, video.source.resolution)
             .map_or(&[][..], |option| option.subtitles.as_slice());
         if !options
             .iter()
@@ -258,19 +257,14 @@ impl PendingDownload {
     /// Replaces the editable extension, dropping any leading dot.
     pub fn set_extension(&mut self, extension: &str) {
         if let PendingKind::File(file) = &mut self.kind {
-            file.extension = extension.trim().trim_start_matches('.').to_owned();
+            file.extension = normalize_extension(extension).to_owned();
         }
     }
 
     /// Returns the full filename the download would use.
     #[must_use]
     pub fn filename(&self) -> String {
-        let extension = self.extension();
-        if extension.is_empty() {
-            self.file_name.clone()
-        } else {
-            format!("{}.{extension}", self.file_name)
-        }
+        compose_filename(&self.file_name, self.extension())
     }
 
     fn select_name(&self) -> SelectedFilename {
@@ -351,12 +345,6 @@ impl PendingVideo {
             preview_error: None,
             retry,
         }
-    }
-
-    fn selected_option(options: &[VideoOption], resolution: Option<u32>) -> Option<&VideoOption> {
-        options
-            .iter()
-            .find(|option| option.resolution == resolution)
     }
 }
 
@@ -528,18 +516,5 @@ mod tests {
 
         assert!(pending.shows_duration());
         assert_eq!(pending.duration(), None);
-    }
-
-    #[test]
-    fn other_files_do_not_show_a_duration() {
-        let pending = PendingDownload::from_url(
-            "https://example.test/archive.zip".to_owned(),
-            PathBuf::from("downloads"),
-            1,
-            4,
-            None,
-        );
-
-        assert!(!pending.shows_duration());
     }
 }

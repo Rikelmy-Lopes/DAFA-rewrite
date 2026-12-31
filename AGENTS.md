@@ -37,7 +37,7 @@ cargo test
 
 1. **One responsibility per file, folder and method.** If a method needs "and" to describe it, split it.
 2. **Every feature and every bug fix ships with tests.** A bug fix adds a test that fails before the fix and passes after.
-3. **Tests are unit tests only.** Unit tests live in the same file as the code. Use `#[cfg(test)] mod tests`. There are no integration tests and no `tests/` directories. No test may depend on the `app` crate or require a display; every test runs headless against `core`.
+3. **Tests are headless unit tests only.** Unit tests live in the same file as the code. Use `#[cfg(test)] mod tests`. There are no integration tests and no `tests/` directories. Feature rules and their tests belong in `core` and must run with `cargo test -p dafa-core`. The `app` crate may test presentation behavior, view-model wiring, and framework adapters in memory without a display, native window, or live webview.
 4. **Two crates, nothing else.** `core` holds headless feature logic, including every feature module. `app` holds rendering, view models, the webview and the composition root. `app` depends on `core`; `core` never depends on `app`. `app` contains no feature folders or feature logic.
 5. **Respect feature boundaries.** A feature owns its model, commands, events and adapters. A feature may not import another feature's internals. `app` uses only `core`'s public API.
 6. **Every error is handled.** `unwrap`, `expect`, `panic!`, `todo!` and `unimplemented!` are forbidden outside tests. Return typed errors (one `thiserror` enum per module boundary) and let the UI render them.
