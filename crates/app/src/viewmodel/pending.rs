@@ -174,11 +174,10 @@ impl PendingDownload {
     pub(crate) fn size_bytes(&self) -> Option<u64> {
         match &self.kind {
             PendingKind::File(file) => file.size_bytes,
-            PendingKind::Video(video) => video
-                .options
-                .iter()
-                .find(|option| option.resolution == video.source.resolution)
-                .and_then(|option| option.estimated_bytes),
+            PendingKind::Video(video) => {
+                PendingVideo::selected_option(&video.options, video.source.resolution)
+                    .and_then(|option| option.estimated_bytes)
+            }
         }
     }
 
@@ -186,11 +185,10 @@ impl PendingDownload {
     pub(crate) fn duration(&self) -> Option<std::time::Duration> {
         match &self.kind {
             PendingKind::File(_) => None,
-            PendingKind::Video(video) => video
-                .options
-                .iter()
-                .find(|option| option.resolution == video.source.resolution)
-                .and_then(|option| option.duration),
+            PendingKind::Video(video) => {
+                PendingVideo::selected_option(&video.options, video.source.resolution)
+                    .and_then(|option| option.duration)
+            }
         }
     }
 
@@ -232,18 +230,16 @@ impl PendingDownload {
         if !video.source.supports_companion_subtitles() || video.retry.is_some() {
             return None;
         }
-        let options = video
-            .options
-            .iter()
-            .find(|option| option.resolution == video.source.resolution)
+        let subtitle = &mut video.subtitle;
+        let options = PendingVideo::selected_option(&video.options, video.source.resolution)
             .map_or(&[][..], |option| option.subtitles.as_slice());
         if !options
             .iter()
-            .any(|option| Some(&option.url) == video.subtitle.as_ref())
+            .any(|option| Some(&option.url) == subtitle.as_ref())
         {
-            video.subtitle = None;
+            *subtitle = None;
         }
-        (!options.is_empty()).then_some((options, &mut video.subtitle))
+        (!options.is_empty()).then_some((options, subtitle))
     }
 
     pub(super) fn selected_subtitle(&self) -> Option<Url> {
@@ -355,6 +351,12 @@ impl PendingVideo {
             preview_error: None,
             retry,
         }
+    }
+
+    fn selected_option(options: &[VideoOption], resolution: Option<u32>) -> Option<&VideoOption> {
+        options
+            .iter()
+            .find(|option| option.resolution == resolution)
     }
 }
 
