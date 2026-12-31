@@ -1,11 +1,8 @@
 //! Shared service state and background transfer lifecycle.
 
-use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-
-use tokio::sync::oneshot;
 
 use crate::clock::Clock;
 use crate::dispatch::{Event, EventBus};
@@ -23,6 +20,7 @@ use crate::features::downloads::service::checkpoint::{
     load_saved_segments, read_checkpoint, ReadCheckpoint,
 };
 use crate::features::downloads::service::completion::{self, CompletionCleanup, CompletionOutcome};
+use crate::features::downloads::service::run_bookkeeping::{RegisteredRun, RunBookkeeping, RunId};
 use crate::features::downloads::service::DownloadView;
 use crate::features::downloads::transfer::{
     ProgressListener, ProgressUpdate, SharedConcurrency, TransferEngine, TransferError,
@@ -55,53 +53,10 @@ pub(super) struct Shared {
     pub(super) enqueue_gate: tokio::sync::Mutex<()>,
 }
 
-#[derive(Default)]
-pub(super) struct RunBookkeeping {
-    activities: Mutex<HashMap<DownloadId, Arc<SharedConcurrency>>>,
-    finalizing: Mutex<HashSet<DownloadId>>,
-    cancels: Mutex<HashMap<DownloadId, CancelHandle>>,
-    removing_video: Mutex<HashSet<DownloadId>>,
-    next_run: AtomicU64,
-    shutting_down: AtomicBool,
-    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
-}
-
-impl RunBookkeeping {
-    // The caller holds the queue lock so a worker cannot move between these counts.
-    fn slots_held_outside_queue(&self, queue: &Queue) -> usize {
-        let cancelled_videos = self.cancels.lock().map_or(0, |runs| {
-            queue
-                .ordered()
-                .iter()
-                .filter(|download| {
-                    download.video.is_some()
-                        && download.state == DownloadState::Cancelled
-                        && runs.contains_key(&download.id)
-                })
-                .count()
-        });
-        let removing_videos = self.removing_video.lock().map_or(0, |runs| runs.len());
-        cancelled_videos + removing_videos
-    }
-}
-
-/// Identity of one transfer execution for a download.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct RunId(pub(super) u64);
-
-/// Controls cancellation and observes completion of one transfer execution.
-struct CancelHandle {
-    run: RunId,
-    cancel: Arc<AtomicBool>,
-    finished: oneshot::Receiver<()>,
-}
-
 /// Transfer parameters registered with the service before work starts.
 pub(super) struct PreparedRun {
-    run: RunId,
+    run: RegisteredRun,
     request: RunRequest,
-    cancel: Arc<AtomicBool>,
-    completion: oneshot::Sender<()>,
 }
 
 enum RunRequest {
@@ -142,7 +97,7 @@ impl ProgressListener for QueueProgress {
             .queue
             .lock()
             .map_err(|_| StorageError::Io("queue lock poisoned".to_owned()))?;
-        if !self.shared.is_current_run(id, self.run) {
+        if self.shared.runs.current(id) != Some(self.run) {
             return Err(TransferError::Cancelled);
         }
         let download = queue.get_mut(id).ok_or(TransferError::Cancelled)?;
@@ -164,28 +119,12 @@ impl Shared {
 
     pub(super) fn view(&self, download: &Download) -> DownloadView {
         let mut view = DownloadView::from(download);
-        if let Ok(activities) = self.runs.activities.lock() {
-            if let Some(activity) = activities.get(&download.id) {
-                view.segments_running = activity.running();
-                view.segments_max = activity.configured();
-            }
+        if let Some((running, configured, finalizing)) = self.runs.activity(download.id) {
+            view.segments_running = running;
+            view.segments_max = configured;
+            view.finalizing = download.state == DownloadState::Running && finalizing;
         }
-        view.finalizing = download.state == DownloadState::Running
-            && self
-                .runs
-                .finalizing
-                .lock()
-                .is_ok_and(|active| active.contains(&download.id));
         view
-    }
-
-    fn forget_activity(&self, id: DownloadId) {
-        if let Ok(mut activities) = self.runs.activities.lock() {
-            activities.remove(&id);
-        }
-        if let Ok(mut active) = self.runs.finalizing.lock() {
-            active.remove(&id);
-        }
     }
 
     pub(super) async fn remove_video_staging(&self, id: DownloadId) {
@@ -202,7 +141,7 @@ impl Shared {
             );
             return;
         };
-        if !self.is_current_run(update.id, run) {
+        if self.runs.current(update.id) != Some(run) {
             tracing::debug!(
                 id = %update.id,
                 "progress update from a previous transfer run was ignored"
@@ -259,80 +198,6 @@ impl Shared {
         }
     }
 
-    pub(super) fn request_cancel(&self, id: DownloadId) {
-        if let Ok(cancels) = self.runs.cancels.lock() {
-            if let Some(handle) = cancels.get(&id) {
-                handle.cancel.store(true, Ordering::Relaxed);
-            }
-        }
-    }
-
-    // The caller holds the queue lock so preparation and completion cannot race removal.
-    pub(super) fn detach_run(
-        &self,
-        id: DownloadId,
-        video: bool,
-        commit_removal: impl FnOnce() -> Result<(), DownloadError>,
-    ) -> Result<Option<oneshot::Receiver<()>>, DownloadError> {
-        let mut cancels = self
-            .runs
-            .cancels
-            .lock()
-            .map_err(|_| DownloadError::Storage("cancel lock poisoned".to_owned()))?;
-        commit_removal()?;
-        let active = cancels.remove(&id);
-        if video && active.is_some() {
-            if let Ok(mut removing) = self.runs.removing_video.lock() {
-                removing.insert(id);
-            }
-        }
-        drop(cancels);
-        self.forget_activity(id);
-        Ok(active.map(|handle| {
-            handle.cancel.store(true, Ordering::Relaxed);
-            handle.finished
-        }))
-    }
-
-    pub(super) fn request_shutdown(&self) {
-        self.runs.shutting_down.store(true, Ordering::SeqCst);
-        if let Ok(cancels) = self.runs.cancels.lock() {
-            for handle in cancels.values() {
-                handle.cancel.store(true, Ordering::Relaxed);
-            }
-        }
-    }
-
-    pub(super) fn take_tasks(&self) -> Vec<tokio::task::JoinHandle<()>> {
-        self.runs
-            .tasks
-            .lock()
-            .map(|mut tasks| std::mem::take(&mut *tasks))
-            .unwrap_or_default()
-    }
-
-    pub(super) fn forget_cancel(&self, id: DownloadId) {
-        if let Ok(mut cancels) = self.runs.cancels.lock() {
-            cancels.remove(&id);
-        }
-    }
-
-    pub(super) fn forget_run(&self, id: DownloadId, run: RunId) {
-        if let Ok(mut cancels) = self.runs.cancels.lock() {
-            if cancels.get(&id).is_some_and(|handle| handle.run == run) {
-                cancels.remove(&id);
-            }
-        }
-    }
-
-    pub(super) fn is_current_run(&self, id: DownloadId, run: RunId) -> bool {
-        self.runs
-            .cancels
-            .lock()
-            .map(|cancels| cancels.get(&id).is_some_and(|handle| handle.run == run))
-            .unwrap_or(false)
-    }
-
     pub(super) fn prepare(&self, id: DownloadId) -> Option<PreparedRun> {
         let mut queue = match self.queue.lock() {
             Ok(queue) => queue,
@@ -371,38 +236,13 @@ impl Shared {
             ),
             None => RunRequest::File(self.prepare_file(download, concurrency.clone())),
         };
-        let run = RunId(self.runs.next_run.fetch_add(1, Ordering::Relaxed) + 1);
-        let (completion, finished) = oneshot::channel();
         self.bandwidth.register(id, download.bandwidth_limit);
-        let Ok(mut cancels) = self.runs.cancels.lock() else {
-            tracing::warn!(id = %id, "download could not start: cancel lock is poisoned");
+        let Some(run) = self.runs.register(id, concurrency, pausing) else {
+            tracing::warn!(id = %id, "download could not start: run state lock is poisoned");
             self.bandwidth.unregister(id);
             return None;
         };
-        // Shutdown either sees this registration or makes it start cancelled.
-        let cancel = Arc::new(AtomicBool::new(
-            pausing || self.runs.shutting_down.load(Ordering::SeqCst),
-        ));
-        cancels.insert(
-            id,
-            CancelHandle {
-                run,
-                cancel: Arc::clone(&cancel),
-                finished,
-            },
-        );
-        drop(cancels);
-        if let Ok(mut activities) = self.runs.activities.lock() {
-            activities.insert(id, concurrency);
-        } else {
-            tracing::warn!(id = %id, "segment activity could not be recorded");
-        }
-        Some(PreparedRun {
-            run,
-            request,
-            cancel,
-            completion,
-        })
+        Some(PreparedRun { run, request })
     }
 
     fn prepare_file(
@@ -489,7 +329,7 @@ impl Shared {
                 tracing::debug!(id = %id, "final result arrived for a removed download");
                 return CompletionCleanup::KeepPartial;
             };
-            if !self.is_current_run(id, run) {
+            if self.runs.current(id) != Some(run) {
                 tracing::debug!(
                     id = %id,
                     "final result from a previous transfer run was ignored"
@@ -516,9 +356,8 @@ impl Shared {
                     "download state could not be saved"
                 );
             }
-            self.forget_run(id, run);
+            self.runs.finish_attached(id, run);
             self.bandwidth.unregister(id);
-            self.forget_activity(id);
             completion
         };
         let cleanup = completion
@@ -666,7 +505,7 @@ fn log_transfer_failure(download: &Download, error: &TransferError) {
 }
 
 pub(super) fn start_ready(shared: &Arc<Shared>) {
-    if shared.runs.shutting_down.load(Ordering::SeqCst) {
+    if shared.runs.is_shutting_down() {
         return;
     }
     let now = shared.clock.now();
@@ -719,32 +558,28 @@ fn spawn_run(shared: &Arc<Shared>, id: DownloadId) {
     let handle = tokio::spawn(async move {
         run_transfer(inner, id).await;
     });
-    match shared.runs.tasks.lock() {
-        Ok(mut tasks) => tasks.push(handle),
-        Err(_) => tracing::warn!(id = %id, "download task handle could not be recorded"),
-    }
+    shared.runs.track_task(id, handle);
 }
 
 async fn run_transfer(shared: Arc<Shared>, id: DownloadId) {
     tracing::info!(id = %id, "download transfer started");
-    let Some(PreparedRun {
-        run,
-        request,
-        cancel,
-        completion,
-    }) = shared.prepare(id)
-    else {
+    let Some(PreparedRun { run, request }) = shared.prepare(id) else {
         // A cancelled admission can free its slot without reaching finish.
         start_ready(&shared);
         return;
     };
+    let RegisteredRun {
+        id: run,
+        cancel,
+        completion,
+    } = run;
     let progress = QueueProgress {
         shared: Arc::clone(&shared),
         run,
     };
-    let (output, video) = match &request {
-        RunRequest::File(request) => (&request.destination, false),
-        RunRequest::Video(request, _) => (&request.output, true),
+    let output = match &request {
+        RunRequest::File(request) => &request.destination,
+        RunRequest::Video(request, _) => &request.output,
     };
     let result = if cancel.load(Ordering::Relaxed) {
         Err(TransferError::Cancelled)
@@ -761,17 +596,9 @@ async fn run_transfer(shared: Arc<Shared>, id: DownloadId) {
     if shared.finish(id, run, result) == CompletionCleanup::DeleteSegmentsAndVideoStaging {
         shared.remove_video_staging(id).await;
     }
-    if video
-        && shared
-            .runs
-            .removing_video
-            .lock()
-            .is_ok_and(|mut runs| runs.remove(&id))
-    {
+    if shared.runs.complete(run, completion) {
         start_ready(&shared);
     }
-    // Removal can delete the checkpoint once the transfer has stopped writing it.
-    let _ = completion.send(());
 }
 
 async fn run_file(
@@ -840,21 +667,15 @@ impl QueueProgress {
         let Ok(mut queue) = self.shared.queue.lock() else {
             return;
         };
-        if !self.shared.is_current_run(id, self.run) {
-            return;
-        }
         let Some(download) = queue.get_mut(id) else {
             return;
         };
-        if let Ok(activities) = self.shared.runs.activities.lock() {
-            if let Some(activity) = activities.get(&id) {
-                activity.set_running(value.active);
-            }
-        }
-        if value.finalizing {
-            if let Ok(mut active) = self.shared.runs.finalizing.lock() {
-                active.insert(id);
-            }
+        if !self
+            .shared
+            .runs
+            .update_video_activity(id, self.run, value.active, value.finalizing)
+        {
+            return;
         }
         let elapsed =
             elapsed + time::Duration::try_from(value.elapsed).unwrap_or(time::Duration::ZERO);
@@ -932,7 +753,7 @@ fn transfer_error_key(error: &TransferError) -> &'static str {
 mod tests {
     use std::collections::HashSet;
 
-    use tokio::sync::{mpsc, Semaphore};
+    use tokio::sync::{mpsc, oneshot, Semaphore};
 
     use super::*;
 
@@ -974,23 +795,40 @@ mod tests {
         queue.add(download);
         assert_eq!(runs.slots_held_outside_queue(&queue), 0);
 
-        let (_completion, finished) = oneshot::channel();
-        runs.cancels.lock().expect("cancel lock").insert(
-            id,
-            CancelHandle {
-                run: RunId(1),
-                cancel: Arc::new(AtomicBool::new(true)),
-                finished,
-            },
-        );
+        let first = runs
+            .register(id, Arc::new(SharedConcurrency::new(1)), false)
+            .expect("register first video");
+        runs.request_cancel(id);
         assert_eq!(runs.slots_held_outside_queue(&queue), 1);
 
         let removing = DownloadId::from_uuid(uuid::Uuid::from_u128(2));
-        runs.removing_video
-            .lock()
-            .expect("removal lock")
-            .insert(removing);
+        let mut download = queue.get(id).expect("first video").clone();
+        download.id = removing;
+        download.state = DownloadState::Running;
+        queue.add(download);
+        let second = runs
+            .register(removing, Arc::new(SharedConcurrency::new(1)), false)
+            .expect("register second video");
+        queue.remove(removing).expect("remove second video");
+        let mut finished = runs
+            .detach(removing, true, || Ok(()))
+            .expect("detach second video")
+            .expect("completion receiver");
+
+        assert!(second.cancel.load(Ordering::Relaxed));
         assert_eq!(runs.slots_held_outside_queue(&queue), 2);
+        assert_eq!(
+            finished.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        );
+
+        runs.finish_attached(id, first.id);
+        assert!(!runs.complete(first.id, first.completion));
+        assert_eq!(runs.slots_held_outside_queue(&queue), 1);
+
+        assert!(runs.complete(second.id, second.completion));
+        assert_eq!(finished.try_recv(), Ok(()));
+        assert_eq!(runs.slots_held_outside_queue(&queue), 0);
     }
 
     #[test]
@@ -1183,14 +1021,7 @@ mod tests {
             Some(DownloadState::Running)
         );
         assert!(fixture.service.shared.bandwidth.has_override(id));
-        assert!(fixture
-            .service
-            .shared
-            .runs
-            .cancels
-            .lock()
-            .expect("lock")
-            .contains_key(&id));
+        assert!(fixture.service.shared.runs.current(id).is_some());
 
         fixture
             .service
@@ -1204,14 +1035,7 @@ mod tests {
         assert_eq!(view.state, DownloadState::Paused);
         assert!(view.last_error.is_none());
         assert!(!fixture.service.shared.bandwidth.has_override(id));
-        assert!(!fixture
-            .service
-            .shared
-            .runs
-            .cancels
-            .lock()
-            .expect("lock")
-            .contains_key(&id));
+        assert!(fixture.service.shared.runs.current(id).is_none());
     }
 
     #[tokio::test]
@@ -1242,7 +1066,7 @@ mod tests {
             fixture.service.download(id).map(|view| view.state),
             Some(DownloadState::Pausing)
         );
-        assert!(prepared.cancel.load(Ordering::Relaxed));
+        assert!(prepared.run.cancel.load(Ordering::Relaxed));
     }
 
     #[tokio::test]
@@ -1258,14 +1082,8 @@ mod tests {
         let downloads = fixture.service.downloads();
         assert_eq!(downloads[0].state, DownloadState::Running);
         assert_eq!(downloads[1].state, DownloadState::Queued);
-        assert!(fixture
-            .service
-            .shared
-            .runs
-            .cancels
-            .lock()
-            .expect("lock")
-            .is_empty());
+        let runs = &fixture.service.shared.runs;
+        assert!(downloads.iter().all(|view| runs.current(view.id).is_none()));
 
         fixture
             .service
@@ -1389,12 +1207,8 @@ mod tests {
             .service
             .shared
             .runs
-            .cancels
-            .lock()
-            .expect("lock")
-            .get(&id)
-            .expect("cancel handle")
-            .run;
+            .current(id)
+            .expect("registered run");
         fixture
             .service
             .apply(&PauseDownload { id })

@@ -505,7 +505,7 @@ impl DownloadsService {
             },
             |shared, download, _previous| {
                 if download.state == DownloadState::Pausing {
-                    shared.request_cancel(id);
+                    shared.runs.request_cancel(id);
                 } else {
                     events.publish(DownloadPaused { id });
                 }
@@ -543,7 +543,7 @@ impl DownloadsService {
             events,
             |_| Ok(DownloadState::Cancelled),
             |shared, _download, _previous| {
-                shared.request_cancel(id);
+                shared.runs.request_cancel(id);
                 events.publish(DownloadCancelled { id });
             },
         )?;
@@ -574,7 +574,6 @@ impl DownloadsService {
                 }
                 download.last_error = None;
                 download.retry_action = RetryAction::Retry;
-                shared.forget_cancel(id);
                 events.publish(DownloadQueued { id });
             },
         )?;
@@ -674,7 +673,7 @@ impl DownloadsService {
             }
             // Preparation registers the worker under this same queue lock.
             let download = queue.remove(id).ok_or(DownloadError::NotFound(id))?;
-            let finished = match self.shared.detach_run(id, download.video.is_some(), || {
+            let finished = match self.shared.runs.detach(id, download.video.is_some(), || {
                 self.shared.save_queue(&queue)
             }) {
                 Ok(finished) => finished,

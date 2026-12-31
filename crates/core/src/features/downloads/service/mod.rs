@@ -35,6 +35,7 @@ use crate::ports::net::HttpPort;
 mod checkpoint;
 mod completion;
 mod handlers;
+mod run_bookkeeping;
 mod runner;
 mod use_cases;
 
@@ -357,7 +358,7 @@ impl DownloadsService {
     ///
     /// Returns a typed error when the final queue write fails.
     pub async fn shutdown(&self) -> Result<(), DownloadError> {
-        self.shared.request_shutdown();
+        self.shared.runs.request_shutdown();
         self.wait_for_idle().await;
         self.flush()
     }
@@ -365,7 +366,7 @@ impl DownloadsService {
     /// Waits until no transfer is running and no queued download can start.
     pub async fn wait_for_idle(&self) {
         loop {
-            let handles = self.shared.take_tasks();
+            let handles = self.shared.runs.take_tasks();
             if handles.is_empty() {
                 if self.shared.running_count() == 0 {
                     return;
